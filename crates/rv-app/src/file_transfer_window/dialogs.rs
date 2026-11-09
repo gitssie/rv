@@ -47,12 +47,16 @@ impl FileTransferView {
             4 => self.pending_rename = None,
             5 => self.pending_conflicts = None,
             6 => self.pending_batch_delete = None,
+            7 => { if let Some(batch)=&self.photo_batch { batch.cancel(); } self.photo_batch=None; },
             _ => {}
         }
         cx.notify();
     }
     pub(super) fn sync_component_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let kind = if self.pending_batch_delete.is_some() {
+        self.sync_photo_form(window, cx);
+        let kind = if self.photo_batch.is_some() {
+            Some(7)
+        } else if self.pending_batch_delete.is_some() {
             Some(6)
         } else if self.pending_conflicts.is_some() {
             Some(5)
@@ -155,6 +159,7 @@ impl FileTransferView {
         kind: u8,
         cx: &mut Context<Self>,
     ) -> Dialog {
+        if kind == 7 { return self.configure_photo_dialog(dialog, cx); }
         let owner = cx.entity();
         let confirm = owner.clone();
         let close = owner.clone();

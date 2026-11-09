@@ -168,6 +168,7 @@ impl Default for FileTransferSnapshot {
 #[derive(Debug, Clone)]
 pub enum FileCommand {
     SafariDownloads,
+    PhotoIdentity { bundle: String, reply: std::sync::mpsc::Sender<Result<crate::photo_identity::PhotoIdentity, String>> },
     List(String),
     Download {
         remote: String,

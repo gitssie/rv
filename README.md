@@ -132,6 +132,11 @@ can import an existing file. Imported assets retain their source filenames.
 **Download original** exports the selected asset
 to a temporary remote file and transfers it through TightVNC. PhotoKit access
 requires the TrollVNC RootHide package and a real iOS device.
+Local **Upload to Photos**, drop, and paste enqueue original images directly.
+The batch-processing panel, image processing modules, and SQLite settings are
+retained in source but are not connected to the upload flow.
+See [batch photo processing](docs/photo-processing.md).
+
 The Photos context menu labels this action **Download** and offers **Delete…**
 when the server advertises photo deletion. Deletion uses PhotoKit, moves the
 asset to Recently Deleted, and requires iOS confirmation in the VNC window.

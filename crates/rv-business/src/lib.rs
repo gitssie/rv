@@ -1,4 +1,5 @@
 //! Offline tasks execute on the host. This crate has no phone/session dependency.
+pub mod photo_processing;
 pub mod assets;
 pub mod avatar;
 pub mod chat;

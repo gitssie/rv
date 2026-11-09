@@ -6416,6 +6416,7 @@ dependencies = [
  "rv-business",
  "rv-core",
  "rv-gpui-chat",
+ "rv-photo",
  "rv-session",
  "serde_json",
  "smallvec",
@@ -6450,6 +6451,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rv-core",
+ "rv-photo",
  "rv-proxy",
  "serde",
  "serde_json",
@@ -6491,6 +6493,17 @@ dependencies = [
  "gpui",
  "gpui-base",
  "gpui-component",
+]
+
+[[package]]
+name = "rv-photo"
+version = "0.2.0"
+dependencies = [
+ "crc32fast",
+ "image",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

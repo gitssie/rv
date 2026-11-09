@@ -1,5 +1,6 @@
 //! Compact two-pane browser for the TightVNC 1.x transfer extension.
 mod dialogs;
+mod photos;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -163,6 +164,7 @@ enum CollisionPolicy {
 
 #[derive(Clone)]
 pub struct TransferMemory {
+    pub store_paths: Option<rv_core::StorePaths>,
     pub folders: Rc<RefCell<TransferFolders>>,
     pub address_book: Option<WeakEntity<AddressBookApp>>,
     pub connection_id: Option<ConnectionId>,
@@ -210,6 +212,7 @@ pub fn open(
 }
 
 pub struct FileTransferView {
+    photo_batch: Option<photos::PhotoBatchUi>,
     host: String,
     local_dir: PathBuf,
     local_path_input: Entity<InputState>,
@@ -332,6 +335,7 @@ impl FileTransferView {
             ),
         ];
         let mut view = Self {
+            photo_batch: None,
             host,
             local_dir,
             local_path_input,
@@ -518,6 +522,7 @@ impl FileTransferView {
     }
 
     fn poll_remote(&mut self, cx: &mut Context<Self>) {
+        self.poll_photo_batch(cx);
         let Some(client) = &self.client else {
             return;
         };
@@ -858,27 +863,15 @@ impl FileTransferView {
     }
 
     fn upload_to_photos(&mut self, cx: &mut Context<Self>) {
+        if !self.allow_upload || !self.remote.can_photos || self.remote.photo_busy {
+            return;
+        }
         let paths = if self.local_selected_paths.is_empty() {
             self.local_selected.clone().into_iter().collect()
         } else {
             self.local_selected_paths.clone()
         };
-        let selected = paths.len();
-        let jobs: Vec<_> = paths
-            .into_iter()
-            .filter(|path| path.is_file() && is_image_name(&path.to_string_lossy()))
-            .filter_map(|source| {
-                let name = source.file_name()?.to_string_lossy().into_owned();
-                Some(QueueJob::new(name, QueueAction::PhotoUpload(source)))
-            })
-            .collect();
-        if jobs.len() < selected {
-            self.status_error = Some(format!(
-                "Skipped {} non-image or unavailable items",
-                selected - jobs.len()
-            ));
-        }
-        self.prepare_queue(jobs, cx);
+        self.enqueue_photo_originals(paths, cx);
     }
 
     fn paste_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4137,6 +4130,7 @@ mod tests {
 
     fn test_memory() -> TransferMemory {
         TransferMemory {
+            store_paths: None,
             folders: Rc::new(RefCell::new(TransferFolders::default())),
             address_book: None,
             connection_id: None,
@@ -4587,6 +4581,7 @@ mod tests {
             let remote_path_input = cx.new(|cx| InputState::new(window, cx));
             let new_folder_input = cx.new(|cx| InputState::new(window, cx));
             let view = cx.new(|_| FileTransferView {
+                photo_batch: None,
                 host: "example.test:5901".into(),
                 local_dir: directory.path().to_path_buf(),
                 local_path_input,
@@ -4761,6 +4756,7 @@ mod tests {
             let remote_path_input = cx.new(|cx| InputState::new(window, cx));
             let new_folder_input = cx.new(|cx| InputState::new(window, cx));
             let view = cx.new(|_| FileTransferView {
+                photo_batch: None,
                 host: "example.test:5901".into(),
                 local_dir: directory.path().to_path_buf(),
                 local_path_input,
@@ -4990,6 +4986,7 @@ mod tests {
             let remote_path_input = cx.new(|cx| InputState::new(window, cx));
             let new_folder_input = cx.new(|cx| InputState::new(window, cx));
             let view = cx.new(|_| FileTransferView {
+                photo_batch: None,
                 host: "example.test:5901".into(),
                 local_dir: directory.path().to_path_buf(),
                 local_path_input,
@@ -5163,7 +5160,9 @@ mod tests {
                 directory.path().join("second.jpg"),
             ];
             view.local_selected = view.local_selected_paths.last().cloned();
+            view.memory.store_paths=Some(rv_core::StorePaths::in_dir(directory.path().join("workspace")));
             view.upload_to_photos(cx);
+            assert!(view.photo_batch.is_none(), "Photos upload bypasses the retained processing panel");
             assert_eq!(view.queue.len(), 4);
             assert!(matches!(view.queue[2].state, QueueState::Running));
             assert!(matches!(view.queue[3].state, QueueState::Queued));

@@ -10,6 +10,7 @@ description = "Host-only offline App business strategies and HTTP tasks"
 workspace = true
 
 [dependencies]
+rv-photo.workspace = true
 tracing.workspace = true
 rv-core.workspace = true
 rv-proxy = { path = "../rv-proxy" }

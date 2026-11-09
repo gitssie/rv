@@ -31,6 +31,7 @@ mod notifications;
 pub mod paste_touch;
 mod pointer_timing;
 mod safari_downloads;
+pub mod photo_identity;
 mod session;
 mod touch_gesture;
 pub use notifications::{NotificationSnapshot, PhoneNotification};

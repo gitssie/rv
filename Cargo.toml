@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rv-proxy", "crates/zxtouch", "crates/rv-core", "crates/rv-session", "crates/rv-app", "crates/rv-business", "crates/rv-automation", "crates/rv-gpui-chat"]
+members = ["crates/rv-photo", "crates/rv-proxy", "crates/zxtouch", "crates/rv-core", "crates/rv-session", "crates/rv-app", "crates/rv-business", "crates/rv-automation", "crates/rv-gpui-chat"]
 exclude = ["vendor/vnc-rs"]
 resolver = "2"
 default-members = ["crates/rv-app"]
@@ -12,6 +12,7 @@ rust-version = "1.90"
 authors = ["Max Lv"]
 
 [workspace.dependencies]
+rv-photo = { path = "crates/rv-photo" }
 anyhow = "1"
 directories = "6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

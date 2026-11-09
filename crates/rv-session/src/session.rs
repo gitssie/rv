@@ -654,7 +654,13 @@ async fn apply_command(
             Ok(true)
         }
         SessionCommand::File(command) => {
-            if matches!(command, FileCommand::SafariDownloads) {
+            if let FileCommand::PhotoIdentity {bundle,reply} = command {
+                let http = apps.http_client();
+                tokio::spawn(async move {
+                    let result = match http { Some(http) => crate::photo_identity::read(&http,&bundle).await, None => Err("ZXTouch 尚未认证，无法读取当前环境".into()) };
+                    let _ = reply.send(result);
+                });
+            } else if matches!(command, FileCommand::SafariDownloads) {
                 files.start_safari_lookup(apps.http_client());
             } else {
                 files.command(client, command).await;
@@ -1428,6 +1434,7 @@ impl FileRuntime {
         );
         match command {
             FileCommand::SafariDownloads => self.start_safari_lookup(None),
+            FileCommand::PhotoIdentity {reply,..} => { let _ = reply.send(Err("ZXTouch 上下文不可用".into())); },
             FileCommand::List(path) => {
                 if !caps.list || !valid_remote_path(&path) {
                     self.fail("Remote file browsing is unavailable");
