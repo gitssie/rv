@@ -455,20 +455,15 @@ impl FileTransferView {
             );
         }
         if !batch.message.is_empty() {
-            body = body.child(crate::typography::caption(batch.message.clone(), cx));
+            body = body.child(gpui_component::alert::Alert::info("photo-processing-status", batch.message.clone()));
         }
         if let Some(error) = &batch.error {
             body = body.child(
-                div()
-                    .text_sm()
-                    .text_color(theme::danger(cx))
-                    .child(error.clone()),
+                gpui_component::alert::Alert::error("photo-processing-error", error.clone()),
             );
         }
-        body = body.child(crate::typography::caption(
-            "原图保留，处理后的副本加入上传队列；下次自动沿用本次设置",
-            cx,
-        ));
+        body = body.child(gpui_component::alert::Alert::info("photo-processing-info",
+            "原图保留，处理后的副本加入上传队列；下次自动沿用本次设置"));
         dialog.child(body).footer(
             DialogFooter::new()
                 .child(

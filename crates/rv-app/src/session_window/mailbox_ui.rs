@@ -356,8 +356,7 @@ impl SessionView {
     }
 
     pub(super) fn render_mailbox_launcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::icon_button("mailbox-open", IconName::Inbox, "邮箱")
-            .selected(self.mailbox.open)
+        crate::ui::toggle_icon_button("mailbox-open", IconName::Inbox, "邮箱", self.mailbox.open, cx)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_mailbox_panel(window, cx)))
     }
 

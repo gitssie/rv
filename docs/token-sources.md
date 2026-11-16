@@ -3,8 +3,7 @@
 Token source is internal metadata, derived from the associated phone backup and
 explicit phone/RV handover. The shop panel does not display a source label or
 provide a device/source selector.
-First import of phone state assigns that phone as the token source and uses the
-imported access token directly. Later backup imports preserve the chosen source.
+Initial import maps phone manifest ownership to the token source (missing legacy owner means phone), using the imported access token directly. A complete state marks a finished backup import; directory, credential or task rows alone do not. Missing state can be completed during an explicit refresh/sync, retaining existing credentials, headers, source and task settings. Existing complete state is checked again in the transaction and is not automatically reimported. Opening a cached list performs no import.
 Handover changes refresh responsibility; an existing non-rejected,
 unexpired token remains usable. A refresh icon next to the source can explicitly
 read live credentials even while the cached token is valid. There is no additional shared/phone
@@ -19,8 +18,7 @@ triggers a phone read; HTTP 401 establishes rejection of that exact token.
 
 Automatic reads check for missing/rejected/expired credentials on source selection,
 reconnect and subsequent polling. A valid imported token does not cause a phone
-read just because the controller reconnects. Task initialization schedules RV
-keepalive at its next normal hourly cron occurrence, never one second after import.
+read just because the controller reconnects. Initial task provisioning creates all tasks stopped with no next execution time. Keepalive stores a random fixed minute for its hourly cron; only explicit enablement runs a task.
 The controller checks every 30 seconds while credentials need updating, separately
 from business Tasks. Automatic reads have a 10-second cooldown and concurrent
 requests share a result. No App launch, backup operation or phone-side token refresh

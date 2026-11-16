@@ -14,23 +14,8 @@ fn id(v: &Value) -> Result<String, String> {
         .filter(|s| s.len() <= 128 && !s.chars().any(char::is_control))
         .ok_or("消息或会话 ID 无效".into())
 }
-// The gateway regenerates wrapper UUIDs for bridged replies on each read.
-// The reply entity ID is stable and is also returned by the send endpoint.
 pub(super) fn message_id(v: &Value) -> Result<String, String> {
-    if v["message_type"].as_str() == Some("legacy_portal_message") {
-        if let Some(entity_id)=v["data"]["entity"].get("id") {
-            return id(entity_id).map(|id|format!("portal:{id}"));
-        }
-    }
-    let stable = match v["message_type"].as_str() {
-        Some("legacy_reply") => v["data"]["entity"].get("id"),
-        Some("reply_plain") => v["data"].get("id"),
-        _ => None,
-    };
-    if let Some(stable) = stable {
-        return id(stable).map(|id| format!("reply:{id}"));
-    }
-    id(&v["id"])
+    super::identity::remote_id(v)
 }
 fn time(v: &Value) -> i64 {
     v.as_i64()
@@ -43,6 +28,105 @@ fn time(v: &Value) -> i64 {
         })
         .unwrap_or(0)
 }
+pub(super) fn is_offer(kind: &str) -> bool {
+    matches!(kind, "legacy_offer" | "legacy_offer_request")
+}
+fn offer_price(entity: &Value, field: &str, label: &str) -> Option<String> {
+    entity[label].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+        .or_else(|| {
+            let amount = string(&entity[field]["amount"])?;
+            let currency = entity[field]["currency_code"].as_str()
+                .or_else(|| entity["currency"].as_str()).unwrap_or("");
+            Some(format!("{amount} {currency}").trim().to_owned())
+        })
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferState { Pending, Accepted, Rejected, Other }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfferAction { Accept, Reject, Counter, BuyNow }
+pub struct OfferDetails {
+    pub price: String,
+    pub original_price: Option<String>,
+    pub state: OfferState,
+    pub status: String,
+    pub actions: Vec<OfferAction>,
+    pub is_seller_offer: bool,
+}
+// Only offer_request status codes confirmed in gateway responses are mapped.
+// Other offer variants retain their server-provided status text.
+pub fn offer_details(message: &Message, conversation: &Conversation) -> Option<OfferDetails> {
+    let data = &message.payload["data"];
+    let entity = &data["entity"];
+    if !is_offer(&message.kind) || data["is_message_content_hidden"].as_bool() == Some(true)
+        || entity["is_hidden"].as_bool() == Some(true) { return None; }
+    let state = if message.kind == "legacy_offer_request" {
+        match entity["status"].as_i64() {
+            Some(10) => OfferState::Pending,
+            Some(20) => OfferState::Accepted,
+            Some(30) => OfferState::Rejected,
+            _ => OfferState::Other,
+        }
+    } else { OfferState::Other };
+    let status = match state {
+        OfferState::Pending => "待处理".into(),
+        OfferState::Accepted => "已接受".into(),
+        OfferState::Rejected => "已拒绝".into(),
+        OfferState::Other => entity["status_title"].as_str().map(super::notice::plain_text).unwrap_or_default(),
+    };
+    let current = entity["current"].as_bool() == Some(true);
+    let side = conversation.payload["data"]["current_user_side"].as_str();
+    let is_seller_offer = message.kind == "legacy_offer";
+    let mut actions = if !message.outgoing && current && conversation.allow_reply == Some(true) {
+        if !is_seller_offer && state == OfferState::Pending && side == Some("seller") {
+            vec![OfferAction::Accept, OfferAction::Reject, OfferAction::Counter]
+        } else if is_seller_offer && side == Some("buyer") {
+            // Seller offers have no request status/ID. The original app uses a
+            // separate Buy now action, subject to checkout eligibility checks.
+            vec![OfferAction::BuyNow]
+        } else { vec![] }
+    } else { vec![] };
+    let mut status = if state == OfferState::Pending && entity["current"] == false {
+        "历史出价".into()
+    } else if is_seller_offer && status.is_empty() {
+        if current { "当前报价".into() } else { "历史报价".into() }
+    } else { status };
+    match message.payload["_rv_offer_action_status"].as_str() {
+        Some("running" | "submitted" | "unknown") => {
+            actions.clear();
+            if state == OfferState::Pending && current {
+                status=if message.payload["_rv_offer_action_recovering"]==true {"处理中"} else {"结果待确认"}.into();
+
+            }
+        }
+        _ => {}
+    }
+    Some(OfferDetails {
+        price: offer_price(entity, "price", "price_label")?,
+        original_price: offer_price(entity, "original_price", "original_price_label"),
+        state, status,
+        actions, is_seller_offer,
+    })
+}
+fn offer_text(v: &Value) -> String {
+    let entity = &v["data"]["entity"];
+    let price = |field: &str, label: &str| offer_price(entity, field, label);
+    let mut lines = vec!["出价 / 议价".to_owned()];
+    if let Some(title) = entity["title"].as_str().filter(|s| !s.trim().is_empty()) {
+        lines.push(super::notice::plain_text(title));
+    }
+    if let Some(price) = price("price", "price_label") {
+        lines.push(format!("出价：{price}"));
+    } else if let Some(body) = entity["body"].as_str().filter(|s| !s.trim().is_empty()) {
+        lines.push(super::notice::plain_text(body));
+    }
+    if let Some(original) = price("original_price", "original_price_label") {
+        lines.push(format!("原价：{original}"));
+    }
+    if let Some(status) = entity["status_title"].as_str().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("状态：{}", super::notice::plain_text(status)));
+    }
+    lines.join("\n")
+}
 pub(super) fn text(v: &Value) -> String {
     if v["data"]["is_message_content_hidden"].as_bool() == Some(true)
         || v["data"]["entity"]["is_hidden"].as_bool() == Some(true)
@@ -53,9 +137,13 @@ pub(super) fn text(v: &Value) -> String {
         "text" | "text_message" | "message" | "reply_plain" => {
             v["data"]["content"].as_str().unwrap_or("").to_owned()
         }
+        "legacy_offer" | "legacy_offer_request" => offer_text(v),
         "legacy_portal_message" | "legacy_reply" => {
             super::notice::plain_text(v["data"]["entity"]["body"].as_str().unwrap_or(""))
         }
+        "legacy_status" => ["title", "subtitle"].iter()
+            .filter_map(|key|v["data"]["entity"][*key].as_str())
+            .map(super::notice::plain_text).filter(|s|!s.is_empty()).collect::<Vec<_>>().join("\n"),
         "legacy_action" => super::notice::plain_text(v["data"]["content"]
             .as_str()
             .or_else(||v["data"]["entity"]["body"].as_str())
@@ -153,14 +241,16 @@ fn conversation(app: &AppInstance, v: &Value) -> Result<Conversation, String> {
         .filter(|u| matches!(u["type"].as_str(), Some("user" | "member")))
         .find_map(|u| image(&u["data"]["photo"]));
     let last = &v["last_message"];
+    let empty = Value::Null;
     let latest = v["messages"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m|m["message_type"].as_str()!=Some("legacy_action"))
+        .filter(|m|!matches!(m["message_type"].as_str(),Some("legacy_action"|"legacy_status")))
         .max_by_key(|m| time(&m["created_at"]))
-        .unwrap_or(last);
-    let preview = text(latest);
+        .or_else(||(!matches!(last["message_type"].as_str(),Some("legacy_action"|"legacy_status"))).then_some(last))
+        .unwrap_or(&empty);
+    let preview = if latest.is_null() {String::new()} else {text(latest)};
     let has_images = [
         &latest["data"]["photos"],
         &latest["data"]["entity"]["photos"],
@@ -355,6 +445,10 @@ impl ChatStrategy for VintedChat {
             .ok_or_else(|| "图片上传回执缺少引用，结果待确认".into())
     }
     fn reply_image(&self, id: &str, reference: &str) -> Result<ChatRequest, String> {
+        self.reply_image_with_text(id,reference,"")
+    }
+    fn reply_image_with_text(&self,id:&str,reference:&str,text:&str)->Result<ChatRequest,String> {
+        if text.len()>16384 {return Err("图片文字过长".into());}
         uuid::Uuid::parse_str(id).map_err(|_| "会话 ID 无效")?;
         uuid::Uuid::parse_str(reference).map_err(|_| "图片引用无效")?;
         request(
@@ -362,7 +456,7 @@ impl ChatStrategy for VintedChat {
             None,
             reqwest::Method::POST,
             Some(
-                json!({"content":"","photo_temp_uuids":[reference],"is_personal_data_sharing_check_skipped":false}),
+                json!({"content":text,"photo_temp_uuids":[reference],"is_personal_data_sharing_check_skipped":false}),
             ),
         )
     }

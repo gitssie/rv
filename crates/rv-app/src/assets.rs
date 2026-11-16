@@ -2,7 +2,7 @@ use gpui::{AssetSource, Result, SharedString};
 use gpui_component::IconNamed;
 use std::borrow::Cow;
 
-const ICONS: [(&str, &[u8]); 25] = [
+const ICONS: [(&str, &[u8]); 24] = [
     (
         "rv-icons/mouse-pointer-click.svg",
         include_bytes!("../../../assets/icons/mouse-pointer-click.svg"),
@@ -14,10 +14,6 @@ const ICONS: [(&str, &[u8]); 25] = [
     (
         "rv-icons/languages.svg",
         include_bytes!("../../../assets/icons/languages.svg"),
-    ),
-    (
-        "rv-icons/move.svg",
-        include_bytes!("../../../assets/icons/move.svg"),
     ),
     (
         "rv-icons/trash.svg",
@@ -170,7 +166,6 @@ mod tests {
             assert!(Assets.list("rv-icons/").unwrap().contains(&path));
         }
         for icon in [
-            FunctionIcon::Move,
             FunctionIcon::Cloud,
             FunctionIcon::Mail,
             FunctionIcon::LogOut,
@@ -190,7 +185,6 @@ pub enum FunctionIcon {
     PasteTouch,
     Send,
     Languages,
-    Move,
     Edit,
     Products,
     Orders,
@@ -218,7 +212,6 @@ impl IconNamed for FunctionIcon {
             Self::PasteTouch => "rv-icons/mouse-pointer-click.svg",
             Self::Send => "rv-icons/send.svg",
             Self::Languages => "rv-icons/languages.svg",
-            Self::Move => "rv-icons/move.svg",
             Self::Edit => "rv-icons/pencil.svg",
             Self::Products => "rv-icons/shopping-bag.svg",
             Self::Orders => "rv-icons/receipt-text.svg",

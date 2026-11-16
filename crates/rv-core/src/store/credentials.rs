@@ -86,7 +86,7 @@ impl StorePaths {
         id: ConnectionId,
         update: impl FnOnce(&mut Credentials),
     ) -> Result<(), StoreError> {
-        let mut db = crate::database::open(&self.database)?;
+        let mut db = self.connections.checkout(&self.database)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let mut credentials = read(&tx, id)?;
         update(&mut credentials);
@@ -103,13 +103,13 @@ impl StorePaths {
         self.update_credentials(id, |c| c.password = Some(password.to_owned()))
     }
     pub fn load_password(&self, id: ConnectionId) -> Result<Option<String>, StoreError> {
-        Ok(read(&crate::database::open(&self.database)?, id)?.password)
+        Ok(read(&*self.connections.checkout(&self.database)?, id)?.password)
     }
     pub fn delete_password(&self, id: ConnectionId) -> Result<(), StoreError> {
         self.update_credentials(id, |c| c.password = None)
     }
     pub fn load_unlock_code(&self, req: &ConnectRequest) -> Result<Option<UnlockCode>, StoreError> {
-        match read(&crate::database::open(&self.database)?, credential_id(req))?.unlock {
+        match read(&*self.connections.checkout(&self.database)?, credential_id(req))?.unlock {
             Some(saved)
                 if req.connection_id.is_some()
                     || (saved.host == req.host && saved.port == req.port) =>
@@ -138,7 +138,7 @@ impl StorePaths {
         self.update_credentials(credential_id(req), |c| c.unlock = None)
     }
     pub(super) fn delete_credentials(&self, id: ConnectionId) -> Result<(), StoreError> {
-        crate::database::open(&self.database)?
+        self.connections.checkout(&self.database)?
             .execute("DELETE FROM credentials WHERE id=?1", [id.to_string()])?;
         Ok(())
     }

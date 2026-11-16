@@ -27,15 +27,30 @@ pub(super) fn schema(db: &Connection) -> Result<(), StoreError> {
         [],
         |r| r.get(0),
     )?;
-    if version == 2 {
-        migrate_portal_ids(db)?;
-        db.execute("UPDATE chat_schema SET version=3 WHERE singleton=1",[])?;
-    }
     if version==2 || version==3 {
         migrate_legacy_display(db)?;
         db.execute("UPDATE chat_schema SET version=4 WHERE singleton=1",[])?;
     }
-    if version != 2 && version != 3 && version != 4 {
+    if (2..=4).contains(&version) {
+        migrate_entity_ids(db)?;
+        db.execute("UPDATE chat_schema SET version=5 WHERE singleton=1",[])?;
+    }
+    if (2..=5).contains(&version) {
+        super::customers::migrate_profile_snapshots(db)?;
+        db.execute("UPDATE chat_schema SET version=6 WHERE singleton=1",[])?;
+    }
+    if (2..=6).contains(&version) {
+        super::reads::migrate(db)?;
+        db.execute("UPDATE chat_schema SET version=7 WHERE singleton=1",[])?;
+    }
+    if (2..=7).contains(&version) {
+        db.execute_batch("ALTER TABLE chat_offer_actions ADD COLUMN decision_id TEXT; ALTER TABLE chat_offer_actions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'; UPDATE chat_schema SET version=8 WHERE singleton=1;")?;
+    }
+    if (2..=8).contains(&version) {
+        super::offer_rules::migrate_global(db)?;
+        db.execute("UPDATE chat_schema SET version=9 WHERE singleton=1",[])?;
+    }
+    if !(2..=9).contains(&version) {
         return Err(StoreError::Invalid("聊天数据版本不受支持".into()));
     }
     Ok(())
@@ -56,37 +71,81 @@ fn migrate_legacy_display(db:&Connection)->Result<(),StoreError> {
     }
     Ok(())
 }
-// Older gateway wrapper IDs changed on every read. Only real portal entity IDs
-// are normalized here; ordinary messages are never merged by text or timestamp.
-fn migrate_portal_ids(db:&Connection)->Result<(),StoreError> {
-    let mut query=db.prepare("SELECT conversation_id,data FROM chat_messages ORDER BY created_at,id")?;
-    let rows=query.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+// Gateway wrapper UUIDs change on each fetch; all entity IDs share one resolver.
+// Preserve local identity and prefer the latest saved conversation snapshot.
+fn migrate_entity_ids(db: &Connection) -> Result<(), StoreError> {
+    let mut query = db.prepare("SELECT conversation_id,data FROM chat_messages ORDER BY rowid")?;
+    let rows = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+        .collect::<Result<Vec<_>,_>>()?;
     drop(query);
-    let mut groups=std::collections::BTreeMap::<(String,String),Vec<Message>>::new();
-    for (conversation,data) in rows {
-        let message:Message=serde_json::from_str(&data)?;
-        if message.payload["message_type"].as_str()!=Some("legacy_portal_message") || message.payload["data"]["entity"].get("id").is_none(){continue;}
-        let remote=super::vinted::message_id(&message.payload).map_err(StoreError::Invalid)?;
+    let mut groups = std::collections::BTreeMap::<(String,String),Vec<Message>>::new();
+    for (conversation, data) in rows {
+        let message: Message = serde_json::from_str(&data)?;
+        let Ok(Some(remote)) = super::identity::entity_id(&message.payload) else { continue; };
         groups.entry((conversation,remote)).or_default().push(message);
     }
-    for ((_,remote),mut messages) in groups {
-        let mut keep=messages.remove(0);
-        for other in messages {
-            if keep.translation.is_none() && keep.body==other.body {keep.translation=other.translation;}
-            db.execute("DELETE FROM chat_messages WHERE id=?1",[other.id])?;
+    for ((conversation, remote), messages) in groups {
+        let snapshot: String = db.query_row("SELECT data FROM chat_conversations WHERE id=?1",[&conversation],|r|r.get(0))?;
+        let snapshot: Conversation = serde_json::from_str(&snapshot)?;
+        // Prefer the wrapper referenced by the latest saved server snapshot.
+        // rowid alone cannot identify a wrapper updated by an older UPSERT.
+        let latest_wrapper = snapshot.payload["messages"].as_array().into_iter().flatten()
+            .find(|m| super::identity::entity_id(m).ok().flatten().as_deref() == Some(remote.as_str()))
+            .and_then(|m| m["id"].as_str());
+        let mut keep = latest_wrapper.and_then(|id| messages.iter().find(|m|m.payload["id"].as_str()==Some(id)))
+            .or_else(||messages.iter().find(|m|m.remote_id.as_deref()==Some(remote.as_str())))
+            .unwrap_or_else(||messages.last().unwrap()).clone();
+        if keep.translation.is_none() {
+            keep.translation = messages.iter().rev().find(|m| m.body == keep.body && m.translation.is_some()).and_then(|m|m.translation.clone());
         }
-        keep.remote_id=Some(remote.clone());
-        db.execute("UPDATE chat_messages SET remote_id=?2,data=?3 WHERE id=?1",params![keep.id,remote,serde_json::to_string(&keep)?])?;
+        let mut local_id = messages[0].id.clone();
+        // Reconcile historical sends by their remote identity, even if their
+        // local outbox ID never appeared in chat_messages.
+        for message in &messages {
+            if let Some(old_remote) = &message.remote_id {
+                db.execute("UPDATE chat_outbox SET remote_id=?3 WHERE conversation_id=?1 AND remote_id=?2",params![conversation,old_remote,remote])?;
+            }
+        }
+        let outgoing: Option<String> = db.query_row("SELECT id FROM chat_outbox WHERE conversation_id=?1 AND remote_id=?2 ORDER BY rowid LIMIT 1",params![conversation,remote],|r|r.get(0)).optional()?;
+        if let Some(id) = outgoing { local_id = id; }
+        preserve_outbox_translation(db,&conversation,&remote,&mut keep)?;
+        for message in &messages {
+            db.execute("DELETE FROM chat_messages WHERE id=?1",[&message.id])?;
+        }
+        keep.id = local_id;
+        keep.remote_id = Some(remote.clone());
+        if super::vinted::is_offer(&keep.kind) {
+            keep.body = super::vinted::text(&keep.payload);
+            keep.translation = None;
+        }
+        db.execute("INSERT INTO chat_messages(id,conversation_id,remote_id,created_at,body,data) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![keep.id,conversation,remote,keep.created_at,keep.body,serde_json::to_string(&keep)?])?;
+        db.execute("DELETE FROM chat_outbox WHERE conversation_id=?1 AND remote_id=?2",params![conversation,remote])?;
+        // Older records lack per-row fetch timestamps; force a fresh detail
+        // reconciliation rather than treating their cached state as current.
+        db.execute("DELETE FROM chat_detail_sync WHERE conversation_id=?1",[&conversation])?;
     }
+
     Ok(())
 }
 pub fn accounts(paths: &StorePaths) -> Result<Vec<ChatAccount>, String> {
+    read_accounts(paths,None)
+}
+pub fn accounts_for_apps(paths: &StorePaths, ids: &[AppId]) -> Result<Vec<ChatAccount>, String> {
+    read_accounts(paths,Some(ids))
+}
+fn read_accounts(paths: &StorePaths, ids: Option<&[AppId]>) -> Result<Vec<ChatAccount>, String> {
     let store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
-    store
-        .list(&AppQuery::default())
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|app| strategy(&app.bundle_id).is_some())
+    let apps=(if let Some(ids)=ids { store.rv_managed_apps_for(ids) } else { store.rv_managed_apps() })
+        .map_err(|e|e.to_string())?.into_iter().filter(|app|strategy(&app.bundle_id).is_some()).collect::<Vec<_>>();
+    let mut products=crate::data::read_previews(&store,&apps)?;
+    // Native Avatar uses contain: prepare a square thumbnail off the UI thread
+    // so portrait product sources have the same bounds as its circular mask.
+    for product in products.values_mut() {
+        product.visual.image_path=product.visual.image_url.as_deref()
+            .and_then(|url|crate::assets::cached_avatar(paths,url));
+    }
+    apps.into_iter()
         .map(|app| {
             let has_auth = store.auth(&app.id).map_err(|e| e.to_string())?.is_some_and(|auth| !auth.access_token_rejected());
             let metadata: Value = serde_json::from_str(&app.metadata).unwrap_or_default();
@@ -101,11 +160,12 @@ pub fn accounts(paths: &StorePaths) -> Result<Vec<ChatAccount>, String> {
                 .and_then(|p| p.avatar_url.as_deref())
                 .and_then(|url| {
                     let mut image = ChatImage::from_url(Some(url))?;
-                    image.path = crate::assets::cached(paths, url);
+                    image.path = crate::assets::cached_avatar(paths, url);
                     Some(image)
                 });
             let can_send = has_auth;
             Ok(ChatAccount {
+                product: products.remove(&app.id).filter(|product|product.payload["_rv_deleted"]!=true),
                 id: app.id,
                 title,
                 avatar,
@@ -132,17 +192,30 @@ pub fn accounts(paths: &StorePaths) -> Result<Vec<ChatAccount>, String> {
 }
 
 pub fn conversations(paths: &StorePaths) -> Result<Vec<Conversation>, String> {
-    let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
-    store.business_transaction(|db| {
-        schema(db)?;
-        let mut statement = db.prepare("SELECT c.id,c.app_id,c.remote_id,c.title,c.preview,c.updated_at,c.unread,c.allow_reply,c.data,a.title,a.bundle_id FROM chat_conversations c JOIN app_instances a ON a.id=c.app_id WHERE a.archived=0 ORDER BY c.updated_at DESC,c.id")?;
-        let mut rows = statement.query([])?; let mut output = Vec::new();
+    let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
+    store.business_transaction(|db| { schema(db)?; read_conversations(db,None) }).map_err(|e|e.to_string())
+}
+/// UI loads only the allowed shops and does not reserve the writer for SELECT.
+pub fn conversations_for_apps(paths:&StorePaths,apps:&[AppId])->Result<Vec<Conversation>,String> {
+    if apps.is_empty() { return Ok(vec![]); }
+    let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
+    let version=store.business_read(|db| {
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='chat_schema')",[],|r|r.get(0))?;
+        if exists { Ok(Some(db.query_row("SELECT version FROM chat_schema WHERE singleton=1",[],|r|r.get::<_,i64>(0))?)) } else { Ok(None) }
+    }).map_err(|e|e.to_string())?;
+    let Some(version)=version else { return Ok(vec![]); };
+    if version!=9 { store.business_transaction(schema).map_err(|e|e.to_string())?; }
+    let ids=serde_json::to_string(&apps.iter().map(AppId::as_str).collect::<Vec<_>>()).map_err(|e|e.to_string())?;
+    store.business_read(|db|read_conversations(db,Some(&ids))).map_err(|e|e.to_string())
+}
+fn read_conversations(db:&Connection,ids:Option<&str>)->Result<Vec<Conversation>,StoreError> {
+        let mut statement = db.prepare("SELECT c.id,c.app_id,c.remote_id,c.title,c.preview,c.updated_at,c.unread,c.allow_reply,c.data,a.title,a.bundle_id FROM chat_conversations c JOIN app_instances a ON a.id=c.app_id WHERE a.archived=0 AND (?1 IS NULL OR (c.app_id IN(SELECT value FROM json_each(?1)) AND NOT EXISTS(SELECT 1 FROM app_token_sources source WHERE source.app_id=c.app_id))) ORDER BY c.updated_at DESC,c.id")?;
+        let mut rows = statement.query([ids])?; let mut output = Vec::new();
         while let Some(row) = rows.next()? {
             let mut c: Conversation = serde_json::from_str(&row.get::<_,String>(8)?)?;
             c.id=row.get(0)?; c.app_id=AppId::from_idfv(&row.get::<_,String>(1)?)?; c.remote_id=row.get(2)?; c.title=row.get(3)?; c.preview=row.get(4)?; c.updated_at=row.get(5)?; c.unread=row.get(6)?; c.allow_reply=row.get(7)?; c.account=row.get(9)?; c.bundle=row.get(10)?; output.push(c);
         }
         Ok(output)
-    }).map_err(|e|e.to_string())
 }
 pub(super) fn persist_conversations(
     db: &Connection,
@@ -151,6 +224,9 @@ pub(super) fn persist_conversations(
     detail: bool,
 ) -> Result<(), StoreError> {
     schema(db)?;
+    let metadata:String=db.query_row("SELECT metadata FROM app_instances WHERE id=?1",[app.as_str()],|r|r.get(0))?;
+    let metadata:Value=serde_json::from_str(&metadata).unwrap_or_default();
+    let own=metadata["user_id"].as_str().map(str::to_owned).or_else(||metadata["user_id"].as_u64().map(|n|n.to_string()));
     for c in rows {
         if c.app_id != *app || c.remote_id.is_empty() {
             return Err(StoreError::Invalid("会话账号归属无效".into()));
@@ -180,7 +256,19 @@ pub(super) fn persist_conversations(
             data.preview = old.preview;
             data.unread = old.unread;
         }
-        let locally_read:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_read_requests WHERE conversation_id=?1 AND requested_at>=?2)",params![data.id,data.updated_at],|r|r.get(0))?;
+        if detail {
+            if let Some((_,raw,_,updated))=&existing {
+                let old:Conversation=serde_json::from_str(raw)?;
+                let mut progress=super::reads::progress_ids(&old.payload,own.as_deref());
+                let current=super::reads::progress_ids(&data.payload,own.as_deref());
+                if *updated>c.updated_at || (*updated==c.updated_at && old.unread && !progress.is_subset(&current)) {
+                    progress.extend(current);
+                    data.payload["_rv_read_progress"]=serde_json::to_value(progress)?;
+                    data.unread=old.unread;
+                }
+            }
+        }
+        let locally_read=super::reads::covered(db,&data.id,&data.payload,own.as_deref())?;
         if locally_read {data.unread=false;}
         db.execute("INSERT INTO chat_conversations(id,app_id,remote_id,title,preview,updated_at,unread,allow_reply,detail_loaded,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(app_id,remote_id) DO UPDATE SET title=excluded.title,preview=excluded.preview,updated_at=excluded.updated_at,unread=excluded.unread,allow_reply=excluded.allow_reply,detail_loaded=MAX(chat_conversations.detail_loaded,excluded.detail_loaded),data=excluded.data",params![data.id,app.as_str(),data.remote_id,data.title,data.preview,data.updated_at,data.unread,data.allow_reply.unwrap_or(false),detail,data.to_string()])?;
     }
@@ -208,19 +296,18 @@ pub(super) fn persist_detail(
 ) -> Result<(), StoreError> {
     persist_conversations(db, app, std::slice::from_ref(&batch.conversation), true)?;
     let conversation = key(db, app, &batch.conversation.remote_id)?;
-    // legacy_action is a gateway display item without a stable entity ID.
+    // Gateway action/status display items have no stable business entity ID.
     // Replace stale wrappers only after all pages have been fetched successfully.
     if batch.next.is_none() {
-        let current:std::collections::HashSet<_>=batch.messages.iter().filter(|m|m.kind=="legacy_action").filter_map(|m|m.remote_id.as_deref()).collect();
-        let mut query=db.prepare("SELECT id,remote_id FROM chat_messages WHERE conversation_id=?1 AND json_extract(data,'$.kind')='legacy_action'")?;
+        let current:std::collections::HashSet<_>=batch.messages.iter().filter(|m|matches!(m.kind.as_str(),"legacy_action"|"legacy_status")).filter_map(|m|m.remote_id.as_deref()).collect();
+        let mut query=db.prepare("SELECT id,remote_id FROM chat_messages WHERE conversation_id=?1 AND json_extract(data,'$.kind') IN ('legacy_action','legacy_status')")?;
         let old=query.query_map([&conversation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
         drop(query);
         for (id,remote) in old {if !current.contains(remote.as_str()){db.execute("DELETE FROM chat_messages WHERE id=?1",[id])?;}}
     }
     for m in &batch.messages {
-        let remote = m
-            .remote_id
-            .as_deref()
+        let canonical = super::identity::entity_id(&m.payload).map_err(StoreError::Invalid)?;
+        let remote = canonical.as_deref().or(m.remote_id.as_deref())
             .ok_or_else(|| StoreError::Invalid("消息缺少平台 ID".into()))?;
         let id = db
             .query_row(
@@ -233,6 +320,7 @@ pub(super) fn persist_detail(
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let mut m = m.clone();
         m.id = id;
+        m.remote_id = Some(remote.to_owned());
         // Server responses do not carry our local translation/original pair.
         if m.translation.is_none() {
             let previous: Option<String> = db
@@ -254,6 +342,7 @@ pub(super) fn persist_detail(
             params![conversation, remote],
         )?;
     }
+    super::offer_rules::observe(db, app, &conversation, batch)?;
     super::customers::persist(db, app, &conversation, &batch.participants)?;
     db.execute("INSERT INTO chat_detail_sync(conversation_id,inbox_updated_at,fetched_at) VALUES(?1,?2,?3) ON CONFLICT(conversation_id) DO UPDATE SET inbox_updated_at=excluded.inbox_updated_at,fetched_at=excluded.fetched_at",params![conversation,batch.conversation.updated_at,super::service::now()])?;
     Ok(())
@@ -271,8 +360,25 @@ pub fn thread(paths: &StorePaths, conversation: &str) -> Result<Thread, String> 
     let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
     store.business_transaction(|db| {
         schema(db)?;
-        let mut query=db.prepare("SELECT data FROM chat_messages WHERE conversation_id=?1 ORDER BY created_at,id")?;
-        let messages=query.query_map([conversation],|r|r.get::<_,String>(0))?.map(|r|serde_json::from_str(&r?).map_err(StoreError::from)).collect::<Result<_,_>>()?;
+        let owner:String=db.query_row("SELECT app_id FROM chat_conversations WHERE id=?1",[conversation],|r|r.get(0))?;
+        let mut query=db.prepare("SELECT m.data,a.status FROM chat_messages m LEFT JOIN chat_offer_actions a ON a.conversation_id=m.conversation_id AND a.remote_message_id=m.remote_id WHERE m.conversation_id=?1 ORDER BY m.created_at,m.id")?;
+        let messages=query.query_map([conversation],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.map(|r| {
+            let (data,action_status)=r?;
+            let mut message: Message = serde_json::from_str(&data).map_err(StoreError::from)?;
+            if let Some(status)=action_status {
+                message.payload["_rv_offer_action_status"]=Value::String(status);
+                if let Some(remote)=message.remote_id.as_deref() {
+                    let app=rv_core::workspace::AppId::from_idfv(&owner)?;
+                    message.payload["_rv_offer_action_recovering"]=Value::Bool(super::offers::recovery_active(paths,&app,conversation,remote));
+                }
+            }
+            // Existing cached offers retain the original payload, so they can be
+            // displayed without waiting for another successful network refresh.
+            if super::vinted::is_offer(&message.kind) && !message.payload.is_null() {
+                message.body = super::vinted::text(&message.payload);
+            }
+            Ok(message)
+        }).collect::<Result<Vec<_>,StoreError>>()?;
         let mut query=db.prepare("SELECT q.id,q.body,q.created_at,q.status,q.remote_id,q.prepared_body,q.source_language,q.target_language,i.jpeg FROM chat_outbox q LEFT JOIN chat_outbox_images i ON i.outbox_id=q.id WHERE q.conversation_id=?1 ORDER BY q.created_at,q.rowid")?;
         let pending=query.query_map([conversation],|r| {
             let body:String=r.get(1)?;let prepared:Option<String>=r.get(5)?;let target:Option<String>=r.get(7)?;

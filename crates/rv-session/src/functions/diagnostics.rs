@@ -1,5 +1,5 @@
 //! Console diagnostics contain operation metadata, never request/result payloads.
-use super::{FunctionEvent, uncertain_result, service_error_code};
+use super::{FunctionEvent, service_error_code, uncertain_result};
 use serde_json::{Value, json};
 
 #[derive(Default)]
@@ -13,7 +13,10 @@ fn details(record: &Value) -> Value {
         "method": record["method"].as_str(),
         "status": record["status"].as_str(),
         "phase": record["progress"]["phase"].as_str(),
-        "stage": record["progress"]["stage"].as_str(),
+        "stage": record["result"]["stage"].as_str()
+            .or_else(|| record["error"]["stage"].as_str())
+            .or_else(|| record["progress"]["stage"].as_str()),
+        "outcome": record["result"]["outcome"].as_str(),
         "error_domain": record["error"]["domain"].as_str(),
         "error_code": record["error"]["code"].as_i64().map(Value::from)
             .or_else(|| record["error"]["code"].as_str().map(Value::from)),
@@ -31,29 +34,26 @@ fn details(record: &Value) -> Value {
 
 impl OperationLog {
     pub(super) fn record(&mut self, action: &str, event: &FunctionEvent) {
-        if !action.starts_with("app-") {
-            return;
-        }
         match event {
-            FunctionEvent::State { task: 32, record } => {
+            FunctionEvent::State { task, record } if matches!(task, 31 | 32) => {
                 let next = details(record);
                 let changed = self.last != next;
                 self.last = next;
                 if record["status"] == "completed" {
-                    if record.get("error").is_some() || uncertain_result(32, record) {
-                        tracing::error!(action, details = %self.last, "ZXTouch App-state operation failed");
+                    if record.get("error").is_some() || uncertain_result(*task, record) {
+                        tracing::error!(action, details = %self.last, "ZXTouch operation failed");
                     } else {
-                        tracing::info!(action, details = %self.last, "ZXTouch App-state operation completed");
+                        tracing::info!(action, details = %self.last, "ZXTouch operation completed");
                     }
                     self.last = Value::Null;
                 } else if changed {
-                    tracing::info!(action, details = %self.last, "ZXTouch App-state operation stage");
+                    tracing::info!(action, details = %self.last, "ZXTouch operation stage");
                 }
             }
             FunctionEvent::Error(message) | FunctionEvent::Uncertain(message) => {
                 tracing::error!(action, details = %self.last, message = %message,
                     outcome_unknown = matches!(event, FunctionEvent::Uncertain(_)),
-                    "ZXTouch App-state request failed");
+                    "ZXTouch request failed");
                 self.last = Value::Null;
             }
             _ => {}
@@ -122,6 +122,31 @@ mod tests {
         assert!(output.contains("switch-2") && output.contains("restore"));
         assert!(output.contains("手机 HTTP 回复中断"));
         assert!(!output.contains("do-not-log"));
+    }
+
+    #[test]
+    fn apple_login_failure_is_logged_without_credentials() {
+        let console = Console::default();
+        let writer = console.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            OperationLog::default().record("store-login", &FunctionEvent::State {
+                task: 31,
+                record: json!({"operation_id":"store-failure-1", "method":"signInAppStore",
+                    "status":"completed", "result":{"stage":"store_authentication", "AKPassword":"secret-pet"},
+                    "params":{"password":"secret-password"},
+                    "error":{"domain":"org.trollvnc.apple", "code":8,
+                        "message":"App Store authentication failed (response type 1; native SSServerErrorDomain/-5000)."}}),
+            });
+        });
+        let output = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("store-failure-1") && output.contains("store_authentication"));
+        assert!(output.contains("SSServerErrorDomain/-5000"));
+        assert!(!output.contains("secret-"));
     }
 
     #[test]

@@ -13,6 +13,8 @@ use gpui_component::{
 use rv_core::workspace::{TaskEntry, WorkspaceStore};
 
 pub(super) struct TasksView {
+    pub(super) automation:bool,
+    sequence: u64,
     query: Entity<InputState>,
     cron: Entity<InputState>,
     editing: Option<String>,
@@ -28,6 +30,8 @@ impl TasksView {
     pub fn new(window: &mut Window, cx: &mut Context<AddressBookApp>) -> Self {
         let owner = cx.entity().downgrade();
         Self {
+            automation:false,
+            sequence: 0,
             query: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("搜索店铺、任务类型、状态或错误")
             }),
@@ -98,7 +102,6 @@ fn kind(value: &str) -> &str {
         "refresh" => "刷新凭据",
         "chat_thread" => "会话内容",
         "chat_send" => "发送消息",
-        "chat_read" => "标记已读",
         other => other,
     }
 }
@@ -306,6 +309,7 @@ impl TableDelegate for TasksTable {
 }
 impl AddressBookApp {
     pub(super) fn subscribe_task_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.subscribe_decisions(window,cx);
         self._subscriptions.push(cx.subscribe_in(
             &self.settings.tasks.query,
             window,
@@ -317,6 +321,7 @@ impl AddressBookApp {
         ));
     }
     pub(in crate::app) fn load_task_list(&mut self, cx: &mut Context<Self>) {
+        if self.settings.tasks.automation {self.load_offer_decisions(cx);return;}
         let query = self.settings.tasks.query.read(cx).value().to_string();
         let query = match query.trim() {
             "待执行" => "pending",
@@ -335,41 +340,49 @@ impl AddressBookApp {
             "头像" | "设置头像" => "set_avatar",
             other => other,
         };
-        let result = WorkspaceStore::open(self.book.paths()).and_then(|store| {
-            let mut rows = store.query_tasks(query)?;
-            let mut titles = std::collections::HashMap::new();
-            for entry in &mut rows {
-                let id = rv_core::workspace::AppId::from_idfv(&entry.task.app_id)?;
-                if !titles.contains_key(&id) {
-                    let app = store.load(&id)?;
-                    titles.insert(
-                        id.clone(),
-                        self.home
-                            .plugins
-                            .for_bundle(&app.bundle_id)
-                            .display_title(&app),
-                    );
+        let query = query.to_owned();
+        self.settings.tasks.sequence += 1;
+        let sequence = self.settings.tasks.sequence;
+        let paths = self.book.paths().clone();
+        cx.spawn(async move |this,cx| {
+            let result = cx.background_executor().spawn(async move {
+                let store = WorkspaceStore::open(&paths)?;
+                let rows = store.query_tasks(&query)?;
+                let mut apps = std::collections::HashMap::new();
+                for entry in &rows {
+                    let id = rv_core::workspace::AppId::from_idfv(&entry.task.app_id)?;
+                    if !apps.contains_key(&id) { apps.insert(id.clone(),store.load(&id)?); }
                 }
-                entry.app_title = titles[&id].clone();
-            }
-            Ok(rows)
-        });
-        let message = result
-            .as_ref()
-            .err()
-            .map(|error| self.task_error_message("读取任务列表", None, error));
-        if let Some(message) = message {
-            self.set_error_status(message, cx);
-        }
-        let view = &mut self.settings.tasks;
-        let read_only = self.read_only;
-        view.table.update(cx, |table, cx| {
-            table.delegate_mut().rows = result.unwrap_or_default();
-            table.delegate_mut().read_only = read_only;
-            table.refresh(cx);
-            cx.notify();
-        });
-        cx.notify();
+                Ok::<_,rv_core::StoreError>((rows,apps))
+            }).await;
+            let _ = this.update(cx, |this,cx| {
+                if this.settings.tasks.sequence != sequence { return; }
+                let rows = match result {
+                    Ok((mut rows,apps)) => {
+                        for entry in &mut rows {
+                            if let Ok(id) = rv_core::workspace::AppId::from_idfv(&entry.task.app_id) {
+                                if let Some(app) = apps.get(&id) {
+                                    entry.app_title = this.home.plugins.for_bundle(&app.bundle_id).display_title(app);
+                                }
+                            }
+                        }
+                        rows
+                    }
+                    Err(error) => {
+                        this.set_error_status(this.task_error_message("读取任务列表",None,&error),cx);
+                        vec![]
+                    }
+                };
+                let read_only = this.read_only;
+                this.settings.tasks.table.update(cx, |table,cx| {
+                    table.delegate_mut().rows = rows;
+                    table.delegate_mut().read_only = read_only;
+                    table.refresh(cx);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        }).detach();
     }
     fn task_list_action(
         &mut self,
@@ -510,8 +523,14 @@ impl AddressBookApp {
     }
     pub(super) fn render_task_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.settings.tasks;
+        let tabs=gpui_component::tab::TabBar::new("task-decision-tabs").underline()
+            .selected_index(usize::from(view.automation))
+            .children([gpui_component::tab::Tab::new().label("任务列表"),gpui_component::tab::Tab::new().label("自动决策")])
+            .on_click(cx.listener(|this,index:&usize,_,cx|{this.settings.tasks.automation=*index==1;this.load_task_list(cx);cx.notify();}));
+        if view.automation {return v_flex().gap_3().child(tabs).child(self.render_offer_decisions(cx)).into_any_element();}
         v_flex()
             .id("settings-tasks")
+            .child(tabs)
             .gap_4()
             .w_full()
             .min_w_0()

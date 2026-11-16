@@ -267,8 +267,7 @@ impl SessionView {
             )
             .when_some(self.functions.account_error.clone(), |column, error| {
                 column.child(
-                    crate::typography::caption(format!("账户读取失败：{error}"), cx)
-                        .text_color(theme::muted(cx)),
+                    gpui_component::alert::Alert::error("apple-account-error", format!("账户读取失败：{error}")),
                 )
             })
     }

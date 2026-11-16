@@ -10,11 +10,12 @@ use gpui_component::{
 
 impl AddressBookApp {
     pub(crate) fn execution_mode(&self, id: &AppId) -> ExecutionMode {
-        self.home
-            .card_context
-            .get(id)
-            .map(|context| context.execution.mode)
-            .unwrap_or_default()
+        let Some(context)=self.home.card_context.get(id) else {return ExecutionMode::default();};
+        if context.execution.mode==ExecutionMode::Rv &&
+            (matches!(context.token_source,TokenSource::Phone(_)) ||
+                context.catalogue_only) {
+            ExecutionMode::Phone
+        } else {context.execution.mode}
     }
     pub(in crate::app) fn render_execution_indicator(&self, id: &AppId, cx: &App) -> AnyElement {
         let mode = self.execution_mode(id);
@@ -50,10 +51,9 @@ impl AddressBookApp {
         };
         let id = app.id.clone();
         let mode = self.execution_mode(&id);
-        let phone_sourced = WorkspaceStore::open(self.book.paths())
-            .and_then(|store| store.token_source(&id))
-            .is_ok_and(|source| matches!(source,rv_core::workspace::TokenSource::Phone(_)));
-        let to_rv = mode != ExecutionMode::ToPhone && (phone_sourced || mode == ExecutionMode::Phone);
+        let phone_sourced = self.home.card_context.get(&id)
+            .is_some_and(|context| matches!(context.token_source, TokenSource::Phone(_)));
+        let to_rv = mode != ExecutionMode::ToPhone && (phone_sourced || mode == ExecutionMode::Phone || self.home.links.get(&id).is_some_and(|links| links.iter().any(|link| self.home.takeover_candidates.contains(&(id.clone(), link.device_id)))));
         let bundle = app.bundle_id.clone();
         let links = self.home.links.get(&id).cloned().unwrap_or_default();
         let active = self.home.handoff_running.contains_key(&id);
@@ -117,12 +117,11 @@ impl AddressBookApp {
         crate::ui::confirm_execution_handoff(
             crate::ui::ExecutionHandoffPrompt {
                 title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,icon:FunctionIcon::Monitor,
-                device:self.takeover_phone_name(link.device_id),backup:link.title.clone(),
-                acknowledgement:Some("已在 Shadow 保存最新备份，并切换到其他环境"),
-            },window,cx,move|_,cx|owner.update(cx,|this,cx|this.start_shop_rv_takeover(id.clone(),link.clone(),cx)),
+                activate_on_phone:false,reset_active_on_rv:true,activation_submitted:false,device:self.takeover_phone_name(link.device_id),backup:link.title.clone(),
+            },window,cx,move|_,_,reset,_,cx|owner.update(cx,|this,cx|this.start_shop_rv_takeover(id.clone(),link.clone(),reset,cx)),
         );
     }
-    fn start_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,cx:&mut Context<Self>) {
+    fn start_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,reset:bool,cx:&mut Context<Self>) {
         let Some(view)=self.home.controls.get(&link.device_id).map(|control|control.view.clone()) else {
             self.set_error_status("请先连接关联手机",cx);return;
         };
@@ -134,10 +133,10 @@ impl AddressBookApp {
             Err(error)=>{self.set_error_status(error.to_string(),cx);return;},
         };
         let owner=view.entity_id();
-        match self.prepare_rv_takeover(&id,&bundle,&link.backup_id,link.device_id,owner,cx) {
+        match self.prepare_rv_takeover(&id,&bundle,&link.backup_id,link.device_id,owner,reset,cx) {
             Ok(command)=>{
                 if !view.update(cx,|view,cx|view.handoff_backup(command,cx)) {
-                    self.rv_takeover_finished(&id,owner,false,cx);
+                    self.rv_takeover_finished(&id,owner,Some("手机控制未就绪，请重新连接后重试"),cx);
                 }
             }
             Err(error)=>self.set_error_status(error,cx),
@@ -154,6 +153,13 @@ impl AddressBookApp {
             || self.home.backup_syncing.contains_key(&id) {
             return;
         }
+        let activation_submitted = match WorkspaceStore::open(self.book.paths()).and_then(|store| {
+            let operation = store.execution(&id)?.operation_id;
+            Ok(store.phone_handoff_activation(&id, &operation)?.is_some())
+        }) {
+            Ok(submitted) => submitted,
+            Err(error) => { self.set_error_status(error.to_string(), cx); return; }
+        };
         let owner = cx.entity();
         let device = self
             .book
@@ -166,19 +172,21 @@ impl AddressBookApp {
                 description: crate::ui::PHONE_HANDOFF_DESCRIPTION,
                 icon: FunctionIcon::Smartphone,
                 device,
+                activate_on_phone: true,
+                reset_active_on_rv: false,
+                activation_submitted,
                 backup: link.title.clone(),
-                acknowledgement: None,
             },
             window,
             cx,
-            move |_, cx| {
+            move |activate, discard, _, _, cx| {
                 owner.update(cx, |this, cx| {
-                    this.start_phone_handoff(id.clone(), link.clone(), cx)
+                    this.start_phone_handoff(id.clone(), link.clone(), activate, discard, cx)
                 });
             },
         );
     }
-    fn start_phone_handoff(&mut self, id: AppId, link: BackupLink, cx: &mut Context<Self>) {
+    fn start_phone_handoff(&mut self, id: AppId, link: BackupLink, activate: bool, discard: bool, cx: &mut Context<Self>) {
         if self.read_only
             || self.home.handoff_running.contains_key(&id)
             || self.home.backup_syncing.contains_key(&id)
@@ -212,6 +220,8 @@ impl AddressBookApp {
                     store_root: self.book.paths().root.clone(),
                     device_id: link.device_id,
                     operation_id: execution.operation_id.clone(),
+                    activate,
+                    discard_unbacked_current: discard,
                 };
                 self.home
                     .card_context
@@ -226,7 +236,7 @@ impl AddressBookApp {
                     self.set_status("RV 任务已停止，请重新连接目标手机后重试交接", cx);
                 }
                 self.reload_shop_tasks(cx);
-                self.reload_home(cx);
+                cx.notify();
             }
             Err(error) => {
                 tracing::error!(app_id=id.as_str(),error=%error,"Phone handoff preparation failed");
@@ -249,13 +259,7 @@ impl AddressBookApp {
         else {
             return false;
         };
-        let available = device.is_some_and(|device| {
-            WorkspaceStore::open(self.book.paths()).is_ok_and(|store| {
-                store.execution(&id).is_ok_and(|execution| {
-                    store.validate_rv_takeover(&id, device, &execution.operation_id).is_ok()
-                })
-            })
-        });
+        let available = device.is_some_and(|device| self.home.takeover_candidates.contains(&(id.clone(), device)));
         available && !self.home.handoff_running.contains_key(&id)
             && !self.home.backup_syncing.contains_key(&id)
     }
@@ -272,9 +276,11 @@ impl AddressBookApp {
         backup: &str,
         device: ConnectionId,
         owner: EntityId,
+        reset: bool,
         cx: &mut Context<Self>,
     ) -> Result<rv_session::AppCommand, String> {
-        if !self.rv_takeover_available(bundle, backup, Some(device)) {
+        if self.read_only || rv_business::strategy(bundle).is_none()
+            || self.home.handoff_running.contains_key(id) || self.home.backup_syncing.contains_key(id) {
             return Err("请选择提供账号凭据的手机备份，或等待当前同步完成".into());
         }
         let command = WorkspaceStore::open(self.book.paths())
@@ -286,6 +292,7 @@ impl AddressBookApp {
                 let execution = store.execution(id)?;
                 store.validate_rv_takeover(id, device, &execution.operation_id)?;
                 Ok(rv_session::AppCommand::TakeoverBackup {
+                    backup_and_reset_active: reset,
                     app_id: id.clone(),
                     bundle: bundle.into(),
                     backup: backup.into(),
@@ -306,7 +313,7 @@ impl AddressBookApp {
         &mut self,
         id: &AppId,
         owner: EntityId,
-        success: bool,
+        failure: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -317,17 +324,33 @@ impl AddressBookApp {
         {
             return;
         }
+        let success = failure.is_none();
         self.home.handoff_running.remove(id);
-        self.set_status(
-            if success {
-                "已采用手机备份凭据，Token 由 RV 刷新；已停止的任务保持停止"
-            } else {
-                "交给 RV 未完成，原凭据和 Token 来源保持不变"
-            },
-            cx,
-        );
+        if success {
+            let paths = self.book.paths().clone();
+            let id = id.clone();
+            cx.spawn(async move |this, cx| {
+                let query_id = id.clone();
+                let result = cx.background_executor().spawn(async move {
+                    rv_business::tasks::initialize(&paths, &query_id)
+                }).await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Err(error) = result {
+                        tracing::error!(app_id=id.as_str(), %error, "Task initialization after RV takeover failed");
+                        this.set_error_status("已交给 RV，但任务配置创建失败，请查看日志", cx);
+                    }
+                    if this.home.editing.as_ref().is_some_and(|app| app.id == id) {
+                        this.reload_shop_tasks(cx);
+                    }
+                });
+            }).detach();
+        }
+        self.set_status(match failure {
+            None => "已采用手机备份凭据，Token 由 RV 刷新；已停止的任务保持停止".into(),
+            Some(message) => format!("交给 RV 未完成：{message}"),
+        }, cx);
         self.refresh_editing_baseline(id);
-        self.reload_home(cx);
+        cx.notify();
         if self.home.editing.as_ref().is_some_and(|app| app.id == *id) {
             self.reload_shop_tasks(cx);
         }
@@ -336,7 +359,8 @@ impl AddressBookApp {
         &mut self,
         id: &AppId,
         owner: EntityId,
-        success: bool,
+        activate: bool,
+        failure: Option<&str>,
         cx: &mut Context<Self>,
     ) {
         if self
@@ -348,15 +372,12 @@ impl AddressBookApp {
             return;
         }
         self.home.handoff_running.remove(id);
-        self.set_status(
-            if success {
-                "备份已回写校验，手机接管；请使用 Shadow 恢复，RV 任务保持停止"
-            } else {
-                "交接未完成，RV 任务保持停止，请连接原目标手机重试"
-            },
-            cx,
-        );
-        self.reload_home(cx);
+        self.set_status(match failure {
+            Some(message) => format!("交接未完成：{message}。RV 任务保持停止"),
+            None if activate => "已交给手机并恢复为当前环境，未自动启动 App；RV 任务保持停止".into(),
+            None => "备份已回写校验，手机接管；RV 任务保持停止".into(),
+        }, cx);
+        cx.notify();
         if self.home.editing.as_ref().is_some_and(|app| app.id == *id) {
             self.reload_shop_tasks(cx);
         }

@@ -67,10 +67,20 @@ pub fn queue(
     conversation: &str,
     image: &PreparedImage,
 ) -> Result<String, String> {
+    queue_impl(paths,app,conversation,image,"",false)
+}
+pub fn queue_with_text(paths:&StorePaths,app:&AppId,conversation:&str,image:&PreparedImage,text:&str)->Result<String,String> {
+    queue_impl(paths,app,conversation,image,text,true)
+}
+fn queue_impl(paths:&StorePaths,app:&AppId,conversation:&str,image:&PreparedImage,text:&str,clear_draft:bool)->Result<String,String> {
+    if text.len()>16384 {return Err("图片文字过长".into());}
     let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
     let instance = store.load(app).map_err(|e| e.to_string())?;
     if !strategy(&instance.bundle_id).is_some_and(|p| p.capabilities().upload) {
         return Err("此 App 不支持发送图片".into());
+    }
+    if !text.is_empty() && !strategy(&instance.bundle_id).is_some_and(|p|p.capabilities().text) {
+        return Err("此 App 不支持图片附带文字".into());
     }
     queue::writable(&mut store, app).map_err(|e| e.to_string())?;
     store.business_transaction(|db|{
@@ -79,8 +89,9 @@ pub fn queue(
         if allowed!=Some(true) {return Err(StoreError::Invalid("此会话不允许发送图片".into()));}
         crate::tasks::admit_access_token(db,app.as_str(),None)?;
         let now=service::now();let id=uuid::Uuid::new_v4().to_string();
-        db.execute("INSERT INTO chat_outbox(id,conversation_id,body,created_at,status,available_at,updated_at) VALUES(?1,?2,'',?3,'pending',?3,?3)",params![id,conversation,now])?;
+        db.execute("INSERT INTO chat_outbox(id,conversation_id,body,created_at,status,available_at,updated_at) VALUES(?1,?2,?4,?3,'pending',?3,?3)",params![id,conversation,now,text])?;
         db.execute("INSERT INTO chat_outbox_images(outbox_id,jpeg) VALUES(?1,?2)",params![id,image.jpeg])?;
+        if clear_draft {db.execute("DELETE FROM chat_drafts WHERE conversation_id=?1 AND body=?2",params![conversation,text])?;}
         Ok(id)
     }).map_err(|e|e.to_string())
 }

@@ -17,7 +17,7 @@ pub struct AppAuth {
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
-/// Display-only expiry metadata. JWT claims are not a signature/validity check.
+/// Expiry metadata for display and request admission; JWT claims do not verify signatures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TokenExpirations {
     pub access: Option<i64>,
@@ -47,6 +47,9 @@ fn jwt_expiry(token: &str) -> Option<i64> {
 impl AppAuth {
     pub fn access_token_rejected(&self)->bool {self.extra.get("access_token_rejected").and_then(serde_json::Value::as_bool)==Some(true)}
 
+    pub fn access_token_expired_at(&self, now:i64)->bool {
+        self.token_expirations().access.is_some_and(|expires|expires<=now)
+    }
     pub fn token_expirations(&self) -> TokenExpirations {
         let refresh = if self
             .refresh_token
@@ -237,7 +240,8 @@ impl WorkspaceStore {
         metadata["profile"] = profile["metadata"].clone();
         app.metadata = metadata.to_string();
         // No raw reply/credential material is written to searchable metadata.
-        self.db.execute_batch("SAVEPOINT import_profile")?;
+        let own_transaction = self.db.is_autocommit();
+        self.db.execute_batch(if own_transaction { "BEGIN IMMEDIATE" } else { "SAVEPOINT import_profile" })?;
         let checkpoint = self.changes.checkpoint();
         // A historical phone backup must not replace a newer host-refreshed token pair.
         let result = (|| {
@@ -272,13 +276,13 @@ impl WorkspaceStore {
         })();
         match result {
             Ok(()) => {
-                self.db.execute_batch("RELEASE import_profile")?;
+                self.db.execute_batch(if own_transaction { "COMMIT" } else { "RELEASE import_profile" })?;
                 self.publish_changes();
                 Ok(())
             }
             Err(error) => {
                 self.db
-                    .execute_batch("ROLLBACK TO import_profile; RELEASE import_profile")?;
+                    .execute_batch(if own_transaction { "ROLLBACK" } else { "ROLLBACK TO import_profile; RELEASE import_profile" })?;
                 self.changes.restore(checkpoint);
                 Err(error)
             }

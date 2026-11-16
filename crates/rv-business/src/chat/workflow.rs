@@ -69,10 +69,13 @@ impl crate::OfflineRunner {
      let pending=db.query_row("SELECT q.id,c.remote_id,COALESCE(q.prepared_body,q.body),i.jpeg FROM chat_outbox q JOIN chat_conversations c ON c.id=q.conversation_id LEFT JOIN chat_outbox_images i ON i.outbox_id=q.id WHERE c.app_id=?1 AND (?3 IS NULL OR c.id=?3) AND q.status='pending' AND q.available_at<=?2 AND c.allow_reply=1 AND NOT EXISTS(SELECT 1 FROM chat_outbox earlier WHERE earlier.conversation_id=q.conversation_id AND earlier.status='pending' AND (earlier.created_at<q.created_at OR (earlier.created_at=q.created_at AND earlier.rowid<q.rowid))) AND NOT EXISTS(SELECT 1 FROM chat_outbox active WHERE active.conversation_id=q.conversation_id AND active.status IN ('sending','submitted','unknown')) ORDER BY q.created_at,q.rowid LIMIT 1",params![id.as_str(),now(),conversation],|r|Ok(Pending{id:r.get(0)?,conversation:r.get(1)?,body:r.get(2)?,image:r.get(3)?})).optional()?;
      Ok((pending,Vec::new()))
     },
-    Workflow::Read=>{let mut stmt=db.prepare("SELECT c.remote_id FROM chat_read_requests r JOIN chat_conversations c ON c.id=r.conversation_id WHERE c.app_id=?1 AND (?2 IS NULL OR c.id=?2) ORDER BY r.requested_at LIMIT 1")?;let list=stmt.query_map(params![id.as_str(),conversation],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;Ok((None,list))},
+    Workflow::Read=>{let mut stmt=db.prepare("SELECT c.remote_id FROM chat_read_requests r JOIN chat_conversations c ON c.id=r.conversation_id WHERE c.app_id=?1 AND (?2 IS NULL OR c.id=?2) AND EXISTS(SELECT 1 FROM chat_read_targets t WHERE t.conversation_id=c.id) ORDER BY r.requested_at LIMIT 1")?;let list=stmt.query_map(params![id.as_str(),conversation],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;Ok((None,list))},
     Workflow::Sync=>Ok((None,Vec::new())),
    }
   }).map_err(|e|e.to_string())?;
+        let read_snapshots=if matches!(workflow,Workflow::Read) {
+            store.business_read(|db|work.1.iter().map(|remote|super::reads::snapshot(db,id,remote).map(|targets|(remote.clone(),targets))).collect::<Result<std::collections::HashMap<_,_>,_>>()).map_err(|e|e.to_string())?
+        } else {std::collections::HashMap::new()};
         if work.0.is_none() && work.1.is_empty() && !matches!(workflow,Workflow::Sync) {
             if let Some(task)=task {
                 let claimed=store.claim_task_when(task,|db|crate::tasks::admit_access_token(db,id.as_str(),Some(&task.id))).map_err(|e|e.to_string())?;
@@ -119,7 +122,7 @@ impl crate::OfflineRunner {
                         .chat_upload_image(plugin, &auth, image.clone())
                         .await?;
                     route.validate_binding(paths, id)?;
-                    plugin.reply_image(&pending.conversation, &reference)?
+                    plugin.reply_image_with_text(&pending.conversation, &reference, &pending.body)?
                 } else {
                     if !plugin.capabilities().text {
                         return Err("此会话不支持发送文字".into());
@@ -159,9 +162,8 @@ impl crate::OfflineRunner {
                         if !plugin.capabilities().mark_read {
                             return Err("此 App 不支持已读操作".into());
                         }
-                        runner
-                            .chat_exchange(plugin.mark_read(remote)?, &auth, true)
-                            .await?;
+                        let reply=runner.chat_exchange(plugin.mark_read(remote)?, &auth, true).await?;
+                        if reply.get("code").is_some_and(|code|code.as_i64()!=Some(0)) {return Err("平台未确认已读请求".into());}
                     }
                     Workflow::Sync => {
                         let result = runner
@@ -222,7 +224,9 @@ impl crate::OfflineRunner {
 
      if let Some(pending)=&work.0{repository::finish_send(db,&pending.id,"submitted",remote.as_deref())?;if task.is_some(){queue::wake(db,id,"chat_threads")?;}}
      for batch in &batches{repository::persist_detail(db,id,batch)?;}
-     if matches!(workflow,Workflow::Read){for remote in &work.1{let key=repository::key(db,id,remote)?;db.execute("UPDATE chat_conversations SET unread=0,data=json_set(data,'$.unread',json('false')) WHERE id=?1",[&key])?;db.execute("DELETE FROM chat_read_requests WHERE conversation_id=?1",[key])?;}if task.is_some(){queue::wake(db,id,"notifications")?;}}
+     if matches!(workflow,Workflow::Read){for remote in &work.1 {
+         super::reads::acknowledge(db,id,remote,read_snapshots.get(remote).map(Vec::as_slice).unwrap_or(&[]))?;
+     }}
      Ok(())
                 };
                 let committed=if let Some(claimed)=&claimed {
@@ -261,15 +265,6 @@ impl crate::OfflineRunner {
                                     "UPDATE chat_outbox SET error=?2,updated_at=?3 WHERE id=?1",
                                     params![pending.id, error, now()],
                                 )?;
-                            }
-                            if matches!(workflow, Workflow::Read) && definite && !error.starts_with("HTTP 401：") {
-                                for remote in &work.1 {
-                                    let key = repository::key(db, id, remote)?;
-                                    db.execute(
-                                        "DELETE FROM chat_read_requests WHERE conversation_id=?1",
-                                        [key],
-                                    )?;
-                                }
                             }
                             Ok(())
                 };
@@ -316,6 +311,9 @@ mod tests {
             .find(|c| c.app_id == *id)
             .unwrap()
             .id
+    }
+    fn mark_incoming(store:&mut WorkspaceStore,key:&str) {
+        store.business_transaction(|db| {db.execute("UPDATE chat_messages SET data=json_set(data,'$.outgoing',json('false')) WHERE conversation_id=?1",[key])?;Ok(())}).unwrap();
     }
     fn ready(store: &mut WorkspaceStore, id: &AppId, key: &str) -> AppTask {
         let task = store
@@ -396,7 +394,7 @@ mod tests {
         let second = super::super::queue_message(&paths, &ids[0], &conversation, "第二条").unwrap();
         assert_ne!(first, second);
         assert_eq!(store.tasks(&ids[0]).unwrap().len(), count);
-        assert_eq!(count, 8);
+        assert_eq!(count, 7);
         assert_eq!(super::super::draft(&paths, &conversation).unwrap(), "");
         let read = super::super::thread(&paths, &conversation).unwrap();
         assert_eq!(read.pending.len(), 2);
@@ -571,7 +569,7 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(store.configured_tasks(&ids[0]).unwrap().len(), 8);
+        assert_eq!(store.configured_tasks(&ids[0]).unwrap().len(), 7);
     }
     #[tokio::test]
     async fn interrupted_send_is_not_replayed_and_phone_ownership_allows_valid_token() {
@@ -610,7 +608,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delayed_queue_head_preserves_order_and_definite_read_failure_consumes_intent() {
+    async fn delayed_queue_head_preserves_order_and_read_failure_preserves_intent() {
         let (_dir, paths, mut store, ids) = fixture();
         let conversation = provision(&paths, &mut store, &ids[0]);
         let first = super::super::queue_message(&paths, &ids[0], &conversation, "first").unwrap();
@@ -644,13 +642,12 @@ mod tests {
                 .iter()
                 .all(|m| m.status == "pending")
         );
-        super::super::request_read(&paths, &ids[0], &conversation).unwrap();
+        mark_incoming(&mut store,&conversation);super::super::request_read(&paths, &ids[0], &conversation).unwrap();
         let (mock, http) = server(vec![(403, json!({"error":"denied"}).to_string())]).await;
-        let task = ready(&mut store, &ids[0], "chat_read");
         assert!(
             crate::OfflineRunner::new(None)
                 .unwrap()
-                .chat_workflow_with(&paths, &ids[0], &task, Workflow::Read, &mock)
+                .chat_workflow_execute(&paths, &ids[0], None, Workflow::Read, &mock,Some(&conversation))
                 .await
                 .is_err()
         );
@@ -660,7 +657,7 @@ mod tests {
                 assert_eq!(
                     db.query_row("SELECT count(*) FROM chat_read_requests", [], |r| r
                         .get::<_, i64>(0))?,
-                    0
+                    1
                 );
                 Ok(())
             })
@@ -906,12 +903,12 @@ mod tests {
     #[tokio::test]
     async fn manual_mark_read_only_consumes_selected_conversation_without_tasks() {
         let (_dir,paths,mut store,ids)=fixture();let first=provision(&paths,&mut store,&ids[0]);
-        let other_remote="01a0d934-4000-7cdd-b5ab-a42ed00a00dd";let mut reply=detail();reply["id"]=json!(other_remote);reply["messages"]=json!([]);
+        let other_remote="01a0d934-4000-7cdd-b5ab-a42ed00a00dd";let mut reply=detail();reply["id"]=json!(other_remote);reply["messages"][0]["conversation_id"]=json!(other_remote);reply["messages"][0]["id"]=json!("second-message");reply["messages"][0]["sender_id"]=json!("456");
         let batch=super::super::vinted::VintedChat.parse_detail(&store.load(&ids[0]).unwrap(),other_remote,&reply).unwrap();
         store.business_transaction(|db|repository::persist_detail(db,&ids[0],&batch)).unwrap();
         let second=super::super::conversations(&paths).unwrap().into_iter().find(|c|c.remote_id==other_remote).unwrap().id;
         let before=store.tasks(&ids[0]).unwrap();
-        super::super::request_read(&paths,&ids[0],&first).unwrap();super::super::request_read(&paths,&ids[0],&second).unwrap();
+        mark_incoming(&mut store,&first);super::super::request_read(&paths,&ids[0],&first).unwrap();mark_incoming(&mut store,&second);super::super::request_read(&paths,&ids[0],&second).unwrap();
         let (mock,http)=server(vec![(204,String::new())]).await;
         crate::OfflineRunner::new(None).unwrap().chat_workflow_execute(&paths,&ids[0],None,Workflow::Read,&mock,Some(&second)).await.unwrap();
         let requests=http.await.unwrap();assert!(requests[0].contains(other_remote));
@@ -924,7 +921,7 @@ mod tests {
     async fn manual_read_401_preserves_intent_and_new_token_can_finish_it() {
         let (_dir,paths,mut store,ids)=fixture();let key=provision(&paths,&mut store,&ids[0]);
         let before=store.tasks(&ids[0]).unwrap();
-        super::super::request_read(&paths,&ids[0],&key).unwrap();
+        mark_incoming(&mut store,&key);super::super::request_read(&paths,&ids[0],&key).unwrap();
         let runner=crate::OfflineRunner::new(None).unwrap();
         let (denied,http)=server(vec![(401,json!({"message":"Authorization failed."}).to_string())]).await;
         assert!(runner.chat_workflow_execute(&paths,&ids[0],None,Workflow::Read,&denied,Some(&key)).await.is_err());http.await.unwrap();
@@ -942,6 +939,25 @@ mod tests {
                 assert!(current.next_run_at.unwrap()<=now()+1,"401 wakes the already-enabled RV refresh");
             } else { assert_eq!(current,&previous,"manual read creates no business tasks"); }
         }
+    }
+
+    #[tokio::test]
+    async fn image_caption_uses_one_upload_and_one_reply_with_both_fields() {
+        let (_dir,paths,mut store,ids)=fixture();
+        let conversation=provision(&paths,&mut store,&ids[0]);
+        let path=paths.root.join("caption-fixture.png");
+        image::RgbImage::from_pixel(20,10,image::Rgb([255,200,0])).save(&path).unwrap();
+        let image=super::super::images::prepare(&path).unwrap();
+        super::super::save_draft(&paths,&conversation,"Bonjour avec photo").unwrap();
+        let queued=super::super::images::queue_with_text(&paths,&ids[0],&conversation,&image,"Bonjour avec photo").unwrap();
+        let reference="4eedea8f-dd41-4458-8127-d04a5de14858";
+        let (mock,http)=server(vec![(200,json!({"code":0,"temp_uuid":reference}).to_string()),(201,json!({"conversation_id":REMOTE,"message_type":"reply_plain","data":{"id":"7002","content":"Bonjour avec photo"}}).to_string())]).await;
+        let task=ready(&mut store,&ids[0],"chat_send");
+        crate::OfflineRunner::new(None).unwrap().chat_workflow_with(&paths,&ids[0],&task,Workflow::Send,&mock).await.unwrap();
+        let requests=http.await.unwrap();assert_eq!(requests.len(),2);
+        let body:Value=serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body["content"],"Bonjour avec photo");assert_eq!(body["photo_temp_uuids"],json!([reference]));
+        let t=super::super::thread(&paths,&conversation).unwrap();assert_eq!(t.pending.len(),1);assert_eq!(t.pending[0].id,queued);assert_eq!(t.pending[0].body,"Bonjour avec photo");assert_eq!(t.pending[0].images.len(),1);
     }
 
 }

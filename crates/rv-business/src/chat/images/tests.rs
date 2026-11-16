@@ -106,3 +106,17 @@ fn uploaded_reference_and_legacy_photo_message_use_exact_platform_ids() {
         .unwrap();
     assert!(batch.messages[0].images.is_empty());
 }
+
+#[test]
+fn composer_image_and_caption_are_one_durable_intent() {
+    let (_dir,paths,mut store,ids)=fixture();
+    let batch=super::super::vinted::VintedChat.parse_detail(&store.load(&ids[0]).unwrap(),REMOTE,&detail()).unwrap();
+    store.business_transaction(|db|repository::persist_detail(db,&ids[0],&batch)).unwrap();
+    let c=super::super::conversations(&paths).unwrap().remove(0);
+    super::super::save_draft(&paths,&c.id,"image caption").unwrap();
+    let id=queue_with_text(&paths,&ids[0],&c.id,&prepared(),"image caption").unwrap();
+    let pending=super::super::thread(&paths,&c.id).unwrap().pending;
+    assert_eq!(pending.len(),1);assert_eq!(pending[0].id,id);assert_eq!(pending[0].body,"image caption");assert_eq!(pending[0].images.len(),1);
+    assert_eq!(super::super::draft(&paths,&c.id).unwrap(),"");
+    assert!(queue_with_text(&paths,&ids[1],&c.id,&prepared(),"wrong account").is_err());
+}

@@ -2,6 +2,7 @@ use super::super::apps_ui::app_icon;
 use super::*;
 use gpui_component::{Sizable as _, menu::{DropdownMenu, PopupMenuItem}};
 use rv_session::AppCommand;
+use gpui_component::scroll::ScrollableElement as _;
 
 // Same system exclusions as native AppState; native entitlement checks still apply.
 fn backup_candidate(id: &str) -> bool {
@@ -44,6 +45,9 @@ pub(super) struct EnvironmentUi {
     apps: Vec<rv_core::AppShortcut>,
     catalog_open: bool,
     records: Vec<Backup>,
+    list: ListState,
+    #[cfg(test)]
+    rendered: std::cell::Cell<usize>,
     baselines: Vec<Backup>,
     current: Option<String>,
     loaded: bool,
@@ -75,6 +79,9 @@ impl EnvironmentUi {
                 .collect(),
             catalog_open: false,
             records: vec![],
+            list: ListState::new(0, ListAlignment::Top, px(200.)).measure_all(),
+            #[cfg(test)]
+            rendered: Default::default(),
             baselines: vec![],
             current: None,
             loaded: false,
@@ -86,6 +93,7 @@ impl EnvironmentUi {
     }
     pub fn clear_records(&mut self) {
         self.records.clear();
+        self.list.reset(0);
         self.baselines.clear();
         self.current = None;
         self.loaded = false;
@@ -96,14 +104,9 @@ impl EnvironmentUi {
     }
 }
 impl SessionView {
-    pub(crate) fn continue_initial_profiles(&mut self, device: rv_core::ConnectionId, commands: Vec<AppCommand>, cx: &mut Context<Self>) -> bool {
-        if self.phase != Phase::Connected || self.view_only() || self.req.connection_id != Some(device) { return false; }
-        for command in commands { self.handle.app(command); }
-        cx.notify();
-        true
-    }
     pub(crate) fn can_handoff_backup(&self) -> bool {
         self.phase == Phase::Connected && !self.view_only() && !self.functions.app_state_unsettled()
+            && self.pending_home_delete.is_none()
     }
     pub(crate) fn handoff_backup(&mut self, command: AppCommand, cx: &mut Context<Self>) -> bool {
         if !self.can_handoff_backup() {
@@ -117,30 +120,27 @@ impl SessionView {
         true
     }
     pub(in crate::session_window) fn phone_handoff_result(
-        &mut self,
-        saved: bool,
-        cx: &mut Context<Self>,
+        &mut self, activate: bool, failure: Option<&str>, cx: &mut Context<Self>,
     ) {
-        self.functions.message = if saved {
-            "手机备份已回写校验，RV 任务保持停止"
-        } else {
-            "交接未完成，RV 任务保持停止，请查看日志并重试"
-        }
-        .into();
+        self.functions.message = match failure {
+            Some(message) => format!("交接未完成：{message}。RV 任务保持停止"),
+            None if activate => "最新备份已交回手机并恢复为当前环境；未自动启动 App，RV 任务保持停止".into(),
+            None => "手机备份已回写校验；RV 任务保持停止".into(),
+        }.into();
         cx.notify();
     }
-    pub(in crate::session_window) fn backup_profile_result(
+    pub(crate) fn backup_profile_result(
         &mut self,
         saved: bool,
         failure: Option<&str>,
+        progress: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.functions.message = if saved {
-            "账号备份已保存到 RV"
+        self.functions.message = progress.unwrap_or_else(|| if saved {
+            "本批账号备份同步完成".into()
         } else {
-            failure.unwrap_or("账号备份保存失败，请查看日志")
-        }
-        .into();
+            failure.unwrap_or("账号备份保存失败，请查看日志").into()
+        }).into();
         cx.notify();
     }
     pub(crate) fn home_connected(&self) -> bool {
@@ -196,28 +196,57 @@ impl SessionView {
         backup: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        self.check_home_backup_delete(&app, bundle, backup)?;
+        let backup = format!("snapshot:{}", app.as_str());
+        let scope = format!("card-delete-{}", uuid::Uuid::new_v4());
+        self.pending_home_delete = Some((app, bundle.into(), backup.clone(), scope.clone()));
+        self.handle.function(FunctionCommand::Scoped {
+            id: scope,
+            command: Box::new(FunctionCommand::Invoke {
+                id: "app-delete".into(),
+                text: format!("App={bundle}\n备份={backup}"),
+            }),
+        });
+        cx.notify();
+        Ok(())
+    }
+    pub(crate) fn check_home_backup_delete(
+        &self,
+        app: &rv_core::workspace::AppId,
+        bundle: &str,
+        backup: &str,
+    ) -> Result<(), String> {
         if !self.home_connected() || self.view_only() {
             return Err("手机控制未连接或仅查看".into());
         }
         if self.pending_home_delete.is_some()
             || self.functions.app_state_unsettled()
             || self.functions.busy
+            || self.functions.registration_busy()
+            || self.apps.mutations_pending()
         {
             return Err("请先完成手机上的当前操作".into());
         }
-        if !backup.starts_with("snapshot:")
+        if !rv_session::valid_bundle_id(bundle)
+            || backup.strip_prefix("snapshot:")
+            .and_then(|id| rv_core::workspace::AppId::from_idfv(id).ok()).as_ref() != Some(app)
             || bundle.contains(['\n', '\r'])
             || backup.contains(['\n', '\r'])
         {
             return Err("备份标识无效".into());
         }
-        self.pending_home_delete = Some(app);
-        self.handle.function(FunctionCommand::Invoke {
-            id: "app-delete".into(),
-            text: format!("App={bundle}\n备份={backup}"),
+        Ok(())
+    }
+    pub(in crate::session_window) fn interrupt_home_backup_delete(&mut self, cx: &mut Context<Self>) {
+        let Some((app, _, _, _)) = self.pending_home_delete.take() else { return; };
+        let book = self.address_book.clone();
+        cx.defer(move |cx| {
+            if let Some(book) = book.and_then(|book| book.upgrade()) {
+                book.update(cx, |book, cx| book.home_backup_deleted(app,
+                    Err("手机已断线，删除结果未知；请先核对手机备份，本地卡片已保留".into()), cx));
+            }
         });
         cx.notify();
-        Ok(())
     }
     pub(in crate::session_window) fn receive_home_delete(
         &mut self,
@@ -225,10 +254,12 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.pending_home_delete.is_none() {
-            return false;
+            return matches!(event, FunctionEvent::ForOperation { id, .. } if id.starts_with("card-delete-"));
         }
+        let scope = &self.pending_home_delete.as_ref().unwrap().3;
         let event = match event {
-            FunctionEvent::ForOperation { id, event } if id == "app-delete" => event.as_ref(),
+            FunctionEvent::ForOperation { id, event } if id == scope => event.as_ref(),
+            FunctionEvent::ForOperation { id, .. } if id.starts_with("card-delete-" ) => return true,
             FunctionEvent::Error(_) | FunctionEvent::Uncertain(_) => event,
             _ => return false,
         };
@@ -238,6 +269,10 @@ impl SessionView {
                     Err("手机删除结果未知，请先核对手机备份；本地卡片已保留".into())
                 } else if record.get("error").is_some() {
                     Err(super::functions_ui::function_error_message(record).to_string())
+                } else if self.pending_home_delete.as_ref().is_none_or(|(_, bundle, backup, _)| {
+                    !rv_session::functions::confirmed_backup_deletion(record, bundle, backup)
+                }) {
+                    Err("手机删除结果与所选备份不一致，本地卡片已保留".into())
                 } else {
                     Ok(())
                 })
@@ -248,7 +283,7 @@ impl SessionView {
             _ => None,
         };
         if let Some(result) = result {
-            let app = self.pending_home_delete.take().unwrap();
+            let (app, _, _, _) = self.pending_home_delete.take().unwrap();
             if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                 book.update(cx, |book, cx| book.home_backup_deleted(app, result, cx));
             }
@@ -297,7 +332,7 @@ impl SessionView {
         {
             self.functions.target_app = Some((app.bundle_id, app.name));
             self.functions.environment.clear_records();
-            self.refresh_environment(cx);
+            if !self.show_cached_environment(cx) { self.refresh_environment(cx); }
         } else {
             self.functions.message = "此 App 未安装在选中设备上".into();
             cx.notify();
@@ -386,10 +421,11 @@ impl SessionView {
             })
     }
     pub(in crate::session_window) fn app_environment_busy(&self) -> bool {
-        self.functions.selected.is_some_and(|spec| spec.task == 32) && self.environment_locked()
+        self.environment_locked()
     }
     pub(super) fn environment_locked(&self) -> bool {
-        self.functions.selected.is_some_and(|spec| spec.task == 32) && self.functions.busy
+        self.pending_home_delete.is_some()
+            || (self.functions.selected.is_some_and(|spec| spec.task == 32) && self.functions.busy)
     }
     pub(in crate::session_window) fn open_app_environment(
         &mut self,
@@ -452,7 +488,60 @@ impl SessionView {
         self.functions.target_app = Some((id.into(), name.into()));
         self.functions.environment.run = None;
         self.functions.environment.clear_records();
-        self.refresh_environment(cx);
+        if !self.show_cached_environment(cx) { self.refresh_environment(cx); }
+    }
+    fn present_environment_catalogue(&mut self,app_id:&str,result:&serde_json::Value) {
+        let app_id=app_id.to_owned();
+            let archives: Vec<Backup> = result["backups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["kind"] == "snapshot" || row["kind"] == "baseline")
+                .filter_map(|row| {
+                    let id = row["backup_id"].as_str()?.to_string();
+                    Some(Backup {
+                        app: app_id.clone(),
+                        snapshot: row["kind"] == "snapshot",
+                        owner: match row.get("owner") {
+                            None => Some("phone"),
+                            Some(value) if value == "phone" => Some("phone"),
+                            Some(value) if value == "rv" => Some("rv"),
+                            _ => None,
+                        },
+                        name: row["display_name"]
+                            .as_str()
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or(&id)
+                            .to_string(),
+                        note: row["note"].as_str().unwrap_or("").into(),
+                        date: row["date"].as_str().unwrap_or("").into(),
+                        id,
+                    })
+                })
+                .collect();
+            let (snapshots, baselines): (Vec<Backup>, Vec<Backup>) = archives.into_iter().partition(|backup| backup.snapshot);
+            self.functions.environment.list.reset(snapshots.len());
+            self.functions.environment.records = snapshots;
+            self.functions.environment.baselines = baselines;
+            self.functions.environment.current =
+                result["current_backup_id"].as_str().map(str::to_owned);
+            self.functions.environment.restore_pending =
+                result["restore_pending"].as_bool().unwrap_or(false);
+        self.functions.environment.loaded=true;
+        self.functions.selected=None;
+    }
+    fn show_cached_environment(&mut self,cx:&mut Context<Self>)->bool {
+        let Some((bundle,_))=self.functions.target_app.as_ref() else { return false; };
+        let Some(device)=self.req.connection_id else { return false; };
+        let Some(paths)=self.apps.cache_paths.as_ref() else { return false; };
+        let cached=rv_core::workspace::WorkspaceStore::open(paths).and_then(|store|store.phone_state(device,bundle));
+        let Ok(Some(cached))=cached else { return false; };
+        if cached["bundle_id"].as_str()!=Some(bundle.as_str()) || !cached["backups"].is_array() { return false; }
+        let bundle=bundle.clone();
+        self.present_environment_catalogue(&bundle,&cached);
+        self.functions.message="".into();
+        cx.notify();
+        true
     }
     fn refresh_environment(&mut self, cx: &mut Context<Self>) {
         if self.environment_locked()
@@ -527,56 +616,17 @@ impl SessionView {
                 return;
             }
             let app_id = id.clone();
-            let archives: Vec<Backup> = result["backups"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|row| row["kind"] == "snapshot" || row["kind"] == "baseline")
-                .filter_map(|row| {
-                    let id = row["backup_id"].as_str()?.to_string();
-                    Some(Backup {
-                        app: app_id.clone(),
-                        snapshot: row["kind"] == "snapshot",
-                        owner: match row.get("owner") {
-                            None => Some("phone"),
-                            Some(value) if value == "phone" => Some("phone"),
-                            Some(value) if value == "rv" => Some("rv"),
-                            _ => None,
-                        },
-                        name: row["display_name"]
-                            .as_str()
-                            .filter(|name| !name.is_empty())
-                            .unwrap_or(&id)
-                            .to_string(),
-                        note: row["note"].as_str().unwrap_or("").into(),
-                        date: row["date"].as_str().unwrap_or("").into(),
-                        id,
-                    })
-                })
-                .collect();
-            let (snapshots, baselines) = archives.into_iter().partition(|backup| backup.snapshot);
-            self.functions.environment.records = snapshots;
-            self.functions.environment.baselines = baselines;
-            self.functions.environment.current =
-                result["current_backup_id"].as_str().map(str::to_owned);
-            self.functions.environment.restore_pending =
-                result["restore_pending"].as_bool().unwrap_or(false);
+            self.present_environment_catalogue(&app_id,result);
             if let Some(device) = self.req.connection_id
                 && let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade)
             {
-                let session = cx.entity().downgrade();
-                let profiles = book.update(cx, |book, cx| {
-                    if !book.sync_phone_backups(device, &app_id, result, cx) { return vec![]; }
-                    let profiles = book.missing_backup_profiles(&app_id, result);
-                    book.stage_initial_profiles(device, profiles, session, cx)
+                book.update(cx, |book, cx| {
+                    book.sync_phone_backups(device, &app_id, result, cx);
                 });
-                for command in profiles {
-                    self.handle.app(command);
-                }
             }
             self.functions.environment.loaded = true;
             self.functions.selected = None;
-            self.functions.message = "".into();
+            self.functions.message = String::new().into();
         } else if matches!(
             spec.id,
             "app-save" | "app-switch" | "app-edit" | "app-delete" | "app-baseline"
@@ -950,10 +1000,7 @@ impl SessionView {
                     )
                 })
                 .children(error.borrow().as_ref().map(|message| {
-                    div()
-                        .text_sm()
-                        .text_color(theme::danger(cx))
-                        .child(message.clone())
+                    gpui_component::alert::Alert::error("backup-operation-error", message.clone())
                 }))
                 .on_ok(move |event, window, cx| on_confirm(event, window, cx))
         });
@@ -1297,18 +1344,24 @@ impl SessionView {
                             ),
                     )
                     .child(
-                        v_flex()
+                        div()
                             .id("environment-backups")
-                            .gap_1()
-                            .max_h(px(270.))
-                            .overflow_y_scroll()
-                            .children(
-                                self.functions
-                                    .environment
-                                    .records
-                                    .iter()
-                                    .map(|backup| self.render_backup_row(backup, disabled, cx)),
-                            ),
+                            .debug_selector(||"environment-backups".into())
+                            .role(Role::Group)
+                            .aria_label("手机备份列表")
+                            .relative()
+                            .h(px(270.))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(list(
+                                self.functions.environment.list.clone(),
+                                cx.processor(move |this, index: usize, _, cx| {
+                                    this.functions.environment.records.get(index)
+                                        .map(|backup| this.render_backup_row(backup, disabled, cx))
+                                        .unwrap_or_else(|| div().into_any_element())
+                                }),
+                            ).size_full())
+                            .vertical_scrollbar(&self.functions.environment.list),
                     )
                     .when(
                         self.functions.environment.loaded
@@ -1344,10 +1397,7 @@ impl SessionView {
                             .is_some_and(|spec| spec.id == "app-list")),
                 |panel| {
                     panel.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme::muted(cx))
-                            .child(self.functions.message.clone()),
+                        gpui_component::alert::Alert::info("backup-directory-status", self.functions.message.clone()),
                     )
                 },
             )
@@ -1370,17 +1420,19 @@ impl SessionView {
                 description: crate::ui::RV_HANDOFF_DESCRIPTION,
                 icon: FunctionIcon::Monitor,
                 device: name,
+                activate_on_phone: false,
+                reset_active_on_rv: true,
+                activation_submitted: false,
                 backup: backup.name.clone(),
-                acknowledgement: Some("已在 Shadow 保存最新备份，并切换到其他环境"),
             },
             window,
             cx,
-            move |_, cx| {
-                owner.update(cx, |this, cx| this.start_rv_takeover(backup.clone(), cx));
+            move |_, _, reset, _, cx| {
+                owner.update(cx, |this, cx| this.start_rv_takeover(backup.clone(), reset, cx));
             },
         );
     }
-    fn start_rv_takeover(&mut self, backup: Backup, cx: &mut Context<Self>) {
+    fn start_rv_takeover(&mut self, backup: Backup, reset: bool, cx: &mut Context<Self>) {
         let result = (|| {
             if !self.can_handoff_backup() {
                 return Err("请先连接可写手机并完成当前操作".into());
@@ -1400,7 +1452,7 @@ impl SessionView {
                 .ok_or("本地账号列表不可用")?;
             let owner = cx.entity().entity_id();
             let command = book.update(cx, |book, cx| {
-                book.prepare_rv_takeover(&id, &backup.app, &backup.id, device, owner, cx)
+                book.prepare_rv_takeover(&id, &backup.app, &backup.id, device, owner, reset, cx)
             })?;
             self.handle.app(command);
             Ok::<_, String>(())
@@ -1415,16 +1467,12 @@ impl SessionView {
         cx.notify();
     }
     pub(in crate::session_window) fn rv_takeover_result(
-        &mut self,
-        saved: bool,
-        cx: &mut Context<Self>,
+        &mut self, failure: Option<&str>, cx: &mut Context<Self>,
     ) {
-        self.functions.message = if saved {
-            "已采用手机备份凭据，Token 由 RV 刷新"
-        } else {
-            "交给 RV 未完成，原凭据和 Token 来源保持不变"
-        }
-        .into();
+        self.functions.message = match failure {
+            None => "已采用手机备份凭据，Token 由 RV 刷新".into(),
+            Some(message) => format!("交给 RV 未完成：{message}"),
+        }.into();
         cx.notify();
     }
     fn render_backup_row(
@@ -1433,6 +1481,8 @@ impl SessionView {
         disabled: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        self.functions.environment.rendered.set(self.functions.environment.rendered.get() + 1);
         let takeover_target = backup.clone();
         let menu_backup = backup.clone();
         let entity = cx.entity();
@@ -1458,6 +1508,9 @@ impl SessionView {
             });
         let current = self.functions.environment.current.as_ref() == Some(&backup.id);
         h_flex()
+            .w_full()
+            .min_w_0()
+            .pr_3()
             .gap_2()
             .py_2()
             .border_b_1()
@@ -1488,15 +1541,6 @@ impl SessionView {
                             .text_ellipsis()
                             .child(backup.name.clone()),
                     )
-                    .when(!backup.note.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted(cx))
-                                .text_ellipsis()
-                                .child(backup.note.clone()),
-                        )
-                    })
                     .child(h_flex().gap_1().text_xs().text_color(theme::muted(cx))
                         .when_some(backup.owner, |row, owner| row.child(
                             Icon::new(if owner == "rv" { FunctionIcon::Monitor } else { FunctionIcon::Smartphone }).small(),
@@ -1509,6 +1553,7 @@ impl SessionView {
             )
             .child(
                 Button::new(format!("takeover-{}", backup.id))
+                    .flex_shrink_0()
                     .ghost()
                     .debug_selector({
                         let id = backup.id.clone();
@@ -1532,6 +1577,8 @@ impl SessionView {
             )
             .child(
                 Button::new(format!("backup-menu-{}", backup.id))
+                    .debug_selector({ let id=backup.id.clone(); move ||format!("backup-menu-{id}") })
+                    .flex_shrink_0()
                     .ghost()
                     .icon(IconName::Ellipsis)
                     .tooltip("更多")
@@ -1645,6 +1692,11 @@ pub(super) fn operation_text(
 
 #[cfg(test)]
 impl SessionView {
+    pub(crate) fn preview_backup_directory_reply(&mut self, bundle: &str, result: serde_json::Value, cx: &mut Context<Self>) {
+        self.functions.target_app = Some((bundle.into(), "Vinted".into()));
+        self.functions.selected = OPERATIONS.iter().find(|spec| spec.id == "app-list");
+        self.finish_environment_operation(&serde_json::json!({"status":"completed","result":result}), cx);
+    }
     pub(in crate::session_window) fn preview_environment(
         &mut self,
         state: &str,
@@ -1732,6 +1784,95 @@ mod tests {
                 view.preview_environment("records", window, cx)
             })
         });
+    }
+    #[gpui::test]
+    fn backup_actions_align_right_for_short_and_long_names(cx:&mut TestAppContext) {
+        let (view,cx,_peer)=setup(cx,false);
+        fixture(&view,cx);
+        cx.update(|_,cx|view.update(cx,|view,cx| {
+            view.functions.environment.records[0].name="A".into();
+            view.functions.environment.records[1].name="A much longer backup name that must not move the actions".into();
+            view.functions.environment.list.remeasure();
+            cx.notify();
+        }));
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        let area=cx.debug_bounds("environment-backups").unwrap();
+        let first=cx.debug_bounds("backup-menu-snapshot:current").unwrap();
+        let second=cx.debug_bounds("backup-menu-snapshot:spare").unwrap();
+        assert_eq!(first.right(),second.right());
+        assert!(first.right()>area.right()-px(48.),"actions must be at the list's right edge");
+        assert!(first.right()<area.right(),"leave room for the scrollbar");
+        let first=cx.debug_bounds("takeover-snapshot:current").unwrap();
+        let second=cx.debug_bounds("takeover-snapshot:spare").unwrap();
+        assert_eq!(first.left(),second.left());
+    }
+    #[gpui::test]
+    fn opening_cached_backups_is_local_and_only_refresh_requests_the_phone(cx:&mut TestAppContext) {
+        let (view,cx,mut peer)=setup(cx,false);
+        cx.update(|window,cx|view.update(cx,|view,cx|view.preview_environment("common",window,cx)));
+        while peer.commands.try_recv().is_ok() {}
+        let dir=tempfile::tempdir().unwrap();
+        let paths=rv_core::StorePaths::in_dir(dir.path().into());
+        let mut book=rv_core::AddressBook::load(paths.clone()).unwrap();
+        let mut phone=rv_core::Connection::new("fixture","example.invalid",5900);
+        phone.id=view.read_with(cx,|view,_|view.req.connection_id.unwrap());
+        book.upsert(phone.clone());book.save().unwrap();
+        let id=uuid::Uuid::new_v4().to_string().to_uppercase();
+        let directory=serde_json::json!({"bundle_id":"fr.vinted","backups":[{"kind":"snapshot","idfv":id,"backup_id":format!("snapshot:{id}"),"display_name":"cached backup","owner":"rv"}]});
+        let mut store=rv_core::workspace::WorkspaceStore::open(&paths).unwrap();
+        store.sync_backups(phone.id,"fr.vinted",&directory).unwrap();
+        for _ in 0..2 {
+            cx.update(|window,cx|view.update(cx,|view,cx| {
+                view.apps.cache_paths=Some(paths.clone());
+                view.show_home_environment(Some("fr.vinted".into()),window,cx);
+                assert_eq!(view.functions.environment.records.len(),1);
+                assert_eq!(view.functions.environment.records[0].name,"cached backup");
+                assert!(view.functions.environment.loaded);
+            }));
+            assert!(peer.commands.try_recv().is_err(),"opening cached list must not query/read profiles from phone");
+        }
+        cx.update(|_,cx|view.update(cx,|view,cx|view.refresh_environment(cx)));
+        let commands:Vec<_>=std::iter::from_fn(||peer.commands.try_recv().ok().map(unscoped)).collect();
+        assert_eq!(commands.iter().filter(|cmd|matches!(cmd,SessionCommand::Function(FunctionCommand::Invoke{id,..}) if id=="app-list")).count(),1);
+        assert_eq!(store.phone_state(phone.id,"fr.vinted").unwrap(),Some(directory));
+    }
+    #[gpui::test]
+    fn phone_backup_list_scrolls_141_records_without_full_redraw(cx: &mut TestAppContext) {
+        let (view, cx, _peer) = setup(cx, false);
+        fixture(&view, cx);
+        let state = cx.update(|_, cx| view.update(cx, |view, cx| {
+            let seed = view.functions.environment.records[0].clone();
+            view.functions.environment.records = (0..141).map(|i| Backup {
+                id: format!("snapshot:{}", uuid::Uuid::new_v4()),
+                name: format!("Backup {i}"),
+                note: if i % 3 == 0 { "first line\nsecond line\nthird line".into() } else { String::new() },
+                ..seed.clone()
+            }).collect();
+            view.functions.environment.list.reset(141);
+            cx.notify();
+            view.functions.environment.list.clone()
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(state.max_offset_for_scrollbar().y > px(0.));
+        state.scrollbar_drag_started();
+        state.set_offset_from_scrollbar(gpui::point(px(0.), -state.max_offset_for_scrollbar().y));
+        state.scrollbar_drag_ended();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(state.is_scrolled_to_end().unwrap_or(false));
+        assert!(state.bounds_for_item(140).is_some());
+        cx.update(|_, cx| view.update(cx, |view,cx| {
+            view.functions.environment.rendered.set(0);
+            cx.notify();
+        }));
+        cx.update(|window,cx| window.draw(cx).clear(cx));
+        let rendered = view.read_with(cx, |view,_|view.functions.environment.rendered.get());
+        assert!(rendered > 0 && rendered < 141, "redrew {rendered} backups");
+        state.scrollbar_drag_started();
+        state.set_offset_from_scrollbar(gpui::point(px(0.), px(0.)));
+        state.scrollbar_drag_ended();
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        assert_eq!(state.logical_scroll_top().item_ix,0);
+        assert!(state.bounds_for_item(0).is_some());
     }
     #[gpui::test]
     fn home_backup_browse_keeps_active_and_stashed_operations(cx: &mut TestAppContext) {

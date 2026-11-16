@@ -627,7 +627,7 @@ impl SessionView {
                                 this.unlock
                                     .validation
                                     .clone()
-                                    .map(|error| div().text_color(theme::danger(cx)).child(error)),
+                                    .map(|error| gpui_component::alert::Alert::error("unlock-passcode-error", error)),
                             ),
                     )
                     .footer(

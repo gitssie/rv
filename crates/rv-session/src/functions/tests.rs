@@ -1573,3 +1573,97 @@ fn app_state_stable_errors_preserve_legacy_codes_and_known_partial_failures() {
         "unknown"
     );
 }
+
+
+#[tokio::test]
+async fn card_delete_uses_authenticated_shadow_api_without_replay() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for unknown in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = crate::phone_http::PhoneHttpClient::new("127.0.0.1", listener.local_addr().unwrap().port(), "test".into()).unwrap();
+            let (commands, rx) = mpsc::channel(8);
+            let (events, mut states) = mpsc::channel(8);
+            let actor = tokio::spawn(worker(client, rx, events));
+            assert!(matches!(next(&mut states).await, FunctionEvent::Available(true)));
+            let backup = "snapshot:C9EB7804-2062-4519-AC8D-6F68972574F3";
+            commands.send(FunctionCommand::Invoke { id:"app-delete".into(), text:format!("App=lt.manodrabuziai.fr\n备份={backup}") }).await.unwrap();
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = TestStream::new(socket);
+            assert_eq!(packet(&mut socket).await.0, 33);
+            reply(&mut socket, json!({"ok":true})).await;
+            let (task, request) = packet(&mut socket).await;
+            assert_eq!(task, 32);
+            assert_eq!(request, json!({"action":"invoke", "method":"delete", "params":{"bundle_id":"lt.manodrabuziai.fr", "backup_id":backup, "requester":"rv"}}));
+            let mut response = json!({"operation_id":"delete-card", "method":"delete", "status":"completed", "result":{"bundle_id":"lt.manodrabuziai.fr", "backup_id":backup, "idfv":"C9EB7804-2062-4519-AC8D-6F68972574F3", "deleted":true}});
+            if unknown {
+                response["error"] = json!({"domain":"TVAppStateServices", "code":4, "outcome_unknown":true});
+                response["result"]["outcome"] = json!("unknown");
+            }
+            reply(&mut socket, response).await;
+            loop {
+                match next(&mut states).await {
+                    FunctionEvent::State { task:32, record } if record["status"] == "completed" => {
+                        assert_eq!(uncertain_result(32, &record), unknown);
+                        break;
+                    }
+                    FunctionEvent::Error(error) => panic!("delete request failed: {error}"),
+                    _ => {}
+                }
+            }
+            assert!(tokio::time::timeout(Duration::from_millis(250), socket.packets.recv()).await.is_err(), "delete must not be replayed");
+            actor.abort();
+        }
+    }).await.unwrap();
+}
+
+
+#[tokio::test]
+async fn card_delete_attempt_scope_is_retired_without_affecting_retry() {
+    let mut runtime = FunctionRuntime::new("127.0.0.1".into(), None, true);
+    let (first, mut first_rx) = mpsc::channel(1);
+    let (second, mut second_rx) = mpsc::channel(1);
+    runtime.workers.insert("card-delete-first".into(), first);
+    runtime.workers.insert("card-delete-retry".into(), second);
+    runtime.routes.insert("native-first".into(), "card-delete-first".into());
+    runtime.routes.insert("native-retry".into(), "card-delete-retry".into());
+    runtime.events.send(FunctionEvent::ForOperation {
+        id:"card-delete-first".into(), event:Box::new(FunctionEvent::State {task:32,
+            record:json!({"operation_id":"native-first", "method":"delete", "status":"completed", "result":{}})})
+    }).await.unwrap();
+    let received = std::cell::RefCell::new(Vec::new());
+    runtime.advance(&|event| received.borrow_mut().push(event));
+    assert!(matches!(&received.borrow()[0], FunctionEvent::ForOperation {id,..} if id=="card-delete-first"));
+    assert!(first_rx.recv().await.is_none());
+    assert!(runtime.workers.contains_key("card-delete-retry"));
+    assert!(!runtime.routes.contains_key("native-first"));
+    assert_eq!(runtime.routes["native-retry"], "card-delete-retry");
+    assert!(tokio::time::timeout(Duration::from_millis(25), second_rx.recv()).await.is_err());
+}
+
+#[test]
+fn backup_delete_requires_a_confirmed_matching_identity_receipt() {
+    let bundle = "lt.manodrabuziai.fr";
+    let idfv = "C9EB7804-2062-4519-AC8D-6F68972574F3";
+    let backup = format!("snapshot:{idfv}");
+    let complete = json!({"operation_id":"delete-card","status":"completed","method":"delete",
+        "result":{"deleted":true,"bundle_id":bundle,"idfv":idfv,"backup_id":backup}});
+    assert!(confirmed_backup_deletion(&complete, bundle, &backup));
+    for field in ["deleted", "bundle_id", "idfv", "backup_id"] {
+        let mut missing = complete.clone();
+        missing["result"].as_object_mut().unwrap().remove(field);
+        assert!(!confirmed_backup_deletion(&missing, bundle, &backup), "missing {field}");
+        let mut mismatched = complete.clone();
+        mismatched["result"][field] = json!("wrong");
+        assert!(!confirmed_backup_deletion(&mismatched, bundle, &backup), "wrong {field}");
+    }
+    for outcome in ["failed", "partial", "unknown"] {
+        let mut failed = complete.clone();failed["result"]["outcome"] = json!(outcome);
+        assert!(!confirmed_backup_deletion(&failed, bundle, &backup));
+    }
+    let mut failed = complete.clone();failed["error"] = json!({"message":"failed"});
+    assert!(!confirmed_backup_deletion(&failed, bundle, &backup));
+    let mut running = complete.clone();running["status"] = json!("running");
+    assert!(!confirmed_backup_deletion(&running, bundle, &backup));
+    let mut wrong_method = complete;wrong_method["method"] = json!("restore");
+    assert!(!confirmed_backup_deletion(&wrong_method, bundle, &backup));
+}

@@ -1,15 +1,19 @@
-//! Local card deletion. Shadow owns phone backup management.
+//! Card deletion with optional Shadow-backed deletion on all linked phones.
 use super::*;
 use gpui::prelude::FluentBuilder;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{
-    Disableable,
+    Disableable, StyledExt as _,
+    alert::Alert,
+    checkbox::Checkbox,
     dialog::{AlertDialog, DialogFooter},
+    v_flex,
 };
 
 pub(in crate::app) struct AppDeletion {
     pub id: AppId,
     pub title: String,
+    bundle: String,
     pub phone: bool,
     pub busy: bool,
     pub error: Option<String>,
@@ -35,7 +39,8 @@ impl AddressBookApp {
                 .plugins
                 .for_bundle(&app.bundle_id)
                 .display_title(&app),
-            phone: false,
+            bundle: app.bundle_id.clone(),
+            phone: true,
             busy: false,
             error: None,
             started: false,
@@ -55,14 +60,45 @@ impl AddressBookApp {
         let owner = cx.entity();
         let confirm = owner.clone();
         let cancel = owner.clone();
+        let content = v_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                Checkbox::new("delete-phone-backup")
+                    .debug_selector(|| "delete-phone-backup".into())
+                    .label("同时删除手机备份")
+                    .text_sm()
+                    .font_normal()
+                    .checked(state.phone)
+                    .disabled(state.busy)
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        if let Some(state) = &mut this.home.deletion
+                            && !state.busy
+                        {
+                            state.phone = *checked;
+                            state.error = None;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .when(state.phone, |content| {
+                content.child(Alert::warning(
+                    "delete-phone-backup-info",
+                    "删除此卡片在所有关联手机上的备份；失败时保留本地卡片。",
+                ))
+            })
+            .when_some(state.error.as_ref(), |content, message| {
+                content.child(Alert::error("delete-app-error", message.clone()))
+            });
         alert
             .title("删除卡片")
             .description(format!(
-                "确定删除“{}”的本地账号、state 和任务？手机备份保留。",
+                "确定删除“{}”的本地账号、state 和任务？",
                 state.title
             ))
             .keyboard(!state.busy)
             .close_button(!state.busy)
+            .child(content)
             .on_ok(move |_, _, cx| {
                 confirm.update(cx, |this, cx| this.confirm_app_delete(cx));
                 false
@@ -77,12 +113,6 @@ impl AddressBookApp {
                 })
             })
             .on_close(move |_, _, cx| owner.update(cx, |this, cx| this.close_modal(cx)))
-            .when_some(state.error.as_ref(), |alert, message| {
-                alert.child(
-                    crate::typography::caption(message.clone(), cx)
-                        .text_color(crate::theme::danger(cx)),
-                )
-            })
             .footer(
                 DialogFooter::new()
                     .child(
@@ -114,8 +144,11 @@ impl AddressBookApp {
             return;
         }
         let id = state.id.clone();
-        let phone = false;
-        let links = if state.started {
+        let phone = state.phone;
+        let bundle = state.bundle.clone();
+        let links = if !phone {
+            vec![]
+        } else if state.started {
             // Completed deletions have already been popped. An explicit retry
             // continues from the failed archive instead of repeating the batch.
             state.remaining.clone()
@@ -130,19 +163,32 @@ impl AddressBookApp {
         };
         if phone {
             // Check every source before sending any mutation.
-            if links
-                .iter()
-                .any(|link| !self.phone_online(link.device_id, cx))
-            {
-                self.delete_failed("请先连接备份来源手机，或取消同时删除手机备份".into(), cx);
-                return;
+            for link in &links {
+                let ready = self
+                    .home
+                    .controls
+                    .get(&link.device_id)
+                    .ok_or_else(|| "请先连接备份来源手机，或取消同时删除手机备份".to_string())
+                    .and_then(|control| {
+                        control.view.read(cx).check_home_backup_delete(
+                            &id,
+                            &bundle,
+                            &link.backup_id,
+                        )
+                    });
+                if let Err(error) = ready {
+                    self.delete_failed(error, cx);
+                    return;
+                }
             }
         }
         let state = self.home.deletion.as_mut().unwrap();
         state.busy = true;
         state.error = None;
-        state.started = true;
-        state.remaining = if phone { links } else { vec![] };
+        if phone {
+            state.started = true;
+            state.remaining = links;
+        }
         self.advance_app_delete(cx);
     }
     fn delete_failed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -160,7 +206,7 @@ impl AddressBookApp {
             return;
         };
         let id = state.id.clone();
-        if let Some(link) = state.remaining.last().cloned() {
+        if let Some(link) = state.remaining.last().filter(|_| state.phone).cloned() {
             let result = WorkspaceStore::open(self.book.paths()).and_then(|store| store.load(&id));
             let app = match result {
                 Ok(app) => app,
@@ -190,8 +236,6 @@ impl AddressBookApp {
                 self.home.deletion = None;
                 self.home.editing = None;
                 self.modal = Modal::None;
-                self.reload_home(cx);
-                self.reload_chat(cx);
                 self.set_status("已删除", cx);
             }
             Err(error) => self.delete_failed(error.to_string(), cx),

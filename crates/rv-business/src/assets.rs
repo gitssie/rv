@@ -19,6 +19,37 @@ pub fn cached(paths: &StorePaths, url: &str) -> Option<PathBuf> {
     let path = target(paths, url);
     path.is_file().then_some(path)
 }
+/// Avatar slots in the component library use contain. Feed them square images
+/// so a portrait source cannot change the image's bounds relative to the mask.
+/// Called during background DTO loading, never from a render callback.
+pub fn cached_avatar(paths: &StorePaths, url: &str) -> Option<PathBuf> {
+    let source = cached(paths, url)?;
+    let square = source.with_extension("avatar-square-v1.png");
+    if square.is_file() { return Some(square); }
+    let prepare = || -> Result<PathBuf, String> {
+        use image::ImageDecoder;
+        let mut reader = image::ImageReader::open(&source).map_err(|e|e.to_string())?
+            .with_guessed_format().map_err(|e|e.to_string())?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192); limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(64 * 1024 * 1024); reader.limits(limits);
+        let mut decoder = reader.into_decoder().map_err(|e|e.to_string())?;
+        let orientation = decoder.orientation().map_err(|e|e.to_string())?;
+        let mut image = image::DynamicImage::from_decoder(decoder).map_err(|e|e.to_string())?;
+        image.apply_orientation(orientation);
+        let side = image.width().min(image.height());
+        if side == 0 { return Err("头像图片为空".into()); }
+        let image = image.crop_imm((image.width()-side)/2,(image.height()-side)/2,side,side)
+            .resize_exact(256,256,image::imageops::FilterType::Lanczos3);
+        let temporary = square.with_extension(format!("{}.tmp",uuid::Uuid::new_v4()));
+        let result = image.save_with_format(&temporary,image::ImageFormat::Png).map_err(|e|e.to_string())
+            .and_then(|_|fs::rename(&temporary,&square).map_err(|e|e.to_string()));
+        let _ = fs::remove_file(&temporary);
+        result.or_else(|e| if square.is_file() { Ok(()) } else { Err(e) })?;
+        Ok(square.clone())
+    };
+    prepare().ok()
+}
 /// Exclusive per-URL OS lock covers concurrent windows and RV processes;
 /// atomic publication means readers only see completely validated images.
 #[cfg(test)]
@@ -32,7 +63,6 @@ pub fn fetch_for_app(
 ) -> Result<PathBuf, String> {
     fetch_scoped(paths, Some(id), url, None, None, false)
 }
-#[cfg(test)]
 pub(crate) fn fetch_for_app_until(
     paths: &StorePaths,
     id: &rv_core::workspace::AppId,
@@ -56,15 +86,6 @@ pub(crate) async fn cache_business_images_on_route(
     }
     let images = route.for_images(paths, id)?;
     cache_task_images_scoped(paths, id, urls, deadline, Some(images), interactive).await
-}
-pub(crate) async fn cache_business_images(
-    paths: &StorePaths,
-    id: &rv_core::workspace::AppId,
-    urls: Vec<String>,
-    deadline: std::time::Instant,
-    interactive: bool,
-) -> Result<(), String> {
-    cache_task_images_scoped(paths, id, urls, deadline, None, interactive).await
 }
 async fn cache_task_images_scoped(
     paths: &StorePaths,
@@ -185,9 +206,20 @@ fn fetch_scoped(
                     if let (Some(route), Some(id)) = (&route, id) {
                         route.validate_binding(paths, id)?;
                     }
-                    let mut reply = client.get(url).send().await.map_err(|_| "图片下载失败")?;
+                    let mut request = client.get(url);
+                    if let Some(id) = id {
+                        let auth = rv_core::workspace::WorkspaceStore::open(paths)
+                            .and_then(|mut store| store.request_auth(id))
+                            .map_err(|e| e.to_string())?;
+                        if let Some(auth) = auth {
+                            // Reuse the App identity headers, but never send API
+                            // Authorization credentials to an image host.
+                            request = crate::device_headers(request, &auth);
+                        }
+                    }
+                    let mut reply = request.send().await.map_err(|_| "图片下载失败")?;
                     if !reply.status().is_success() {
-                        return Err("图片服务未成功".to_string());
+                        return Err(format!("图片服务返回 HTTP {}", reply.status().as_u16()));
                     }
                     let mut bytes = Vec::new();
                     while let Some(chunk) = reply.chunk().await.map_err(|_| "图片下载中断")? {
@@ -250,6 +282,64 @@ pub fn local(paths: &StorePaths, rows: &mut [crate::data::BusinessRow]) {
 mod tests {
     use super::*;
     use std::{io::Read, net::TcpListener, sync::Arc, thread};
+    #[test]
+    fn app_image_download_sends_identity_headers_without_bearer() {
+        use rv_core::{AddressBook, Connection, workspace::{AppAuth, AppId, WorkspaceStore}};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().to_owned());
+        let mut book = AddressBook::load(paths.clone()).unwrap();
+        let phone = Connection::new("fixture", "127.0.0.1", 5900);
+        book.upsert(phone.clone());
+        book.save().unwrap();
+        let id = AppId::from_idfv("C9EB7804-2062-4519-AC8D-6F68972574F3").unwrap();
+        let mut store = WorkspaceStore::open(&paths).unwrap();
+        // A generic App permits a local HTTP fixture without a proxy.
+        store.sync_backups(phone.id, "fixture.app", &serde_json::json!({
+            "bundle_id":"fixture.app", "backups":[{
+                "kind":"snapshot", "backup_id":"snapshot:fixture", "idfv":id.as_str()
+            }]
+        })).unwrap();
+        store.save_auth(&id, &AppAuth {
+            access_token: "must-not-send-access".into(),
+            refresh_token: Some("must-not-send-refresh".into()),
+            headers: [
+                ("User-Agent".into(), "vinted-ios fixture".into()),
+                ("X-Device-UUID".into(), "fixture-device".into()),
+                ("Accept-Language".into(), "fr".into()),
+                ("Authorization".into(), "Bearer must-not-forward".into()),
+            ].into(),
+            ..Default::default()
+        }).unwrap();
+        let session = store.request_auth(&id).unwrap().unwrap().headers["X-Session-Id"].clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/image", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut wire = Vec::new();
+            while !wire.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                stream.read_exact(&mut byte).unwrap();
+                wire.push(byte[0]);
+            }
+            let wire = String::from_utf8(wire).unwrap().to_lowercase();
+            for header in ["user-agent: vinted-ios fixture", "x-device-uuid: fixture-device", "accept-language: fr", "accept: */*", "accept-encoding: gzip, deflate, br"] {
+                assert!(wire.contains(header), "missing {header}");
+            }
+            assert!(wire.contains(&format!("x-session-id: {session}")));
+            assert!(!wire.contains("authorization:"));
+            assert!(!wire.contains("must-not-"));
+            let mut image = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(2, 2).write_to(&mut image, image::ImageFormat::Png).unwrap();
+            let bytes = image.into_inner();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+            stream.write_all(&bytes).unwrap();
+        });
+        assert!(fetch_for_app(&paths, &id, &url).unwrap().is_file());
+        server.join().unwrap();
+        // A cache hit succeeds after the image server has stopped.
+        assert!(fetch_for_app(&paths, &id, &url).unwrap().is_file());
+    }
     #[test]
     fn image_deadline_bounds_waiting_for_the_cache_file_lock() {
         let dir = tempfile::tempdir().unwrap();
@@ -341,5 +431,23 @@ mod tests {
         server.join().unwrap();
         assert!(cached(&paths, &url).is_none());
         assert!(!target(&paths, &url).with_extension("part").exists());
+    }
+}
+
+#[cfg(test)]
+mod avatar_shape_tests {
+    use super::*;
+    #[test]
+    fn portrait_avatar_is_center_cropped_before_native_avatar_rendering() {
+        let dir=tempfile::tempdir().unwrap();let paths=StorePaths::in_dir(dir.path().into());
+        let raw=target(&paths,"https://fixture.invalid/avatar.webp");std::fs::create_dir_all(raw.parent().unwrap()).unwrap();
+        let image=image::RgbImage::from_fn(60,80,|_,y|image::Rgb(if y<10 {[255,0,0]} else if y>=70 {[0,0,255]} else {[0,255,0]}));
+        image.save_with_format(&raw,image::ImageFormat::Png).unwrap();
+        let before=std::fs::read(&raw).unwrap();
+        let prepared=cached_avatar(&paths,"https://fixture.invalid/avatar.webp").unwrap();
+        assert_ne!(prepared,raw);let square=image::open(&prepared).unwrap().to_rgb8();
+        assert_eq!(square.dimensions(),(256,256));assert_eq!(square.get_pixel(128,128).0,[0,255,0]);
+        assert_eq!(std::fs::read(&raw).unwrap(),before);
+        assert_eq!(cached_avatar(&paths,"https://fixture.invalid/avatar.webp").unwrap(),prepared);
     }
 }

@@ -42,8 +42,6 @@ pub struct RemoteApp {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppCommand {
     List,
-    RandomTouch(u32),
-    CancelTouch(u32),
     Karing(crate::KaringRequest),
     CancelKaring,
     Launch(String),
@@ -57,6 +55,8 @@ pub enum AppCommand {
         backup: String,
     },
     HandoffBackup {
+        activate: bool,
+        discard_unbacked_current: bool,
         app_id: rv_core::workspace::AppId,
         bundle: String,
         backup: String,
@@ -65,6 +65,7 @@ pub enum AppCommand {
         operation_id: String,
     },
     TakeoverBackup {
+        backup_and_reset_active: bool,
         app_id: rv_core::workspace::AppId,
         bundle: String,
         backup: String,
@@ -110,7 +111,6 @@ impl AppCommand {
     }
     fn op(&self) -> u8 {
         match self {
-            Self::RandomTouch(_) | Self::CancelTouch(_) => 0,
             Self::HttpUnlock(_, _) | Self::HttpLock(_) | Self::CancelScreen(_) => 0,
             Self::Karing(_) | Self::CancelKaring => 0,
             Self::List => 1,
@@ -139,8 +139,7 @@ impl AppCommand {
         }
         matches!(
             self,
-            Self::RandomTouch(_)
-                | Self::HandoffBackup { .. }
+            Self::HandoffBackup { .. }
                 | Self::TakeoverBackup { .. }
                 | Self::Launch(_)
                 | Self::Terminate(_)
@@ -216,7 +215,6 @@ pub(crate) struct AppRuntime {
     profile_operations: Vec<crate::app_profile::ProfileOperation>,
     handoff_operations: Vec<crate::phone_handoff::HandoffOperation>,
     profile_queue: VecDeque<AppCommand>,
-    gesture: Option<crate::touch_gesture::GestureOperation>,
 }
 
 impl AppRuntime {
@@ -224,7 +222,6 @@ impl AppRuntime {
         self.queue.iter().any(AppCommand::mutates)
             || self.pending.values().any(|(command, _)| command.mutates())
             || self.screen_operation.is_some()
-            || self.gesture.is_some()
             || !self.karing_operations.is_empty()
             || !self.handoff_operations.is_empty()
     }
@@ -245,14 +242,11 @@ impl AppRuntime {
             profile_operations: Vec::new(),
             handoff_operations: Vec::new(),
             profile_queue: VecDeque::new(),
-            gesture: None,
         }
     }
     fn supported(&self, cmd: &AppCommand) -> bool {
         (!cmd.mutates() || (self.allowed && self.caps.control))
             && match cmd {
-                AppCommand::RandomTouch(_) => self.caps.control && self.caps.zx_control.is_some(),
-                AppCommand::CancelTouch(_) => true,
                 AppCommand::HttpUnlock(_, _) => self.caps.http_screen_control && self.caps.unlock,
                 AppCommand::HttpLock(_) => self.caps.http_screen_control && self.caps.lock,
                 AppCommand::CancelKaring => true,
@@ -281,42 +275,6 @@ impl AppRuntime {
             }
     }
     pub fn command(&mut self, command: AppCommand, send: &impl Fn(AppEvent)) {
-        if let AppCommand::CancelTouch(id) = command {
-            if let Some(operation) = &self.gesture
-                && operation.command == AppCommand::RandomTouch(id)
-            {
-                operation.cancel();
-            }
-            return;
-        }
-        if let AppCommand::RandomTouch(id) = command {
-            let result = if !self.supported(&command)
-                || !self.control_ready
-                || self.gesture.is_some()
-                || self.screen_operation.is_some()
-                || self.pending.values().any(|(cmd, _)| cmd.mutates())
-                || self.queue.iter().any(AppCommand::mutates)
-            {
-                Err("触摸控制不可用或手机正在执行其他操作".to_string())
-            } else {
-                self.http_client
-                    .clone()
-                    .ok_or_else(|| "HTTP/2 控制尚未就绪".to_string())
-                    .and_then(|client| crate::touch_gesture::GestureOperation::start(client, id))
-            };
-            match result {
-                Ok(operation) => self.gesture = Some(operation),
-                Err(message) => send(AppEvent::Failed { command, message }),
-            }
-            return;
-        }
-        if self.gesture.is_some() && command.mutates() {
-            send(AppEvent::Failed {
-                command,
-                message: "请先停止触摸测试".into(),
-            });
-            return;
-        }
         if matches!(
             command,
             AppCommand::HandoffBackup { .. } | AppCommand::TakeoverBackup { .. }
@@ -541,21 +499,6 @@ impl AppRuntime {
         self.control_ready
     }
     async fn advance_transport(&mut self, client: Option<&VncClient>, send: &impl Fn(AppEvent)) {
-        if let Some(operation) = &mut self.gesture {
-            let result = match operation.result.try_recv() {
-                Ok(result) => Some(result),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => None,
-                Err(_) => Some(Err("触摸测试已停止；请检查手机".into())),
-            };
-            if let Some(result) = result {
-                let command = operation.command.clone();
-                self.gesture = None;
-                send(match result {
-                    Ok(()) => AppEvent::Finished(command),
-                    Err(message) => AppEvent::Failed { command, message },
-                });
-            }
-        }
         self.handoff_operations.retain_mut(|operation| {
             let result = match operation.result.try_recv() {
                 Ok(result) => Some(result),
@@ -977,9 +920,6 @@ impl AppRuntime {
         self.http_client.clone()
     }
     fn control_unavailable(&mut self, send: &impl Fn(AppEvent)) {
-        if let Some(operation) = &self.gesture {
-            operation.cancel();
-        }
         let queued = std::mem::take(&mut self.queue);
         for command in queued {
             if command.mutates() {

@@ -23,6 +23,41 @@ fn fixture() -> (StorePaths, AppId, tempfile::TempDir) {
         .unwrap();
     (paths, id, dir)
 }
+#[test]
+fn imported_shop_tasks_start_stopped_and_preserve_user_choices() {
+    let (paths, id, _dir) = fixture();
+    initialize(&paths, &id).unwrap();
+    let mut store = WorkspaceStore::open(&paths).unwrap();
+    let tasks = store.configured_tasks(&id).unwrap();
+    assert_eq!(tasks.len(), 7);
+    assert!(tasks.iter().all(|t| !t.enabled && t.status == "cancelled" && t.next_run_at.is_none()));
+    assert!(due(&paths, timestamp() + 86400).unwrap().is_empty());
+    let task = &tasks[0];
+    store.reschedule_task(&task.id, "0 37 * * * *").unwrap();
+    store.set_task_enabled(&task.id, true).unwrap();
+    initialize(&paths, &id).unwrap();
+    let saved = store.task(&task.id).unwrap();
+    assert!(saved.enabled);
+    assert_eq!(saved.cron_expression, "0 37 * * * *");
+    assert!(store.configured_tasks(&id).unwrap().iter().filter(|t|t.id != task.id).all(|t|!t.enabled));
+}
+
+fn initialize_active(paths: &StorePaths, id: &AppId) {
+    let mut store = WorkspaceStore::open(paths).unwrap();
+    let existing = store.configured_tasks(id).unwrap();
+    initialize(paths, id).unwrap();
+    for task in store.configured_tasks(id).unwrap() {
+        if existing.iter().any(|old| old.id == task.id) { continue; }
+        let next = if task.kind == "refresh" {
+            rv_core::workspace::next_task_time(&task.cron_expression, timestamp()).unwrap().unwrap()
+        } else { timestamp() + 10 };
+        store.business_transaction(|db| {
+            db.execute("UPDATE tasks SET enabled=1,status='pending',next_run_at=?2 WHERE id=?1", rusqlite::params![task.id,next])?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
 struct Mock {
     url: String,
 }
@@ -209,10 +244,10 @@ async fn preflight_failure_becomes_visible_without_starting_another_task() {
 fn workflow_provisions_once_and_waits_for_the_apps_proxy_without_spending_attempts() {
     let (paths, id, _dir) = fixture();
     let before = timestamp();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let tasks = store.tasks(&id).unwrap();
-    assert_eq!(tasks.len(), 8);
+    assert_eq!(tasks.len(), 7);
     assert!(tasks.iter().all(|t|t.kind!="session" && t.task_key.as_deref()!=Some("profile")));
     assert!(tasks.iter().all(|t|t.depends_on.is_none()));
     let product=tasks.iter().find(|t|t.kind=="products").unwrap();
@@ -243,22 +278,22 @@ fn workflow_provisions_once_and_waits_for_the_apps_proxy_without_spending_attemp
     store.save_proxy(&proxy).unwrap();
     store.bind_proxy(&id, Some(&proxy.id)).unwrap();
     let ready = due(&paths, before + 20).unwrap();
-    assert_eq!(ready.len(), if refresh_due {8} else {7});
+    assert_eq!(ready.len(), if refresh_due {7} else {6});
     assert_eq!(ready.iter().any(|task|task.id==keepalive.id),refresh_due);
     assert!(ready.iter().any(|task|task.id==product.id));
     assert!(ready.iter().all(|task|task.error_code.is_none()));
     let product = tasks.iter().find(|t| t.kind == "products").unwrap();
     store.cancel_task(&product.id).unwrap();
     drop(store);
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let store = WorkspaceStore::open(&paths).unwrap();
-    assert_eq!(store.tasks(&id).unwrap().len(), 8);
+    assert_eq!(store.tasks(&id).unwrap().len(), 7);
     assert_eq!(store.task(&product.id).unwrap().status, "cancelled");
 }
 #[test]
 fn manual_request_wakes_the_existing_periodic_task_instead_of_creating_another() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let store = WorkspaceStore::open(&paths).unwrap();
     let task = store
         .tasks(&id)
@@ -277,7 +312,7 @@ fn manual_request_wakes_the_existing_periodic_task_instead_of_creating_another()
     .unwrap();
     assert_eq!(manual.id, task.id);
     assert_eq!(manual.cron_expression, task.cron_expression);
-    assert_eq!(store.tasks(&id).unwrap().len(), 8);
+    assert_eq!(store.tasks(&id).unwrap().len(), 7);
 }
 
 #[test]
@@ -335,7 +370,7 @@ fn catalogue_without_credentials_does_not_create_api_tasks() {
             Ok(())
         })
         .unwrap();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     assert!(store.tasks(&id).unwrap().is_empty());
     store
         .save_auth(
@@ -346,17 +381,17 @@ fn catalogue_without_credentials_does_not_create_api_tasks() {
             },
         )
         .unwrap();
-    initialize(&paths, &id).unwrap();
-    assert_eq!(store.tasks(&id).unwrap().len(), 8);
+    initialize_active(&paths, &id);
+    assert_eq!(store.tasks(&id).unwrap().len(), 7);
 }
 
 #[test]
 fn profiles_are_manual_and_custom_schedules_and_stops_survive_reinitialization() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let initial = store.configured_tasks(&id).unwrap();
-    assert_eq!(initial.len(), 8);
+    assert_eq!(initial.len(), 7);
     assert!(initial.iter().all(|t| t.kind != "images"));
     assert!(initial.iter().all(|t|t.kind!="session"));
     let keeper = initial
@@ -373,7 +408,7 @@ fn profiles_are_manual_and_custom_schedules_and_stops_survive_reinitialization()
     store
         .reschedule_task(&product.id, "0 */20 * * * *")
         .unwrap();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let product = store.task(&product.id).unwrap();
     assert!(!product.enabled);
     assert_eq!(product.cron_expression, "0 */20 * * * *");
@@ -477,7 +512,7 @@ async fn rotating_to_opaque_refresh_without_expiry_clears_old_expiry_metadata() 
 #[test]
 fn stopped_keepalive_allows_other_tasks_and_preserves_individual_switches_and_crons() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let tasks = store.configured_tasks(&id).unwrap();
     let keeper = tasks
@@ -485,7 +520,14 @@ fn stopped_keepalive_allows_other_tasks_and_preserves_individual_switches_and_cr
         .find(|task| task.task_key.as_deref() == Some(KEEPALIVE_KEY))
         .unwrap();
     assert_eq!(keeper.kind, "refresh");
-    assert_eq!(keeper.cron_expression, "0 0 * * * *");
+    let fields: Vec<_> = keeper.cron_expression.split_whitespace().collect();
+    assert_eq!(fields.len(), 6);
+    assert_eq!(fields[0], "0");
+    assert!(fields[1].parse::<u8>().unwrap() < 60);
+    assert_eq!(&fields[2..], &["*", "*", "*", "*"]);
+    initialize_active(&paths, &id);
+    assert_eq!(store.task(&keeper.id).unwrap().cron_expression, keeper.cron_expression);
+    assert_eq!(store.task(&keeper.id).unwrap().next_run_at, keeper.next_run_at);
     assert_eq!(keeper.max_attempts, 3);
     let first = keeper.next_run_at.unwrap();
     let next = rv_core::workspace::next_task_time(&keeper.cron_expression, first)
@@ -496,6 +538,7 @@ fn stopped_keepalive_allows_other_tasks_and_preserves_individual_switches_and_cr
         rv_core::workspace::next_task_time(&keeper.cron_expression, next).unwrap(),
         Some(next + 3600)
     );
+    store.reschedule_task(&keeper.id, "0 37 * * * *").unwrap();
     let product = tasks.iter().find(|task| task.kind == "products").unwrap();
     store
         .reschedule_task(&product.id, "0 */20 * * * *")
@@ -514,8 +557,9 @@ fn stopped_keepalive_allows_other_tasks_and_preserves_individual_switches_and_cr
     let running=store.claim_task_when(&candidate,|db|admit_access_token(db,id.as_str(),Some(&candidate.id))).unwrap();
     store.finish_task(&running,"completed",&json!({})).unwrap();
     store.business_transaction(|db|admit_access_token(db,id.as_str(),Some(&product.id))).unwrap();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     assert!(!store.task(&keeper.id).unwrap().enabled);
+    assert_eq!(store.task(&keeper.id).unwrap().cron_expression, "0 37 * * * *");
     assert!(store.task(&product.id).unwrap().enabled);
     let keeper = set_task_enabled(&paths, &keeper.id, true).unwrap();
     assert!(keeper.next_run_at.unwrap() <= timestamp());
@@ -530,7 +574,7 @@ fn stopped_keepalive_allows_other_tasks_and_preserves_individual_switches_and_cr
 #[test]
 fn stopping_keepalive_does_not_restart_a_request_already_sent() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let keeper = store
         .configured_tasks(&id)
@@ -557,7 +601,7 @@ fn stopping_keepalive_does_not_restart_a_request_already_sent() {
 #[test]
 fn unknown_keepalive_stays_stopped_until_user_explicitly_retries() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let keeper = store
         .configured_tasks(&id)
@@ -595,7 +639,7 @@ fn unknown_keepalive_stays_stopped_until_user_explicitly_retries() {
 #[tokio::test]
 async fn keepalive_network_failure_can_retry_and_recover_without_closing_gate() {
     let (paths, id, _dir) = fixture();
-    initialize(&paths, &id).unwrap();
+    initialize_active(&paths, &id);
     let mut store = WorkspaceStore::open(&paths).unwrap();
     let keeper = store
         .configured_tasks(&id)
@@ -677,7 +721,7 @@ async fn first_401_blocks_later_requests_and_new_token_allows_them() {
 
 #[test]
 fn rejected_token_waits_without_stopping_tasks_and_new_token_resumes_due_work() {
-    let (paths,id,_dir)=fixture();initialize(&paths,&id).unwrap();
+    let (paths,id,_dir)=fixture();initialize_active(&paths,&id);
     let mut store=WorkspaceStore::open(&paths).unwrap();
     let tasks=store.configured_tasks(&id).unwrap();
     let keeper=tasks.iter().find(|t|t.kind=="refresh").unwrap();
@@ -704,8 +748,8 @@ fn legacy_profile_tasks_are_removed_and_dependants_keep_their_settings() {
     let old=store.ensure_task(&id,"profile",&TaskSpec::new("session","0 * * * * *"),None,timestamp()).unwrap();
     let product=store.ensure_task(&id,"products",&TaskSpec::new("products","0 */20 * * * *"),Some(&old.id),timestamp()).unwrap();
     store.set_task_enabled(&product.id,false).unwrap();
-    initialize(&paths,&id).unwrap();initialize(&paths,&id).unwrap();
-    let tasks=store.configured_tasks(&id).unwrap();assert_eq!(tasks.len(),8);
+    initialize_active(&paths,&id);initialize_active(&paths,&id);
+    let tasks=store.configured_tasks(&id).unwrap();assert_eq!(tasks.len(),7);
     assert!(tasks.iter().all(|t|t.kind!="session"));
     let current=store.task(&product.id).unwrap();
     assert!(current.depends_on.is_none());assert!(!current.enabled);
@@ -716,7 +760,7 @@ fn legacy_profile_tasks_are_removed_and_dependants_keep_their_settings() {
 fn message_sync_merges_legacy_tasks_preserving_plan_and_enabled_intent() {
     for (details_enabled,inbox_enabled) in [(false,false),(true,false),(false,true),(true,true)] {
         let (paths,id,_dir)=fixture();
-        initialize(&paths,&id).unwrap();
+        initialize_active(&paths,&id);
         let mut store=WorkspaceStore::open(&paths).unwrap();
         let primary=store.configured_tasks(&id).unwrap().into_iter().find(|task|task.kind=="chat_threads").unwrap();
         store.reschedule_task(&primary.id,"0 */7 * * * *").unwrap();
@@ -724,16 +768,16 @@ fn message_sync_merges_legacy_tasks_preserving_plan_and_enabled_intent() {
         let old=store.ensure_task(&id,"inbox",&TaskSpec::new("chat_inbox","0 */5 * * * *"),None,timestamp()+300).unwrap();
         store.set_task_enabled(&old.id,inbox_enabled).unwrap();
         let other_before:Vec<_>=store.configured_tasks(&id).unwrap().into_iter().filter(|task|task.id!=primary.id&&task.id!=old.id).collect();
-        initialize(&paths,&id).unwrap();
+        initialize_active(&paths,&id);
         let saved=store.task(&primary.id).unwrap();
         assert_eq!(saved.kind,"chat_threads");
         assert_eq!(saved.cron_expression,"0 */7 * * * *");
         assert_eq!(saved.enabled,details_enabled||inbox_enabled);
         assert_eq!(saved.next_run_at.is_some(),details_enabled||inbox_enabled);
         assert!(store.task(&old.id).is_err());
-        assert_eq!(store.configured_tasks(&id).unwrap().len(),8);
+        assert_eq!(store.configured_tasks(&id).unwrap().len(),7);
         assert_eq!(store.configured_tasks(&id).unwrap().into_iter().filter(|task|task.id!=primary.id).collect::<Vec<_>>(),other_before);
-        initialize(&paths,&id).unwrap();
+        initialize_active(&paths,&id);
         assert_eq!(store.task(&primary.id).unwrap(),saved);
     }
 }
@@ -745,13 +789,13 @@ fn message_sync_migration_waits_for_running_legacy_and_promotes_lone_inbox() {
     let old=store.ensure_task(&id,"inbox",&TaskSpec::new("chat_inbox","0 */5 * * * *"),None,timestamp()).unwrap();
     let old=store.run_task_now(&old.id).unwrap();
     let running=store.claim_task_when(&old,|_|Ok(())).unwrap();
-    initialize(&paths,&id).unwrap();
+    initialize_active(&paths,&id);
     assert_eq!(store.task(&old.id).unwrap().status,"running");
     assert_eq!(store.configured_tasks(&id).unwrap().len(),1);
     store.finish_task(&running,"completed",&json!({})).unwrap();
-    initialize(&paths,&id).unwrap();
+    initialize_active(&paths,&id);
     let promoted=store.task(&old.id).unwrap();
     assert_eq!(promoted.kind,"chat_threads");
     assert_eq!(promoted.task_key.as_deref(),Some("chat_threads"));
-    assert_eq!(store.configured_tasks(&id).unwrap().len(),8);
+    assert_eq!(store.configured_tasks(&id).unwrap().len(),7);
 }

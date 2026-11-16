@@ -42,3 +42,23 @@ mod tests {
         );
     }
 }
+
+/// Read inert href attributes; callers validate schemes, routes and identities.
+pub(super) fn hrefs(body: &str) -> Vec<String> {
+    let dom = html5ever::parse_document(RcDom::default(), Default::default()).one(body);
+    let mut stack = vec![dom.document.clone()];
+    let mut links = Vec::new();
+    while let Some(node) = stack.pop() {
+        if let NodeData::Element { name, attrs, .. } = &node.data {
+            if name.local.as_ref() == "a" {
+                for attr in attrs.borrow().iter() {
+                    if attr.name.local.as_ref() == "href" {
+                        links.push(attr.value.to_string());
+                    }
+                }
+            }
+        }
+        stack.extend(node.children.borrow().iter().rev().cloned());
+    }
+    links
+}

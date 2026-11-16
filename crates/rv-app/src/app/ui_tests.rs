@@ -784,7 +784,7 @@ fn saved_password_editor_shows_mask_without_submitting_mask_as_password(cx: &mut
 }
 
 #[gpui::test]
-fn card_delete_is_local_only_and_keeps_other_idfv(cx: &mut TestAppContext) {
+fn card_delete_defaults_to_phone_and_can_be_local_only(cx: &mut TestAppContext) {
     use rv_core::workspace::{AppId, WorkspaceStore};
     let device = Connection::new("phone", "example.test", 5901);
     let (app, cx, _dir) = setup(cx, vec![device.clone()]);
@@ -801,11 +801,16 @@ fn card_delete_is_local_only_and_keeps_other_idfv(cx: &mut TestAppContext) {
                 .sync_backups(device.id, "lt.manodrabuziai.fr", &response)
                 .unwrap();
             app.open_app_delete(id.clone(), cx);
-            assert!(!app.home.deletion.as_ref().unwrap().phone);
+            assert!(app.home.deletion.as_ref().unwrap().phone);
+            app.confirm_app_delete(cx);
+            assert!(app.home.deletion.as_ref().unwrap().error.is_some());
+            assert!(WorkspaceStore::open(app.book.paths()).unwrap().load(&id).is_ok());
         })
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert!(cx.debug_bounds("delete-phone-backup").is_none());
+    assert!(cx.debug_bounds("delete-phone-backup").is_some());
+    click(cx, "delete-phone-backup");
+    app.read_with(cx, |app, _| assert!(!app.home.deletion.as_ref().unwrap().phone));
     click(cx, "confirm-app-delete");
     app.read_with(cx, |app, _| {
         assert!(matches!(app.modal, Modal::None));
@@ -880,6 +885,7 @@ fn shop_tags_edit_and_local_deletion_do_not_call_phone(cx: &mut TestAppContext) 
     app.update(cx, |app, cx| app.close_modal(cx));
     app.update(cx, |app, cx| {
         app.open_app_delete(id.clone(), cx);
+        app.home.deletion.as_mut().unwrap().phone = false;
         app.confirm_app_delete(cx);
     });
     app.read_with(cx, |app, _| {
@@ -892,8 +898,12 @@ fn shop_tags_edit_and_local_deletion_do_not_call_phone(cx: &mut TestAppContext) 
         );
         assert!(matches!(app.modal, Modal::None));
     });
-    assert!(std::iter::from_fn(|| peer.commands.try_recv().ok()).all(|command| !matches!(command,
-        rv_session::SessionCommand::Function(rv_session::FunctionCommand::Invoke {id,..}) if id=="app-delete")));
+    assert!(std::iter::from_fn(|| peer.commands.try_recv().ok()).all(|command| match command {
+        rv_session::SessionCommand::Function(rv_session::FunctionCommand::Scoped {command,..}) =>
+            !matches!(*command, rv_session::FunctionCommand::Invoke {id,..} if id=="app-delete"),
+        rv_session::SessionCommand::Function(rv_session::FunctionCommand::Invoke {id,..}) => id!="app-delete",
+        _ => true,
+    }));
 }
 
 #[gpui::test]
@@ -1134,6 +1144,10 @@ fn phone_handoff_cancel_keeps_rv_owner_and_shop_open(cx: &mut TestAppContext) {
             app.home.control_loading.remove(&device.id);
             app.home.controls.insert(device.id,super::home::control::PhoneControl::new(view.clone(),&device));
             WorkspaceStore::open(app.book.paths()).unwrap().sync_backups(device.id,"lt.manodrabuziai.fr",&serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":[{"backup_id":format!("snapshot:{}",id.as_str()),"kind":"snapshot","display_name":"fixture backup","idfv":id.as_str()}]})).unwrap();
+            // This fixture represents an adopted RV account, not a new directory entry.
+            WorkspaceStore::open(app.book.paths()).unwrap().save_auth(&id,&rv_core::workspace::AppAuth {
+                access_token:"fixture-rv-owned".into(),..Default::default()
+            }).unwrap();
             app.reload_home(cx);
         });
         peer.events.send(SessionEvent::ControlState(true)).unwrap();
@@ -1158,10 +1172,10 @@ fn phone_handoff_cancel_keeps_rv_owner_and_shop_open(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rv_takeover_confirmation_requires_acknowledgement_and_cancel_has_no_effect(
+fn rv_takeover_confirmation_is_direct_and_cancel_has_no_effect(
     cx: &mut TestAppContext,
 ) {
-    use gpui_component::{WindowExt, dialog::Confirm};
+    use gpui_component::WindowExt;
     use std::{cell::Cell, rc::Rc};
     let (_app, cx, _dir) = setup(cx, vec![]);
     let confirmations = Rc::new(Cell::new(0));
@@ -1173,30 +1187,21 @@ fn rv_takeover_confirmation_requires_acknowledgement_and_cancel_has_no_effect(
                 description: crate::ui::RV_HANDOFF_DESCRIPTION,
                 icon: crate::assets::FunctionIcon::Monitor,
                 device: "iPhone7Plus".into(),
+                activate_on_phone: false,
+                reset_active_on_rv: true,
+                activation_submitted: false,
                 backup: "fixture backup".into(),
-                acknowledgement: Some("已保存最新备份并停止手机 App"),
             },
             window,
             cx,
-            move |_, _| receiver.set(receiver.get() + 1),
+            move |_, _, _, _, _| receiver.set(receiver.get() + 1),
         )
     });
+    cx.update(|window,cx|window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("handoff-acknowledgement").is_none());
     click(cx, "handoff-confirm");
-    assert_eq!(
-        confirmations.get(),
-        0,
-        "unchecked confirmation button must be disabled"
-    );
-    cx.dispatch_action(Confirm { secondary: false });
-    assert_eq!(
-        confirmations.get(),
-        0,
-        "Enter must not bypass acknowledgement"
-    );
-    click(cx, "handoff-acknowledgement");
-    click(cx, "handoff-confirm");
-    assert_eq!(confirmations.get(), 1);
-    cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+    assert_eq!(confirmations.get(),1,"confirmation must be clickable immediately");
+    cx.update(|window,cx|assert!(!window.has_active_dialog(cx)));
     let receiver = confirmations.clone();
     cx.update(|window, cx| {
         crate::ui::confirm_execution_handoff(
@@ -1205,12 +1210,14 @@ fn rv_takeover_confirmation_requires_acknowledgement_and_cancel_has_no_effect(
                 description: crate::ui::RV_HANDOFF_DESCRIPTION,
                 icon: crate::assets::FunctionIcon::Monitor,
                 device: "iPhone7Plus".into(),
+                activate_on_phone: false,
+                reset_active_on_rv: true,
+                activation_submitted: false,
                 backup: "fixture backup".into(),
-                acknowledgement: Some("已保存最新备份并停止手机 App"),
             },
             window,
             cx,
-            move |_, _| receiver.set(receiver.get() + 1),
+            move |_, _, _, _, _| receiver.set(receiver.get() + 1),
         )
     });
     cx.simulate_keystrokes("escape");
@@ -1246,8 +1253,7 @@ fn shop_rv_takeover_cancel_preserves_phone_source_and_shop(cx: &mut TestAppConte
     cx.run_until_parked();
     cx.update(|window, cx| app.update(cx, |app, cx| app.open_app_detail(id.clone(), window, cx)));
     click(cx, "shop-handoff-rv");
-    click(cx, "handoff-confirm");
-    app.read_with(cx,|app,_|assert!(app.home.handoff_running.is_empty(),"unacknowledged takeover must not dispatch"));
+    assert!(cx.debug_bounds("handoff-acknowledgement").is_none());
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1261,4 +1267,474 @@ fn shop_rv_takeover_cancel_preserves_phone_source_and_shop(cx: &mut TestAppConte
         assert_eq!(store.token_source(&id).unwrap(),rv_core::workspace::TokenSource::Phone(Some(device.id)));
         assert!(app.home.handoff_running.is_empty());
     });
+}
+
+#[gpui::test]
+fn home_search_matches_backup_catalogue_content_and_updates_only_that_shop(cx: &mut TestAppContext) {
+    use rv_core::workspace::WorkspaceStore;
+    let device=Connection::new("fixture","example.invalid",5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let ids=cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.task_worker.take();
+        let ids=super::chat::test_support::seed(app.book.paths(),device.id);
+        app.reload_home(cx);ids
+    }));
+    cx.run_until_parked();
+    let paths=app.read_with(cx,|app,_|app.book.paths().clone());
+    let catalogue=serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":ids.iter().enumerate().map(|(i,id)|
+        serde_json::json!({"kind":"snapshot","idfv":id.as_str(),"backup_id":format!("snapshot:{}",id.as_str()),
+            "display_name":format!("saved backup {i}"),"note":if i==1 {"backup-only-search-text"} else {""}})).collect::<Vec<_>>()});
+    WorkspaceStore::open(&paths).unwrap().sync_backups(device.id,"lt.manodrabuziai.fr",&catalogue).unwrap();
+    cx.run_until_parked();
+    cx.update(|window,cx|app.update(cx,|app,cx|app.search.update(cx,|input,cx| {
+        input.set_value("backup-only-search-text",window,cx);
+        cx.emit(gpui_component::input::InputEvent::Change);
+    })));
+    cx.run_until_parked();
+    let sequence=app.read_with(cx,|app,_| {
+        assert_eq!(app.home.apps.len(),1);assert_eq!(app.home.apps[0].id,ids[1]);app.home.sequence
+    });
+    let mut updated=catalogue.clone();updated["backups"][1]["note"]=serde_json::json!("changed");
+    WorkspaceStore::open(&paths).unwrap().sync_backups(device.id,"lt.manodrabuziai.fr",&updated).unwrap();
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {
+        assert!(app.home.apps.is_empty());
+        assert_eq!(app.home.sequence,sequence,"backup edits update current search by IDFV");
+    });
+}
+
+#[gpui::test]
+fn ownership_icon_filters_update_membership_and_result_count(cx: &mut TestAppContext) {
+    use rv_core::workspace::{WorkspaceStore,TokenSource,ExecutionMode};
+    let device=Connection::new("fixture","example.invalid",5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let ids=cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.task_worker.take();
+        let ids=super::chat::test_support::seed(app.book.paths(),device.id);
+        WorkspaceStore::open(app.book.paths()).unwrap().set_token_source(&ids[1],TokenSource::Phone(Some(device.id))).unwrap();
+        app.reload_home(cx);ids
+    }));
+    cx.run_until_parked();
+    click(cx,"app-filter-4");
+    app.read_with(cx,|app,_| {assert_eq!(app.home.apps.len(),2);assert!(!app.home.apps.iter().any(|app|app.id==ids[1]));});
+    click(cx,"app-filter-5");
+    let sequence=app.read_with(cx,|app,_| {
+        assert_eq!(app.home.apps.len(),1);
+        assert_eq!(app.home.apps[0].id,ids[1]);
+        assert_eq!(app.execution_mode(&ids[1]),ExecutionMode::Phone);
+        app.home.sequence
+    });
+    assert!(cx.debug_bounds("app-result-count").is_some());
+    app.read_with(cx,|app,_|WorkspaceStore::open(app.book.paths()).unwrap().set_token_source(&ids[2],TokenSource::Phone(Some(device.id))).unwrap());
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {assert_eq!(app.home.apps.len(),2);assert_eq!(app.home.sequence,sequence);});
+    click(cx,"app-filter-0");
+    app.read_with(cx,|app,_|assert_eq!(app.home.apps.len(),3));
+    // Directory-only rows remain phone-owned even after their last link disappears.
+    let orphan=cx.update(|_,cx|app.update(cx,|app,cx| {
+        let id=rv_core::workspace::AppId::from_idfv(&uuid::Uuid::new_v4().to_string()).unwrap();
+        let mut store=WorkspaceStore::open(app.book.paths()).unwrap();
+        store.sync_backups(device.id,"lt.manodrabuziai.fr",&serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":[
+            {"kind":"snapshot","idfv":id.as_str(),"backup_id":format!("snapshot:{}",id.as_str())}]})).unwrap();
+        store.sync_backups(device.id,"lt.manodrabuziai.fr",&serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":[]})).unwrap();
+        app.reload_home(cx);id
+    }));
+    cx.run_until_parked();
+    click(cx,"app-filter-5");
+    app.read_with(cx,|app,_| {
+        assert!(app.home.apps.iter().any(|app|app.id==orphan));
+        assert_eq!(app.execution_mode(&orphan),ExecutionMode::Phone);
+        assert!(!app.home.takeover_candidates.iter().any(|(id,_)|*id==orphan));
+    });
+}
+
+#[gpui::test]
+fn single_shop_events_refresh_only_its_idfv_in_a_141_shop_list(cx: &mut TestAppContext) {
+    use rv_core::workspace::{AppId,WorkspaceStore,TokenSource,AppFilter};
+    let device=Connection::new("fixture","example.invalid",5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let ids=cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.task_worker.take();
+        let mut ids=super::chat::test_support::seed(app.book.paths(),device.id);
+        ids.extend((3..141).map(|_|AppId::from_idfv(&uuid::Uuid::new_v4().to_string()).unwrap()));
+        let mut store=WorkspaceStore::open(app.book.paths()).unwrap();
+        store.sync_backups(device.id,"lt.manodrabuziai.fr",&serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":ids.iter().map(|id|
+            serde_json::json!({"kind":"snapshot","idfv":id.as_str(),"backup_id":format!("snapshot:{}",id.as_str()),"display_name":"fixture"})).collect::<Vec<_>>()})).unwrap();
+        store.set_token_source(&ids[0],TokenSource::Phone(Some(device.id))).unwrap();
+        let mut target=store.load(&ids[0]).unwrap();
+        let mut metadata:serde_json::Value=serde_json::from_str(&target.metadata).unwrap();
+        metadata["user_id"]=serde_json::json!(1);
+        target.metadata=metadata.to_string();
+        store.save(&target).unwrap();
+        app.reload_home(cx);
+        ids
+    }));
+    cx.run_until_parked();
+    let sequence=cx.update(|_,cx|app.update(cx,|app,_| {
+        assert_eq!(app.home.apps.len(),141);
+        app.home.row_reads.clear();
+        app.home.previews.insert(ids[1].clone(),rv_business::data::BusinessRow {id:"unrelated-cache".into(),title:"keep cached".into(),summary:String::new(),payload:serde_json::json!({}),fetched_at:0,visual:Default::default()});
+        app.home.sequence
+    }));
+    cx.update(|_,cx|app.update(cx,|app,cx|app.change_app(ids[0].clone(),|app|app.favorite=true,cx)));
+    cx.run_until_parked();
+    let paths=app.read_with(cx,|app,_|app.book.paths().clone());
+    let mut store=WorkspaceStore::open(&paths).unwrap();
+    let plugin=rv_business::strategy("lt.manodrabuziai.fr").unwrap();
+    store.business_transaction(|db|plugin.persist(db,&ids[0],rv_business::Operation::Products,&serde_json::json!({"http_status":200,"response":{"code":0,"items":[{"id":77,"user_id":1,"title":"updated product"}]}}))).unwrap();
+    store.set_token_source(&ids[0],TokenSource::Rv).unwrap();
+    let task=store.configured_tasks(&ids[0]).unwrap().into_iter().find(|task|task.kind=="refresh").unwrap();
+    store.reschedule_task(&task.id,"@every 7d").unwrap();
+    let mut tagged=store.load(&ids[0]).unwrap();tagged.tags=vec!["only-this-shop".into()];store.save(&tagged).unwrap();
+    drop(store);
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {
+        assert_eq!(app.home.sequence,sequence,"single shop events must not query the full home");
+        assert!(!app.home.row_reads.is_empty());
+        assert!(app.home.row_reads.iter().flatten().all(|id|*id==ids[0]));
+        assert!(app.home.apps.iter().find(|app|app.id==ids[0]).unwrap().favorite);
+        assert_eq!(app.home.previews[&ids[0]].title,"updated product");
+        assert_eq!(app.home.previews[&ids[1]].id,"unrelated-cache");
+        assert_eq!(app.home.card_context[&ids[0]].token_source,TokenSource::Rv);
+        assert!(app.home.available_tags.contains(&"only-this-shop".to_string()));
+    });
+    cx.update(|_,cx|app.update(cx,|app,cx| {app.home.filter=AppFilter::Favorites;app.reload_home(cx);}));
+    cx.run_until_parked();
+    let sequence=app.read_with(cx,|app,_|app.home.sequence);
+    cx.update(|_,cx|app.update(cx,|app,cx|app.change_app(ids[0].clone(),|app|app.favorite=false,cx)));
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {assert!(app.home.apps.is_empty());assert_eq!(app.home.sequence,sequence);});
+    cx.update(|_,cx|app.update(cx,|app,cx|app.change_app(ids[0].clone(),|app|app.tags.clear(),cx)));
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {
+        assert!(!app.home.available_tags.contains(&"only-this-shop".to_string()));
+        assert_eq!(app.home.sequence,sequence,"off-filter tag edits remain scoped");
+    });
+}
+
+#[gpui::test]
+fn scoped_home_updates_coalesce_and_a_new_filter_wins(cx: &mut TestAppContext) {
+    use rv_core::workspace::{AppFilter,WorkspaceStore};
+    let device=Connection::new("fixture","example.invalid",5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let ids=cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.task_worker.take();
+        let ids=super::chat::test_support::seed(app.book.paths(),device.id);
+        app.reload_home(cx);ids
+    }));
+    cx.run_until_parked();
+    let sequence=app.read_with(cx,|app,_|app.home.sequence);
+    cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.row_reads.clear();
+        app.refresh_home_rows([ids[0].clone()],false,cx);
+        for _ in 0..10 {app.refresh_home_rows([ids[1].clone()],false,cx);}
+    }));
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {
+        assert_eq!(app.home.sequence,sequence);
+        assert_eq!(app.home.row_reads.len(),2);
+        assert_eq!(app.home.row_reads[0],vec![ids[0].clone()]);
+        assert_eq!(app.home.row_reads[1],vec![ids[1].clone()]);
+    });
+    cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.refresh_home_rows([ids[0].clone()],false,cx);
+        app.home.filter=AppFilter::Favorites;
+        app.reload_home(cx);
+        let mut store=WorkspaceStore::open(app.book.paths()).unwrap();
+        let mut target=store.load(&ids[1]).unwrap();target.favorite=true;store.save(&target).unwrap();
+    }));
+    cx.run_until_parked();
+    app.read_with(cx,|app,_| {
+        assert_eq!(app.home.apps.len(),1);
+        assert_eq!(app.home.apps[0].id,ids[1]);
+        assert!(!app.home.loading && !app.home.row_loading);
+        assert!(app.home.pending_rows.is_empty());
+    });
+}
+
+#[gpui::test]
+fn compact_shop_list_keeps_product_refresh_in_preview_and_actions_aligned(cx: &mut TestAppContext) {
+    let device = Connection::new("fixture", "example.invalid", 5900);
+    let (app,cx,_dir) = setup(cx,vec![device.clone()]);
+    let ids = cx.update(|_,cx|app.update(cx,|app,cx| {
+        app.home.task_worker.take();
+        let ids=super::chat::test_support::seed(app.book.paths(),device.id);
+        app.reload_home(cx);
+        ids
+    }));
+    cx.run_until_parked();
+    cx.update(|_,cx|app.update(cx,|app,cx| {
+        let mut preview=rv_business::data::BusinessRow {
+            id:"fixture-product".into(),title:"A long product title that must truncate inside its product column without pushing shop buttons off screen".into(),
+            summary:String::new(),payload:serde_json::json!({}),fetched_at:0,visual:Default::default(),
+        };
+        preview.visual.price="320.0 EUR".into();
+        preview.visual.view_count=Some(27);
+        preview.visual.favourite_count=Some(3);
+        preview.visual.badges=vec!["激活".into(),"可交易".into()];
+        app.home.previews.insert(ids[0].clone(),preview);
+        app.view_mode=ViewMode::List;
+        app.home.card_columns=0;
+        cx.notify();
+    }));
+    let bounds = |cx: &mut VisualTestContext, prefix: &str, id: &rv_core::workspace::AppId| {
+        cx.debug_bounds(Box::leak(format!("{prefix}-{}",id.as_str()).into_boxed_str())).unwrap()
+    };
+    for width in [800.,1100.] {
+        cx.simulate_resize(size(px(width),px(720.)));
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        let row=bounds(cx,"app-list-row",&ids[0]);
+        let empty=bounds(cx,"app-list-row",&ids[1]);
+        let product=bounds(cx,"list-product",&ids[0]);
+        let refresh=bounds(cx,"card-product-refresh",&ids[0]);
+        let actions=bounds(cx,"list-actions",&ids[0]);
+        let empty_actions=bounds(cx,"list-actions",&ids[1]);
+        assert!(row.size.height<=px(72.),"compact row was {:?}, empty {:?}, product {:?}, actions {:?}",row.size.height,empty.size.height,product.size,actions.size);
+        assert_eq!(row.size.height,empty.size.height,"product presence must not add a second section");
+        assert!(refresh.left()>=product.left() && refresh.right()<=product.right(),"refresh stays inside product");
+        assert!(refresh.right()<actions.left());
+        assert!(actions.right()<=row.right());
+        assert_eq!(actions.right(),empty_actions.right());
+        assert!(actions.size.width<=px(230.),"utility block must stay compact");
+        assert!(bounds(cx,"app-backup-info",&ids[0]).right()<=row.right());
+    }
+    let favorite_size=bounds(cx,"favorite",&ids[0]).size;
+    let refresh_size=bounds(cx,"card-product-refresh",&ids[0]).size;
+    let info_size=bounds(cx,"app-backup-info",&ids[0]).size;
+    cx.update(|_,cx|app.update(cx,|app,cx| {app.view_mode=ViewMode::Grid;cx.notify();}));
+    cx.update(|window,cx|window.draw(cx).clear(cx));
+    assert_eq!(bounds(cx,"favorite",&ids[0]).size,favorite_size);
+    assert_eq!(bounds(cx,"card-product-refresh",&ids[0]).size,refresh_size);
+    assert_eq!(bounds(cx,"app-backup-info",&ids[0]).size,info_size);
+    cx.update(|_,cx|app.update(cx,|app,cx| {app.view_mode=ViewMode::List;cx.notify();}));
+    click(cx,&format!("favorite-{}",ids[0].as_str()));
+    app.read_with(cx,|app,_|assert!(matches!(app.modal,Modal::None),"favorite must not open shop"));
+    click(cx,&format!("app-backup-info-{}",ids[0].as_str()));
+    app.read_with(cx,|app,_|assert!(matches!(app.modal,Modal::None),"backup info must not open shop"));
+}
+
+#[gpui::test]
+fn home_scrollbar_reaches_all_141_cards_in_one_drag(cx: &mut TestAppContext) {
+    use rv_core::workspace::{AppId, AppInstance};
+    let (app, cx, _dir) = setup(cx, vec![]);
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    for mode in [ViewMode::Grid, ViewMode::List] {
+        let state = cx.update(|_, cx| app.update(cx, |app, cx| {
+            app.home.apps = (0..141).map(|i| AppInstance {
+                id: AppId::from_idfv(&uuid::Uuid::new_v4().to_string()).unwrap(),
+                bundle_id: "example.scroll-test".into(), title: format!("Card {i}"),
+                identity_key: None, tags: vec![],
+                note: if i % 3 == 0 { "Variable card height".into() } else { String::new() },
+                metadata: "{}".into(), favorite: false, pinned: false, archived: false,
+                position: i, group_name: String::new(), created_at: 0, updated_at: 0,
+                last_used_at: None, revision: 0,
+            }).collect();
+            app.home.previews = app.home.apps.iter().enumerate()
+                .filter(|(i, _)| i % 3 == 0)
+                .map(|(i, app)| (app.id.clone(), rv_business::data::BusinessRow {
+                    id: i.to_string(), title: "Product preview".into(),
+                    summary: "Variable card height\nSecond line".into(),
+                    payload: serde_json::json!({}), fetched_at: 0, visual: Default::default(),
+                })).collect();
+            app.home.card_columns = 0;
+            app.view_mode = mode;
+            cx.notify();
+            app.home.card_list.clone()
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let rows = state.item_count();
+        assert!(rows > 10);
+        state.scrollbar_drag_started();
+        let extent = state.max_offset_for_scrollbar().y;
+        state.set_offset_from_scrollbar(point(px(0.), -extent));
+        state.scrollbar_drag_ended();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(state.is_scrolled_to_end().unwrap_or(false), "one drag must reach the actual end");
+        assert!(state.bounds_for_item(rows - 1).is_some(), "last card row must be rendered");
+        // Once measured, redraw and scrollbar movement must remain virtualized.
+        cx.update(|_, cx| app.update(cx, |app, cx| {
+            app.home.card_render_count.set(0);
+            cx.notify();
+        }));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let drawn = app.read_with(cx, |app, _| app.home.card_render_count.get());
+        assert!(drawn > 0 && drawn < 141, "redraw laid out {drawn} cards");
+        state.scrollbar_drag_started();
+        state.set_offset_from_scrollbar(point(px(0.), px(0.)));
+        state.scrollbar_drag_ended();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
+        assert!(state.bounds_for_item(0).is_some());
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: state.bounds_for_item(0).unwrap().center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let top = state.logical_scroll_top();
+        assert!(top.item_ix > 0 || top.offset_in_item > px(0.), "wheel must move the list");
+        for width in [800., 1100.] {
+            cx.simulate_resize(size(px(width), px(720.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            state.scrollbar_drag_started();
+            let extent = state.max_offset_for_scrollbar().y;
+            state.set_offset_from_scrollbar(point(px(0.), -extent));
+            state.scrollbar_drag_ended();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(state.is_scrolled_to_end().unwrap_or(false), "resize must retain a complete scroll range");
+            assert!(state.bounds_for_item(state.item_count() - 1).is_some());
+        }
+    }
+}
+
+#[gpui::test]
+fn phone_directory_sync_141_idfvs_never_reads_state_or_creates_tasks(cx: &mut TestAppContext) {
+    use crate::session_window::{SessionOptions, SessionView};
+    use rv_core::workspace::{AppId, WorkspaceStore, AppAuth};
+    let device = Connection::new("phone", "example.invalid", 5900);
+    let (app, cx, _dir) = setup(cx, vec![device.clone()]);
+    let (handle, mut peer) = rv_session::SessionHandle::test_pair();
+    let view = cx.update(|window,cx| cx.new(|cx| SessionView::with_control_test_handle(
+        ConnectRequest::from_connection(&device,None),
+        SessionOptions { scale:rv_core::ScaleMode::Fit,pin_toolbar:false,menu_key:"F8".into(),hide_shots:true,
+            thumb_path:None,app_icon_cache:None,address_book:Some(app.downgrade()),
+            transfer_folders:Default::default(),app_shortcuts:vec![],remember_password:false }, handle,window,cx)));
+    cx.update(|_,cx| app.update(cx, |app,_| { app.home.task_worker.take(); }));
+    let ids: Vec<_> = (0..141).map(|_| AppId::from_idfv(&uuid::Uuid::new_v4().to_string()).unwrap()).collect();
+    let directory = serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":ids.iter().map(|id|
+        serde_json::json!({"kind":"snapshot","idfv":id.as_str(),"backup_id":format!("snapshot:{}",id.as_str()),"display_name":"fixture"})).collect::<Vec<_>>()});
+    while peer.commands.try_recv().is_ok() {}
+    for _ in 0..2 {
+        cx.update(|_,cx|view.update(cx,|view,cx|view.preview_backup_directory_reply("lt.manodrabuziai.fr",directory.clone(),cx)));
+        cx.run_until_parked();
+        assert!(peer.commands.try_recv().is_err(), "directory completion must not enqueue profile/token requests");
+        app.read_with(cx, |app,_| {
+            assert!(matches!(app.modal,Modal::None),"must not open an initial proxy dialog");
+            let store = WorkspaceStore::open(app.book.paths()).unwrap();
+            assert_eq!(store.list(&Default::default()).unwrap().len(),141);
+            for id in &ids {
+                assert!(store.auth(id).unwrap().is_none());
+                assert!(store.app_state_info(id).unwrap().is_none());
+                assert!(store.configured_tasks(id).unwrap().is_empty());
+            }
+        });
+    }
+    cx.update(|window,cx|app.update(cx,|app,cx|app.open_app_detail(ids[0].clone(),window,cx)));
+    cx.run_until_parked();
+    cx.update(|window,cx|window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("shop-handoff-rv").is_some(), "a directory-only shop must offer explicit RV takeover");
+    cx.update(|_,cx|app.update(cx,|app,cx|app.close_modal(cx)));
+    let paths=app.read_with(cx,|app,_|app.book.paths().clone());
+    WorkspaceStore::open(&paths).unwrap().save_auth(&ids[0],&AppAuth {access_token:"preserved-rv-token".into(),..Default::default()}).unwrap();
+    cx.run_until_parked();
+    while peer.commands.try_recv().is_ok() {}
+    cx.update(|_,cx|view.update(cx,|view,cx|view.preview_backup_directory_reply("lt.manodrabuziai.fr",directory,cx)));
+    cx.run_until_parked();
+    assert!(peer.commands.try_recv().is_err());
+    assert_eq!(WorkspaceStore::open(&paths).unwrap().auth(&ids[0]).unwrap().unwrap().access_token,"preserved-rv-token");
+    cx.update(|_,cx|app.update(cx,|app,cx|app.rv_takeover_finished(&ids[0],view.entity_id(),None,cx)));
+    cx.run_until_parked();
+    let tasks=WorkspaceStore::open(&paths).unwrap().configured_tasks(&ids[0]).unwrap();
+    assert_eq!(tasks.len(),7);
+    assert!(tasks.iter().all(|task|!task.enabled && task.next_run_at.is_none()));
+}
+
+#[gpui::test]
+fn profile_progress_callback_does_not_read_the_borrowed_address_book(cx: &mut TestAppContext) {
+    use crate::session_window::{SessionOptions, SessionView};
+    use rv_session::SessionHandle;
+    let device = Connection::new("phone", "example.invalid", 5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let (handle,_peer)=SessionHandle::test_pair();
+    let view=cx.update(|window,cx|cx.new(|cx|SessionView::with_control_test_handle(
+        ConnectRequest::from_connection(&device,None),
+        SessionOptions { scale: rv_core::ScaleMode::Fit, pin_toolbar:false,
+            menu_key:"F8".into(),hide_shots:true,thumb_path:None,
+            app_icon_cache:None,address_book:Some(app.downgrade()),transfer_folders:Default::default(),
+            app_shortcuts:vec![],remember_password:false },handle,window,cx)));
+    cx.update(|_,cx|app.update(cx,|_app,cx| {
+        view.update(cx,|view,cx|view.backup_profile_result(true,None,Some("正在同步账号备份：1/2".into()),cx));
+    }));
+}
+
+#[gpui::test]
+fn profile_completion_waits_until_both_book_and_phone_updates_end(cx: &mut TestAppContext) {
+    use crate::session_window::{SessionOptions, SessionView};
+    use rv_session::SessionHandle;
+    let device=Connection::new("phone","example.invalid",5900);
+    let (app,cx,_dir)=setup(cx,vec![device.clone()]);
+    let (handle,_peer)=SessionHandle::test_pair();
+    let view=cx.update(|window,cx|cx.new(|cx|SessionView::with_control_test_handle(
+        ConnectRequest::from_connection(&device,None),
+        SessionOptions { scale:rv_core::ScaleMode::Fit,pin_toolbar:false,menu_key:"F8".into(),
+            hide_shots:true,thumb_path:None,app_icon_cache:None,address_book:Some(app.downgrade()),
+            transfer_folders:Default::default(),app_shortcuts:vec![],remember_password:false },handle,window,cx)));
+    let invoked=std::rc::Rc::new(std::cell::Cell::new(false));
+    for saved in [true,false] {
+        invoked.set(false);
+        let completed=invoked.clone();
+        let recipient=view.downgrade();
+        let owner=view.entity_id();
+        cx.update(|_,cx|view.update(cx,|_view,cx| {
+            app.update(cx,|app,cx| {
+                app.defer_profile_completion(saved,owner,move |value,progress,cx| {
+                    assert_eq!(value,saved);
+                    recipient.update(cx,|view,cx|view.backup_profile_result(value,None,progress,cx)).unwrap();
+                    completed.set(true);
+                },cx);
+                assert!(!invoked.get(),"callback cannot run while book is borrowed");
+            });
+            assert!(!invoked.get(),"callback cannot reenter the originating phone view");
+        }));
+        cx.run_until_parked();
+        assert!(invoked.get());
+    }
+}
+
+
+#[gpui::test]
+fn phone_handoff_activation_checkbox_defaults_on_and_can_be_unchecked(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let (_app, cx, _dir) = setup(cx, vec![]);
+    for (unchecked, discard) in [(false,false),(false,true),(true,true)] {
+        let submitted = Rc::new(Cell::new(None));
+        let result = submitted.clone();
+        cx.update(|window,cx| crate::ui::confirm_execution_handoff(
+            crate::ui::ExecutionHandoffPrompt {
+                title:"交给手机",description:crate::ui::PHONE_HANDOFF_DESCRIPTION,
+                icon:crate::assets::FunctionIcon::Smartphone,device:"fixture".into(),backup:"backup".into(),activate_on_phone:true,reset_active_on_rv:false,activation_submitted:false,
+            },window,cx,move|activate,discard,_,_,_| result.set(Some((activate,discard))),
+        ));
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("handoff-activate").is_some());
+        if !discard { click(cx,"handoff-discard-unbacked"); }
+        if unchecked { click(cx,"handoff-activate"); }
+        click(cx,"handoff-confirm");
+        assert_eq!(submitted.get(),Some((!unchecked,!unchecked && discard)));
+    }
+}
+
+#[gpui::test]
+fn rv_takeover_backup_reset_checkbox_defaults_on_and_can_be_unchecked(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let (_app,cx,_dir)=setup(cx,vec![]);
+    for unchecked in [false,true] {
+        let selected=Rc::new(Cell::new(None));let receiver=selected.clone();
+        cx.update(|window,cx| crate::ui::confirm_execution_handoff(
+            crate::ui::ExecutionHandoffPrompt {
+                title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,
+                icon:crate::assets::FunctionIcon::Monitor,device:"fixture".into(),backup:"backup".into(),
+                activate_on_phone:false,reset_active_on_rv:true,activation_submitted:false,
+            },window,cx,move|activate,discard,reset,_,_| {
+                assert!(!activate && !discard);receiver.set(Some(reset));
+            },
+        ));
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        assert!(cx.debug_bounds("handoff-backup-reset").is_some());
+        assert!(cx.debug_bounds("handoff-activate").is_none());
+        if unchecked {click(cx,"handoff-backup-reset");}
+        click(cx,"handoff-confirm");
+        assert_eq!(selected.get(),Some(!unchecked));
+    }
 }

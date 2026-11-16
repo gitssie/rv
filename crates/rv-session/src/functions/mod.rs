@@ -369,6 +369,7 @@ impl FunctionRuntime {
         self.registration.cancel();
     }
     pub fn advance(&mut self, send: &impl Fn(FunctionEvent)) {
+        self.tasks.retain(|task| !task.is_finished());
         if self.announce {
             self.announce = false;
             send(FunctionEvent::Available(true));
@@ -405,6 +406,15 @@ impl FunctionRuntime {
                 if let Some(op) = record.and_then(|r| r["operation_id"].as_str()) {
                     self.routes.insert(op.into(), id.clone());
                 }
+                if id.starts_with("card-delete-") && (record.is_some_and(|r| r["status"] == "completed")
+                    || matches!(inner.as_ref(), FunctionEvent::Error(_) | FunctionEvent::Uncertain(_)))
+                {
+                    // Card deletions have a unique attempt scope: retire its
+                    // actor after one terminal result so late replies cannot
+                    // complete a retry and idle workers do not accumulate.
+                    self.workers.remove(id);
+                    self.routes.retain(|_, family| family != id);
+                }
             }
             send(event);
         }
@@ -439,6 +449,19 @@ pub fn uncertain_result(task: u8, record: &Value) -> bool {
         // Partial files describe the aftermath of a known failure, not a missing outcome.
         || (task != 32 && (error["state_may_be_partial"] == true
             || error["archive_may_be_partial"] == true))
+}
+/// The caller must first correlate the record to its submitted operation scope.
+pub fn confirmed_backup_deletion(record: &Value, bundle: &str, backup: &str) -> bool {
+    let Some(idfv) = backup.strip_prefix("snapshot:") else { return false; };
+    record["status"] == "completed"
+        && record["method"] == "delete"
+        && record.get("error").is_none_or(Value::is_null)
+        && !uncertain_result(32, record)
+        && record["result"]["deleted"] == true
+        && record["result"]["bundle_id"] == bundle
+        && record["result"]["backup_id"] == backup
+        && record["result"]["idfv"] == idfv
+        && !matches!(record["result"]["outcome"].as_str(), Some("failed" | "partial" | "unknown"))
 }
 pub(crate) fn service_error_code(response: &Value) -> Option<&str> {
     [

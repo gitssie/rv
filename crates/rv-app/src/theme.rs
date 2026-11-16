@@ -1,6 +1,6 @@
 //! RV theme policy. Component defaults own control appearance and interaction states.
-use gpui::{App, Hsla, Pixels, Window, hsla, px, rgb};
-use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
+use gpui::{App, Background, Hsla, Pixels, StyleRefinement, Styled, Window, hsla, linear_color_stop, linear_gradient, px, rems, rgb};
+use gpui_component::{ActiveTheme as _, Colorize as _, Theme, ThemeMode};
 use rv_core::ThemePref;
 
 // text_sm is 0.875rem; text_xs is 0.75rem. Set this once for every Root.
@@ -12,6 +12,38 @@ pub fn surface(cx: &App) -> Hsla {
 }
 pub fn card(cx: &App) -> Hsla {
     cx.theme().popover
+}
+pub fn chat_header_avatar_size() -> Pixels { px(32.) }
+pub fn chat_header_metadata_style(cx: &App) -> StyleRefinement {
+    StyleRefinement::default().text_size(rems(0.6875)).text_color(muted(cx))
+}
+pub fn chat_composer_style(cx: &App) -> StyleRefinement {
+    let shadow = if is_dark(cx) {
+        cx.theme().foreground.opacity(0.07)
+    } else {
+        hsla(0., 0., 0., 0.11)
+    };
+    StyleRefinement::default().bg(card(cx)).rounded(radius_large(cx) * 2.).border(px(1.5))
+        .shadow(vec![gpui::BoxShadow {
+            color: shadow,
+            offset: gpui::point(px(0.), px(2.)),
+            blur_radius: px(10.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+}
+pub fn offer_card_background(cx: &App) -> Background {
+    let surface = cx.theme().popover;
+    let foreground = cx.theme().foreground;
+    let (top, bottom) = if is_dark(cx) {
+        (surface.mix(foreground, 0.90), surface.mix(foreground, 0.97))
+    } else {
+        (surface, surface.mix(foreground, 0.97))
+    };
+    linear_gradient(180., linear_color_stop(top, 0.), linear_color_stop(bottom, 1.))
+}
+pub fn offer_card_border(cx: &App) -> Hsla {
+    cx.theme().border.opacity(0.5)
 }
 pub fn ink(cx: &App) -> Hsla {
     cx.theme().foreground
@@ -36,6 +68,12 @@ pub fn accent(cx: &App) -> Hsla {
 }
 pub fn success(cx: &App) -> Hsla {
     cx.theme().success
+}
+/// Shared selected toolbar foreground; Button still owns disabled/focus behavior.
+pub fn active_icon_variant(cx: &App) -> gpui_component::button::ButtonCustomVariant {
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .foreground(success(cx))
+        .active(cx.theme().secondary)
 }
 pub fn danger(cx: &App) -> Hsla {
     cx.theme().danger

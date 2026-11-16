@@ -349,6 +349,11 @@ impl crate::OfflineRunner {
         }
         self.chat_response(request, auth, allow_empty).await
     }
+    pub(super) async fn chat_exchange_guarded(&self,plan:ChatRequest,auth:&AppAuth,allow_empty:bool,decision:Option<&str>)->Result<Value,crate::HttpRequestFailure> {
+        let mut request=crate::device_headers(self.client.request(plan.method,plan.url),auth).bearer_auth(&auth.access_token);
+        if let Some(body)=plan.body {request=request.json(&body);}
+        self.chat_response_guarded(request,auth,allow_empty,decision).await
+    }
     pub(super) async fn chat_upload_image(
         &self,
         plugin: &dyn ChatStrategy,
@@ -373,23 +378,29 @@ impl crate::OfflineRunner {
         let reply = self.chat_response(request, auth, false).await?;
         plugin.image_reference(&reply)
     }
-    async fn chat_response(
+    async fn chat_response(&self, request:reqwest::RequestBuilder,auth:&AppAuth,allow_empty:bool)->Result<Value,String> {
+        self.chat_response_classified(request,auth,allow_empty).await.map_err(crate::HttpRequestFailure::message)
+    }
+    async fn chat_response_classified(
         &self,
         request: reqwest::RequestBuilder,
         auth: &AppAuth,
         allow_empty: bool,
-    ) -> Result<Value, String> {
-        let mut response = self.send_authenticated(request,auth,false).await?;
+    ) -> Result<Value, crate::HttpRequestFailure> {
+        self.chat_response_guarded(request,auth,allow_empty,None).await
+    }
+    async fn chat_response_guarded(&self,request:reqwest::RequestBuilder,auth:&AppAuth,allow_empty:bool,decision:Option<&str>)->Result<Value,crate::HttpRequestFailure> {
+        let mut response = self.send_authenticated_guarded(request,auth,false,decision).await?;
         let endpoint=format!("{}://{}{}",response.url().scheme(),response.url().host_str().unwrap_or("unknown"),response.url().path());
         let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error|self.http_error("response",&endpoint,"body",auth,error))?
+            .map_err(|error|crate::HttpRequestFailure::Unknown(self.http_error("response",&endpoint,"body",auth,error)))?
         {
             if bytes.len() + chunk.len() > 1024 * 1024 {
-                return Err("聊天回复超过限制".into());
+                return Err(crate::HttpRequestFailure::Unknown("聊天回复超过限制".into()));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -400,14 +411,14 @@ impl crate::OfflineRunner {
             let description=body["error_description"].as_str().or_else(||body["message"].as_str()).or_else(||body["error"]["message"].as_str()).unwrap_or("聊天请求未成功");
             let message=crate::redact_http_detail(format!("HTTP {}：{}{}",status.as_u16(),code.map(|c|format!("{c} · ")).unwrap_or_default(),description),auth);
             tracing::error!(endpoint,http_status=status.as_u16(),error=%message,"Chat API rejected request");
-            return Err(message);
+            return Err(crate::HttpRequestFailure::Unknown(message));
         }
         if bytes.is_empty() && allow_empty {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes).map_err(|error| {
             tracing::error!(endpoint,http_status=status.as_u16(),response_bytes=bytes.len(),error=%error,"Chat response JSON parsing failed");
-            format!("聊天回复 JSON 解析失败（HTTP {}，{} 字节，{}）",status.as_u16(),bytes.len(),error)
+            crate::HttpRequestFailure::Unknown(format!("聊天回复 JSON 解析失败（HTTP {}，{} 字节，{}）",status.as_u16(),bytes.len(),error))
         })
     }
 }

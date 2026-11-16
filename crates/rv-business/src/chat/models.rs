@@ -72,6 +72,7 @@ pub struct Participant {
 #[derive(Clone, Debug)]
 pub struct ChatAccount {
     pub id: AppId,
+    pub product: Option<crate::data::BusinessRow>,
     pub title: String,
     pub bundle: String,
     pub has_auth: bool,
@@ -81,6 +82,22 @@ pub struct ChatAccount {
     pub can_send: bool,
     pub session_status: String,
     pub market: String,
+}
+/// Store activity order is independent of unread counts and selection state.
+pub fn account_order(accounts:&[ChatAccount],conversations:&[Conversation])->Vec<usize> {
+    let mut activity=std::collections::HashMap::<&AppId,i64>::new();
+    for conversation in conversations {
+        activity.entry(&conversation.app_id).and_modify(|at|*at=(*at).max(conversation.updated_at)).or_insert(conversation.updated_at);
+    }
+    let rank=|account:&ChatAccount|match activity.get(&account.id) {
+        Some(at)=>(2,*at),
+        None=>account.product.as_ref().map(|product|(1,product.fetched_at)).unwrap_or((0,0)),
+    };
+    let mut rows=(0..accounts.len()).collect::<Vec<_>>();
+    rows.sort_by(|a,b|rank(&accounts[*b]).cmp(&rank(&accounts[*a]))
+        .then_with(||accounts[*a].title.cmp(&accounts[*b].title))
+        .then_with(||accounts[*a].id.as_str().cmp(accounts[*b].id.as_str())));
+    rows
 }
 #[derive(Clone, Debug, Default)]
 pub struct Thread {
@@ -98,6 +115,11 @@ pub fn local_images(
             image.path = crate::assets::cached(paths, &image.url)
         }
     });
+    for conversation in conversations {
+        if let Some(avatar) = &mut conversation.avatar {
+            avatar.path = crate::assets::cached_avatar(paths, &avatar.url);
+        }
+    }
 }
 
 fn images(
@@ -125,6 +147,9 @@ fn images(
 #[derive(Clone, Debug)]
 pub struct Customer {
     pub id: String,
+    pub location: Option<String>,
+    pub last_logged_in_at: Option<i64>,
+    pub profile_loaded_at: Option<i64>,
     pub name: String,
     pub country_code: Option<String>,
     pub language: Option<String>,

@@ -35,9 +35,17 @@ static PASSWORD_CHANGE: OperationSpec = OperationSpec {
     example: "",
     hint: "",
 };
+// Internal card confirmation action; intentionally absent from the phone's
+// public function menu. Native delete delegates to the current Shadow SDK.
+static CARD_DELETE: OperationSpec = op!(
+    "app-delete", "删除手机备份", "App", 32, "delete",
+    ["bundle_id", "backup_id"], "", ""
+);
 pub(super) fn operation(id: &str) -> Option<&'static OperationSpec> {
     if id == PASSWORD_CHANGE.id {
         Some(&PASSWORD_CHANGE)
+    } else if id == CARD_DELETE.id {
+        Some(&CARD_DELETE)
     } else {
         OPERATIONS.iter().find(|s| s.id == id)
     }
@@ -381,6 +389,16 @@ pub fn parse_operation(
     {
         return Err("验证码须为六位数字".into());
     }
+    if spec.id == CARD_DELETE.id {
+        let backup = params.get("backup_id").and_then(Value::as_str).unwrap_or_default();
+        if !crate::valid_bundle_id(params.get("bundle_id").and_then(Value::as_str).unwrap_or_default())
+            || backup.strip_prefix("snapshot:")
+            .and_then(|id| rv_core::workspace::AppId::from_idfv(id).ok()).is_none()
+        {
+            return Err("请选择有效的 Shadow 账号备份".into());
+        }
+        params.insert("requester".into(), Value::String("rv".into()));
+    }
     let code_url = params
         .remove("code_url")
         .and_then(|v| v.as_str().map(str::to_owned))
@@ -408,6 +426,18 @@ pub fn valid_code(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn card_delete_is_internal_and_requires_shadow_identity() {
+        let spec = operation("app-delete").unwrap();
+        assert!(!OPERATIONS.iter().any(|s| s.id == spec.id));
+        let id = "C9EB7804-2062-4519-AC8D-6F68972574F3";
+        let prepared = parse_operation(spec, &format!("App=lt.manodrabuziai.fr\n备份=snapshot:{id}")).unwrap();
+        assert_eq!(prepared.params, serde_json::json!({"bundle_id":"lt.manodrabuziai.fr", "backup_id":format!("snapshot:{id}"), "requester":"rv"}));
+        for backup in ["snapshot:fixture", "baseline:1.0", "snapshot:../escape"] {
+            assert!(parse_operation(spec, &format!("App=lt.manodrabuziai.fr\n备份={backup}")).is_err());
+        }
+    }
+
     #[test]
     fn cloud_login_only_requires_password_and_never_accepts_a_pasted_account() {
         let spec = OPERATIONS

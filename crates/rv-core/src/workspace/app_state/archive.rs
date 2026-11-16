@@ -48,6 +48,13 @@ pub(super) fn set(value: &mut Plist, key: &str, data: impl Into<Plist>) -> Resul
         .insert(key.into(), data.into());
     Ok(())
 }
+fn validate_checksum_policy(info: &Plist) -> Result<(), StoreError> {
+    match info.as_dictionary().and_then(|d| d.get("fileChecksums")) {
+        None => Ok(()),
+        Some(Plist::String(policy)) if policy == "none" => Ok(()),
+        _ => Err(invalid("state 文件摘要策略无效")),
+    }
+}
 pub(super) fn unpack(
     manifest: &[u8],
     archive: &[u8],
@@ -72,6 +79,7 @@ pub(super) fn unpack(
     {
         return Err(invalid("state 与清单不匹配"));
     }
+    validate_checksum_policy(info)?;
     let entries = at(info, "entries")?
         .as_array()
         .filter(|a| a.len() == 3)
@@ -104,10 +112,10 @@ pub(super) fn unpack(
         entry
             .read_to_end(&mut result[index])
             .map_err(|_| invalid("state 文件读取失败"))?;
-        if integer(expected, "size")? != result[index].len() as u64
-            || text(expected, "sha256") != Some(&state_sha256(&result[index]))
-        {
-            return Err(invalid("state 内容与清单不匹配"));
+        // The archive digest already covers every payload. Legacy per-file
+        // digests are no longer authoritative, matching Shadow's new archives.
+        if integer(expected, "size")? != result[index].len() as u64 {
+            return Err(invalid("state 文件大小与清单不匹配"));
         }
         parse(&result[index])?;
         seen[index] = true;
@@ -133,6 +141,7 @@ pub(super) fn repack(
         .as_dictionary_mut()
         .and_then(|d| d.get_mut("stateArchiveInfo"))
         .ok_or_else(|| invalid("state 清单无效"))?;
+    validate_checksum_policy(info)?;
     let entries = info
         .as_dictionary_mut()
         .and_then(|d| d.get_mut("entries"))
@@ -177,7 +186,10 @@ pub(super) fn repack(
         tar.append_data(&mut header, *name, data.as_slice())
             .map_err(|_| invalid("无法编码 state 文件"))?;
         set(entry, "size", data.len() as u64)?;
-        set(entry, "sha256", state_sha256(data))?;
+        entry
+            .as_dictionary_mut()
+            .ok_or_else(|| invalid("state 文件清单无效"))?
+            .remove("sha256");
     }
     let encoder = tar
         .into_inner()
@@ -188,6 +200,7 @@ pub(super) fn repack(
     if archive.len() > MAX_STATE_BYTES {
         return Err(invalid("state 归档过大"));
     }
+    set(info, "fileChecksums", "none")?;
     set(info, "sha256", state_sha256(&archive))?;
     set(info, "archiveSize", archive.len() as u64)?;
     Ok((encode(&manifest)?, archive))

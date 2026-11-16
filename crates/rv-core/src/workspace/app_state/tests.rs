@@ -1,5 +1,5 @@
 use super::*;
-use crate::workspace::{ExecutionMode, TaskFinishPolicy, TaskSpec, task_cron_at};
+use crate::workspace::{ExecutionMode, TaskFinishPolicy, TaskSpec, TokenSource, task_cron_at};
 use crate::{AddressBook, Connection, StorePaths};
 use serde_json::json;
 
@@ -173,6 +173,21 @@ fn state_builds_request_context_from_actual_scoped_records() {
     assert!(!auth.headers.contains_key("X-Session-Id"));
     assert_eq!(auth.request_context().unwrap().idfv, ID);
     assert!(!format!("{state:?}").contains("original-access"));
+}
+#[test]
+fn catalogue_only_backup_can_be_explicitly_taken_over_without_initial_state_import() {
+    let (_dir, mut store, id, device) = store_fixture();
+    assert!(store.auth(&id).unwrap().is_none());
+    assert!(store.app_state_info(&id).unwrap().is_none());
+    assert!(store.tasks(&id).unwrap().is_empty());
+    assert!(store.rv_takeover_candidates().unwrap().contains(&(id.clone(), device)));
+    let operation = store.execution(&id).unwrap().operation_id;
+    store.validate_rv_takeover(&id, device, &operation).unwrap();
+    store.complete_rv_takeover(&id, device, &operation, &fixture_state()).unwrap();
+    assert_eq!(store.auth(&id).unwrap().unwrap().access_token, "original-access");
+    assert!(store.app_state_info(&id).unwrap().is_some());
+    assert!(!store.rv_takeover_candidates().unwrap().contains(&(id.clone(), device)));
+    assert!(store.complete_rv_takeover(&id, device, &operation, &fixture_state()).is_err());
 }
 #[test]
 fn token_update_is_atomic_and_export_preserves_unknown_state() {
@@ -949,7 +964,7 @@ fn legacy_session_initialization_is_concurrent_and_does_not_rewrite_credentials_
     let a=workers.remove(0).join().unwrap();let b=workers.remove(0).join().unwrap();assert_eq!(a,b);
     let after:Vec<u8>=store.db.query_row("SELECT encrypted FROM app_auth WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(after,blob);
     let state_after:String=store.db.query_row("SELECT archive_sha256 FROM app_states WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(state_before,state_after);
-    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),15);
+    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),18);
 }
 
 #[test]
@@ -1042,4 +1057,290 @@ fn failed_state_save_rolls_back_the_ownership_projection() {
     assert_eq!(saved.manifest(), original.manifest());
     assert_eq!(saved.archive(), original.archive());
     assert_eq!(store.auth(&id).unwrap().unwrap().access_token, original.request_auth().unwrap().access_token);
+}
+
+#[test]
+fn importing_state_waits_for_a_writer_and_reloads_the_app_inside_the_transaction() {
+    let (dir, writer, id, device) = store_fixture();
+    let mut importer = WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer.db.execute("UPDATE app_instances SET title='concurrent title' WHERE id=?1", [id.as_str()]).unwrap();
+    let saved_id = id.clone();
+    let (send, recv) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        send.send(importer.import_app_state(&saved_id, Some(device), &fixture_state())).unwrap();
+    });
+    let early = recv.recv_timeout(std::time::Duration::from_millis(100));
+    writer.db.execute_batch("COMMIT").unwrap();
+    assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "import should wait instead of failing a read/write upgrade: {early:?}");
+    recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+    thread.join().unwrap();
+    assert_eq!(writer.load(&id).unwrap().title, "concurrent title");
+}
+
+#[test]
+fn cancelled_background_import_waiting_for_the_writer_cannot_commit() {
+    let (dir, writer, id, device) = store_fixture();
+    let mut importer = WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let importing = active.clone();
+    let saved_id = id.clone();
+    let (send, recv) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        send.send(importer.import_app_state_if_current(&saved_id, Some(device), &fixture_state(),
+            || importing.load(std::sync::atomic::Ordering::Acquire))).unwrap();
+    });
+    assert!(matches!(recv.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout)));
+    active.store(false, std::sync::atomic::Ordering::Release);
+    writer.db.execute_batch("COMMIT").unwrap();
+    assert!(matches!(recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Err(StoreError::Conflict)));
+    thread.join().unwrap();
+    assert!(writer.app_state_info(&id).unwrap().is_none());
+}
+
+#[test]
+fn missing_state_can_be_completed_without_replacing_existing_credentials_or_tasks() {
+    let (_dir,mut store,id,device)=store_fixture();
+    assert!(store.needs_backup_state(&id).unwrap());
+    // Other records alone do not mean the backup state was completely saved.
+    let mut auth=AppAuth { access_token:"current-rv-access".into(),refresh_token:Some("current-rv-refresh".into()),..Default::default() };
+    auth.headers.insert("X-Local-Header".into(),"keep-local".into());
+    auth.extra.insert("local_setting".into(),json!("keep-local"));
+    store.save_auth(&id,&auth).unwrap();
+    let auth=store.auth(&id).unwrap().unwrap();
+    let task=store.ensure_stopped_task(&id,"keepalive",&TaskSpec::new("refresh","0 37 * * * *")).unwrap();
+    assert!(store.needs_backup_state(&id).unwrap());
+    store.import_missing_app_state_if_current(&id,Some(device),&fixture_state(),||true).unwrap();
+    let actual=store.auth(&id).unwrap().unwrap();
+    assert_eq!(actual.access_token,auth.access_token);assert_eq!(actual.refresh_token,auth.refresh_token);
+    assert_eq!(actual.headers,auth.headers);assert_eq!(actual.extra["local_setting"],json!("keep-local"));
+    assert_eq!(store.token_source(&id).unwrap(),TokenSource::Rv);
+    assert!(store.app_state_info(&id).unwrap().is_some());
+    let current=store.task(&task.id).unwrap();
+    assert!(!current.enabled);assert_eq!(current.cron_expression,"0 37 * * * *");
+}
+
+#[test]
+fn fresh_catalogue_entry_can_initial_import_once_only() {
+    let (_dir,mut store,id,device)=store_fixture();
+    assert!(store.needs_backup_state(&id).unwrap());
+    store.import_missing_app_state_if_current(&id,Some(device),&fixture_state(),||true).unwrap();
+    assert!(!store.needs_backup_state(&id).unwrap());
+    let before=store.db.total_changes();
+    assert!(store.import_missing_app_state_if_current(&id,Some(device),&fixture_state(),||true).is_err());
+    assert_eq!(store.db.total_changes(),before);
+}
+
+#[test]
+fn rv_owned_directory_refresh_preserves_credentials_state_source_and_tasks() {
+    let (_dir,mut store,id,device)=store_fixture();
+    store.import_app_state(&id,Some(device),&fixture_state()).unwrap();
+    store.set_token_source(&id,TokenSource::Rv).unwrap();
+    let mut auth=store.auth(&id).unwrap().unwrap();
+    auth.access_token="rotated-rv-access".into();auth.refresh_token=Some("rotated-rv-refresh".into());
+    store.save_auth(&id,&auth).unwrap();
+    let task=store.ensure_stopped_task(&id,"keepalive",&TaskSpec::new("refresh","0 17 * * * *")).unwrap();
+    let before=store.app_state(&id).unwrap().unwrap();
+    let app=store.load(&id).unwrap();
+    let directory=json!({"bundle_id":BUNDLE,"backups":[{"backup_id":format!("snapshot:{ID}"),"kind":"snapshot","idfv":ID,"display_name":"phone renamed","owner":"phone","note":"historical phone content"}]});
+    assert!(store.sync_backups(device,BUNDLE,&directory).unwrap().changed);
+    assert!(!store.sync_backups(device,BUNDLE,&directory).unwrap().changed);
+    assert_eq!(store.auth(&id).unwrap().unwrap().access_token,"rotated-rv-access");
+    assert_eq!(store.auth(&id).unwrap().unwrap().refresh_token.as_deref(),Some("rotated-rv-refresh"));
+    assert_eq!(store.token_source(&id).unwrap(),TokenSource::Rv);
+    let after=store.app_state(&id).unwrap().unwrap();
+    assert_eq!(before.manifest,after.manifest);assert_eq!(before.archive,after.archive);assert_eq!(before.payloads,after.payloads);
+    assert_eq!(store.load(&id).unwrap().metadata,app.metadata);
+    assert_eq!(store.load(&id).unwrap().note,app.note);
+    let current=store.task(&task.id).unwrap();assert!(!current.enabled);assert_eq!(current.cron_expression,"0 17 * * * *");
+}
+
+#[test]
+fn missing_state_can_complete_without_resetting_partial_phone_execution() {
+    for mode in ["phone","to_phone"] {
+        let (_dir,mut store,id,device)=store_fixture();
+        store.set_token_source(&id,TokenSource::Phone(Some(device))).unwrap();
+        store.business_transaction(|db| {
+            db.execute("INSERT INTO app_execution(app_id,mode,device_id,operation_id,updated_at) VALUES(?1,?2,?3,'preserve-operation',0)",params![id.as_str(),mode,device.to_string()])?;
+            Ok(())
+        }).unwrap();
+        let task=store.ensure_stopped_task(&id,"keepalive",&TaskSpec::new("refresh","0 19 * * * *")).unwrap();
+        assert!(store.needs_backup_state(&id).unwrap());
+        store.import_missing_app_state_if_current(&id,Some(device),&fixture_state(),||true).unwrap();
+        assert!(!store.needs_backup_state(&id).unwrap());
+        let execution=store.execution(&id).unwrap();
+        assert_eq!(execution.mode,if mode=="phone" { ExecutionMode::Phone } else { ExecutionMode::ToPhone });
+        assert_eq!(execution.operation_id,"preserve-operation");
+        assert_eq!(store.token_source(&id).unwrap(),TokenSource::Phone(Some(device)));
+        let current=store.task(&task.id).unwrap();assert!(!current.enabled);assert_eq!(current.cron_expression,"0 19 * * * *");
+    }
+}
+
+#[test]
+fn phone_handoff_activation_reservation_survives_restart_and_cannot_be_replayed() {
+    let (dir, mut store, id, device) = store_fixture();
+    store.import_app_state(&id, Some(device), &fixture_state()).unwrap();
+    let transfer = store.begin_phone_handoff(&id, device).unwrap();
+    assert_eq!(store.phone_handoff_activation(&id, &transfer.operation_id).unwrap(), None);
+    assert!(store.reserve_phone_handoff_activation(&id, "stale").is_err());
+    store.reserve_phone_handoff_activation(&id, &transfer.operation_id).unwrap();
+    assert!(store.reserve_phone_handoff_activation(&id, &transfer.operation_id).is_err());
+    assert_eq!(store.phone_handoff_activation(&id, &transfer.operation_id).unwrap(), Some(None));
+    drop(store);
+    let mut store = WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    assert_eq!(store.phone_handoff_activation(&id, &transfer.operation_id).unwrap(), Some(None));
+    store.record_phone_handoff_activation(&id, &transfer.operation_id, "restore-native").unwrap();
+    assert!(store.record_phone_handoff_activation(&id, &transfer.operation_id, "different").is_err());
+    drop(store);
+    let store = WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    assert_eq!(store.phone_handoff_activation(&id, &transfer.operation_id).unwrap(), Some(Some("restore-native".into())));
+    assert_eq!(store.phone_handoff_activation(&id, "old-handoff").unwrap(), None);
+    assert_eq!(store.execution(&id).unwrap().mode, ExecutionMode::ToPhone);
+}
+
+#[test]
+fn pending_restore_resume_replaces_only_the_matching_frozen_receipt_once() {
+    let (_dir,mut store,id,device)=store_fixture();
+    store.import_app_state(&id,Some(device),&fixture_state()).unwrap();
+    let operation=store.begin_phone_handoff(&id,device).unwrap().operation_id;
+    let state=store.prepare_phone_handoff(&id,&operation).unwrap();let sha=state_sha256(state.archive());
+    store.reserve_phone_handoff_activation(&id,&operation).unwrap();
+    store.record_phone_handoff_activation(&id,&operation,"expired").unwrap();
+    assert!(store.reserve_phone_handoff_restore_resume(&id,&operation,"expired","wrong-sha").is_err());
+    assert!(store.reserve_phone_handoff_restore_resume(&id,&operation,"different",&sha).is_err());
+    assert_eq!(store.phone_handoff_activation(&id,&operation).unwrap(),Some(Some("expired".into())));
+    store.reserve_phone_handoff_restore_resume(&id,&operation,"expired",&sha).unwrap();
+    assert_eq!(store.phone_handoff_activation(&id,&operation).unwrap(),Some(None));
+    assert!(store.reserve_phone_handoff_restore_resume(&id,&operation,"expired",&sha).is_err());
+    store.record_phone_handoff_activation(&id,&operation,"continuation").unwrap();
+    assert_eq!(store.phone_handoff_activation(&id,&operation).unwrap(),Some(Some("continuation".into())));
+}
+
+#[test]
+fn state_without_file_checksums_imports_and_repackages_without_reintroducing_them() {
+    let (_dir, mut store, id, phone) = store_fixture();
+    let mut state = fixture_state();
+    let mut manifest = parse(&state.manifest).unwrap();
+    let info = manifest.as_dictionary_mut().unwrap().get_mut("stateArchiveInfo").unwrap();
+    set(info, "fileChecksums", "none").unwrap();
+    for entry in info.as_dictionary_mut().unwrap().get_mut("entries").unwrap().as_array_mut().unwrap() {
+        entry.as_dictionary_mut().unwrap().remove("sha256");
+    }
+    state.manifest = encode(&manifest).unwrap();
+    assert_eq!(unpack(&state.manifest, &state.archive, &id, BUNDLE).unwrap(), state.payloads);
+    store.import_app_state(&id, Some(phone), &state).unwrap();
+    let unchanged = store.prepare_state_upload(&id).unwrap();
+    assert_eq!(unchanged.manifest, state.manifest);
+    assert_eq!(unchanged.archive, state.archive);
+
+    let mut auth = store.auth(&id).unwrap().unwrap();
+    auth.access_token = "updated-no-file-checksum-access".into();
+    store.save_auth(&id, &auth).unwrap();
+    let updated = store.prepare_state_upload(&id).unwrap();
+    assert_ne!(updated.archive, unchanged.archive);
+    assert_eq!(unpack(&updated.manifest, &updated.archive, &id, BUNDLE).unwrap(), updated.payloads);
+    let manifest = parse(&updated.manifest).unwrap();
+    let info = at(&manifest, "stateArchiveInfo").unwrap();
+    assert_eq!(text(info, "fileChecksums"), Some("none"));
+    for entry in at(info, "entries").unwrap().as_array().unwrap() {
+        assert!(!entry.as_dictionary().unwrap().contains_key("sha256"));
+    }
+    let repeated = store.prepare_state_upload(&id).unwrap();
+    assert_eq!(repeated.archive, updated.archive);
+    assert_eq!(repeated.manifest, updated.manifest);
+    let mut bad_manifest = manifest.clone();
+    let info = bad_manifest.as_dictionary_mut().unwrap().get_mut("stateArchiveInfo").unwrap();
+    set(info, "fileChecksums", "unknown").unwrap();
+    assert!(unpack(&encode(&bad_manifest).unwrap(), &updated.archive, &id, BUNDLE).is_err());
+    let mut corrupted = updated.archive.clone();
+    let middle = corrupted.len() / 2;
+    corrupted[middle] ^= 1;
+    assert!(unpack(&updated.manifest, &corrupted, &id, BUNDLE).is_err());
+}
+
+
+#[test]
+fn legacy_file_digests_do_not_block_import_or_determine_whether_tokens_changed() {
+    for policy in [None, Some("none")] {
+        let (_dir, mut store, id, phone) = store_fixture();
+        let mut state = fixture_state();
+        let mut manifest = parse(&state.manifest).unwrap();
+        let info = manifest
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("stateArchiveInfo")
+            .unwrap();
+        info.as_dictionary_mut().unwrap().remove("fileChecksums");
+        if let Some(policy) = policy {
+            set(info, "fileChecksums", policy).unwrap();
+        }
+        for entry in info
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("entries")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+        {
+            set(entry, "sha256", "0".repeat(64)).unwrap();
+        }
+        state.manifest = encode(&manifest).unwrap();
+        let decoded = ShadowAppState::decode(
+            &id,
+            BUNDLE,
+            state.manifest.clone(),
+            state.archive.clone(),
+            state.device.clone(),
+        )
+        .unwrap();
+        store.import_app_state(&id, Some(phone), &decoded).unwrap();
+        let unchanged = store.prepare_state_upload(&id).unwrap();
+        assert_eq!(unchanged.manifest, state.manifest);
+        assert_eq!(unchanged.archive, state.archive);
+
+        store
+            .update_app_tokens(
+                &id,
+                "updated-access".into(),
+                Some("updated-refresh".into()),
+                None,
+            )
+            .unwrap();
+        let updated = store.prepare_state_upload(&id).unwrap();
+        assert_eq!(
+            updated.request_auth().unwrap().access_token,
+            "updated-access"
+        );
+        let manifest = parse(&updated.manifest).unwrap();
+        let info = at(&manifest, "stateArchiveInfo").unwrap();
+        assert_eq!(text(info, "fileChecksums"), Some("none"));
+        assert!(
+            at(info, "entries")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|entry| !entry.as_dictionary().unwrap().contains_key("sha256"))
+        );
+        assert_eq!(
+            unpack(&updated.manifest, &updated.archive, &id, BUNDLE).unwrap(),
+            updated.payloads
+        );
+
+        let mut wrong_size = manifest.clone();
+        let entries = wrong_size
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("stateArchiveInfo")
+            .unwrap()
+            .as_dictionary_mut()
+            .unwrap()
+            .get_mut("entries")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        set(&mut entries[0], "size", 0u64).unwrap();
+        assert!(unpack(&encode(&wrong_size).unwrap(), &updated.archive, &id, BUNDLE).is_err());
+    }
 }

@@ -228,10 +228,12 @@ impl SessionView {
                             }),
                     )
                     .child(
-                        crate::ui::icon_button(
+                        crate::ui::toggle_icon_button(
                             "auto-notifications",
                             IconName::Bell,
                             "自动接收通知",
+                            self.notifications.enabled,
+                            cx,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notifications.enabled = !this.notifications.enabled;
@@ -240,7 +242,6 @@ impl SessionView {
                             ));
                             cx.notify();
                         }))
-                        .selected(self.notifications.enabled)
                         .disabled(!supported),
                     )
                     .child(
@@ -282,11 +283,7 @@ impl SessionView {
             })
             .when_some(self.notifications.error.clone(), |el, error| {
                 el.child(
-                    div()
-                        .px_3()
-                        .text_xs()
-                        .text_color(theme::warning(cx))
-                        .child(error),
+                    gpui_component::alert::Alert::warning("notifications-error", error),
                 )
             })
             .child(
@@ -455,7 +452,7 @@ impl SessionView {
                     )
                     .when(!automatic && !auth_failed, |panel| {
                         panel.when_some(self.error.clone(), |panel, error| {
-                            panel.child(div().text_xs().text_color(theme::muted(cx)).child(error))
+                            panel.child(gpui_component::alert::Alert::error("connection-status-error", error))
                         })
                     })
                     .when(auth_failed, |panel| {
@@ -467,7 +464,7 @@ impl SessionView {
                             )
                             .when_some(self.password_validation.clone(), |panel, error| {
                                 panel.child(
-                                    div().text_xs().text_color(theme::danger(cx)).child(error),
+                                    gpui_component::alert::Alert::error("reconnect-password-error", error),
                                 )
                             })
                             .child(

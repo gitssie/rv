@@ -3,6 +3,70 @@ use crate::StoreError;
 use rusqlite::Connection;
 use std::{fs, path::Path, time::Duration};
 
+/// Owned by StorePaths clones; no global idle connections outlive the workspace.
+#[derive(Default, Debug)]
+pub(crate) struct ConnectionPool {
+    idle: std::sync::Mutex<Vec<Connection>>,
+}
+impl ConnectionPool {
+    pub(crate) fn for_path(path: &Path) -> std::sync::Arc<Self> {
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+        static POOLS: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Weak<ConnectionPool>>>> = OnceLock::new();
+        let key = path.parent().and_then(|parent|parent.canonicalize().ok())
+            .zip(path.file_name()).map(|(parent,name)|parent.join(name))
+            .unwrap_or_else(||path.to_path_buf());
+        let mut pools = POOLS.get_or_init(Default::default).lock().unwrap();
+        pools.retain(|_, pool| pool.strong_count() > 0);
+        if let Some(pool) = pools.get(&key).and_then(Weak::upgrade) { return pool; }
+        let pool = Arc::new(Self::default());
+        pools.insert(key, Arc::downgrade(&pool));
+        pool
+    }
+    pub(crate) fn checkout(self: &std::sync::Arc<Self>, path: &Path) -> Result<PooledConnection, StoreError> {
+        let cached = self.idle.lock().unwrap().pop();
+        let connection = match cached {
+            Some(db) if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok() == Some(18) => db,
+            _ => open(path)?,
+        };
+        Ok(PooledConnection { connection: Some(connection), pool: self.clone() })
+    }
+}
+/// A connection has exactly one borrower. It returns to the pool only after
+/// WorkspaceStore has published its committed events and dropped statements.
+pub(crate) struct PooledConnection {
+    connection: Option<Connection>,
+    pool: std::sync::Arc<ConnectionPool>,
+}
+impl std::ops::Deref for PooledConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection { self.connection.as_ref().unwrap() }
+}
+impl std::ops::DerefMut for PooledConnection {
+    fn deref_mut(&mut self) -> &mut Connection { self.connection.as_mut().unwrap() }
+}
+impl Drop for PooledConnection {
+    fn drop(&mut self) {
+        let Some(db) = self.connection.take() else { return; };
+        // Hooks belong to the borrower, never to the next WorkspaceStore.
+        let clean = db.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>).is_ok()
+            && db.rollback_hook(None::<fn()>).is_ok();
+        if !clean || (!db.is_autocommit() && db.execute_batch("ROLLBACK").is_err()) { return; }
+        // TEMP triggers/tables are connection-local and must not leak to borrowers.
+        let reset = (|| -> rusqlite::Result<()> {
+            let objects = db.prepare("SELECT type,name FROM sqlite_temp_master WHERE type IN ('trigger','view','table') AND name NOT LIKE 'sqlite_%' ORDER BY CASE type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 ELSE 2 END")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (kind, name) in objects {
+                db.execute_batch(&format!("DROP {} IF EXISTS temp.\"{}\"", kind, name.replace('"', "\"\"")))?;
+            }
+            Ok(())
+        })();
+        if reset.is_err() { return; }
+        let mut idle = self.pool.idle.lock().unwrap();
+        if idle.len() < 4 { idle.push(db); }
+    }
+}
+
 pub(crate) fn open(path: &Path) -> Result<Connection, StoreError> {
     open_inner(path)
         .inspect_err(|error| tracing::error!(error=%error,"Local database initialization failed"))
@@ -12,22 +76,30 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
         .parent()
         .ok_or_else(|| StoreError::Invalid("数据库路径无效".into()))?;
     fs::create_dir_all(parent)?;
-    // SQLite derives permissions of WAL/SHM files from the database file.
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    // Never open/close a raw descriptor for a live SQLite database: on POSIX
+    // that can release another connection's advisory locks.
+    if !path.exists() {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(path) {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(error) => return Err(error.into()),
+        }
     }
-    drop(file);
     let db = Connection::open(path)?;
+    #[cfg(unix)] {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 15 {
+    if version > 18 {
         return Err(StoreError::Invalid("数据库版本高于当前程序支持版本".into()));
     }
     if version == 0 {
@@ -75,6 +147,24 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
     if version < 15 {
         db.execute_batch(include_str!("workspace/login_credentials.sql"))?;
     }
+    if version < 16 {
+        db.execute_batch(include_str!("workspace/backup_search.sql"))?;
+    }
+    if version < 17 {
+        let tx=rusqlite::Transaction::new_unchecked(&db,rusqlite::TransactionBehavior::Immediate)?;
+        // Upgrade happens before UI projections are loaded; use only local catalogue dates.
+        crate::workspace::WorkspaceStore::backfill_backup_creation_dates(&tx)?;
+        tx.pragma_update(None,"user_version",17)?;
+        tx.commit()?;
+    }
+    if version < 18 {
+        db.execute_batch("BEGIN IMMEDIATE;
+            CREATE TABLE IF NOT EXISTS app_handoff_activation(
+                app_id TEXT PRIMARY KEY REFERENCES app_instances(id) ON DELETE CASCADE,
+                handoff_operation_id TEXT NOT NULL,
+                native_operation_id TEXT
+            ); PRAGMA user_version=18; COMMIT;")?;
+    }
     Ok(db)
 }
 
@@ -117,5 +207,37 @@ fn initialize_tasks(db: &Connection) -> Result<(), StoreError> {
             let _ = db.execute_batch("ROLLBACK");
             Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn pooled_connections_reuse_the_cache_and_clear_borrower_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rv.sqlite3");
+        let pool = ConnectionPool::for_path(&path);
+        let db = pool.checkout(&path).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&pool, &ConnectionPool::for_path(&path)));
+        db.pragma_update(None, "cache_size", -12345).unwrap();
+        db.execute_batch("CREATE TEMP TABLE borrower_local(value); BEGIN IMMEDIATE; INSERT INTO borrower_local VALUES(1);").unwrap();
+        drop(db);
+        let db = pool.checkout(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA cache_size", [], |r| r.get::<_,i64>(0)).unwrap(), -12345);
+        assert!(db.is_autocommit());
+        assert_eq!(db.query_row("SELECT count(*) FROM sqlite_temp_master WHERE name='borrower_local'", [], |r|r.get::<_,i64>(0)).unwrap(), 0);
+    }
+    #[test]
+    fn separate_borrowers_have_independent_connections_and_read_during_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rv.sqlite3");
+        let pool = ConnectionPool::for_path(&path);
+        let a = pool.checkout(&path).unwrap();
+        let b = pool.checkout(&path).unwrap();
+        a.pragma_update(None,"cache_size",-12345).unwrap();
+        assert_ne!(b.query_row("PRAGMA cache_size",[],|r|r.get::<_,i64>(0)).unwrap(),-12345);
+        a.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert!(b.query_row("SELECT count(*) FROM app_instances",[],|r|r.get::<_,i64>(0)).is_ok());
     }
 }

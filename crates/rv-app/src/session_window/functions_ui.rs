@@ -1260,14 +1260,9 @@ impl SessionView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        Button::new("function-menu-toggle")
-            .debug_selector(|| "function-menu-toggle".into())
-            .accessibility_label("功能")
-            .ghost()
-            .icon(IconName::LayoutDashboard)
+        crate::ui::toggle_icon_button("function-menu-toggle", IconName::LayoutDashboard, "功能", self.functions.open, cx)
             .when(!compact, |button| button.label("功能"))
             .when(compact, |button| button)
-            .selected(self.functions.open)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_functions(window, cx)))
     }
     fn toggle_functions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1421,9 +1416,7 @@ impl SessionView {
                 panel.child(
                     div()
                         .debug_selector(|| "function-account-error".into())
-                        .text_xs()
-                        .text_color(theme::muted(cx))
-                        .child(format!("账户读取失败：{error}")),
+                        .child(Alert::error("function-account-read-error", format!("账户读取失败：{error}"))),
                 )
             })
             .child(
@@ -2442,8 +2435,12 @@ pub(super) fn function_error_message(record: &serde_json::Value) -> String {
             Some(5) => "无法读取手机账户",
             Some(6) => "结果未确认，请先检查手机账户状态",
             Some(7) => "手机账户状态不一致",
-            Some(8) => "账户验证未通过",
+            Some(8) if record["method"] == "signInAppStore" => "App Store 登录未完成",
+            Some(8) => "Apple 认证未完成",
+            Some(9) if record["method"] == "signInAppStore" => "设备信任或验证码验证未完成",
             Some(9) => "验证码无效或已过期",
+            Some(10) => "Apple 需要进一步验证或交互",
+            Some(11) => "Apple 原生操作失败",
             _ => "操作未完成",
         }
     } else if record["error"]["domain"] == "TVAppStateServices" {
@@ -2587,6 +2584,15 @@ mod tests {
             super::function_error_message(&serde_json::json!({"error":{"message":"SQL failure"}})),
             "操作未完成"
         );
+    }
+
+    #[test]
+    fn store_login_failure_does_not_claim_account_is_unactivated() {
+        let mut record = serde_json::json!({"method":"signInAppStore",
+            "error":{"domain":"org.trollvnc.apple", "code":8}});
+        assert_eq!(super::function_error_message(&record), "App Store 登录未完成");
+        record["error"]["code"] = 10.into();
+        assert_eq!(super::function_error_message(&record), "Apple 需要进一步验证或交互");
     }
 
     #[test]

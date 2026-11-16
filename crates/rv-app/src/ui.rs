@@ -1,8 +1,8 @@
 //! Shared compositions; individual controls keep GPUI Component defaults.
 use crate::{theme, typography};
-use gpui::*;
+use gpui::{prelude::FluentBuilder as _, *};
 use gpui_component::{
-    Disableable, Sizable as _, StyledExt as _, ThemeStyled, WindowExt,
+    Selectable as _, Sizable as _, StyledExt as _, ThemeStyled, WindowExt,
     button::{Button, ButtonVariants},
     dialog::Dialog,
     h_flex,
@@ -67,6 +67,19 @@ pub(crate) fn icon_button(
         .accessibility_label(label)
 }
 
+/// Toggle icons share the same green as successful clipboard feedback.
+pub(crate) fn toggle_icon_button(
+    id: &'static str,
+    icon: impl Into<gpui_component::Icon>,
+    label: impl Into<SharedString>,
+    active: bool,
+    cx: &App,
+) -> Button {
+    icon_button(id, icon, label)
+        .selected(active)
+        .when(active, |button| button.custom(theme::active_icon_variant(cx)))
+}
+
 /// Standard field typography/spacing comes from the library, not per-page label widths.
 pub(crate) fn field(label: &'static str, control: impl IntoElement, _cx: &App) -> Stateful<Div> {
     // Standalone Field uses an internal default ID. Give each composition a scope.
@@ -129,8 +142,8 @@ pub(crate) fn empty_icon(cx: &App) -> Div {
     )
 }
 
-pub(crate) const RV_HANDOFF_DESCRIPTION: &str = "请先在 Shadow 保存该环境的最新备份，并切换到其他环境。目标仍为 active 时不能交给 RV。RV 只读取所选备份的 state 和令牌，不会自动备份或切换手机环境；已停止的任务保持停止。";
-pub(crate) const PHONE_HANDOFF_DESCRIPTION: &str = "RV 将停止该店铺的调度，通过 ZXTouch 自动关闭手机 App 并确认进程退出，等待在途任务结束后，把最新状态写回手机备份。当前 active 备份也可交接；回写不会自动应用到当前环境，请先在 Shadow 应用最新状态，再打开 App。";
+pub(crate) const RV_HANDOFF_DESCRIPTION: &str = "读取手机最新备份，交由 RV 管理。";
+pub(crate) const PHONE_HANDOFF_DESCRIPTION: &str = "将最新备份交回手机，RV 任务保持停止。";
 
 pub(crate) struct ExecutionHandoffPrompt {
     pub title: &'static str,
@@ -138,29 +151,35 @@ pub(crate) struct ExecutionHandoffPrompt {
     pub icon: crate::assets::FunctionIcon,
     pub device: String,
     pub backup: String,
-    pub acknowledgement: Option<&'static str>,
+    pub activate_on_phone: bool,
+    pub reset_active_on_rv: bool,
+    pub activation_submitted: bool,
 }
 
-/// Shared compact confirmation for either execution owner. The optional user
-/// acknowledgement is explicit because a backup does not capture live changes.
+/// Shared compact confirmation; the handoff pipeline validates safety conditions.
 pub(crate) fn confirm_execution_handoff(
     prompt: ExecutionHandoffPrompt,
     window: &mut Window,
     cx: &mut App,
-    on_confirm: impl Fn(&mut Window, &mut App) + 'static,
+    on_confirm: impl Fn(bool, bool, bool, &mut Window, &mut App) + 'static,
 ) {
     use gpui_component::{
         Icon, IconName,
-        checkbox::Checkbox,
         dialog::{Cancel, Confirm, DialogFooter},
     };
-    let accepted = std::rc::Rc::new(std::cell::Cell::new(prompt.acknowledgement.is_none()));
+    let activate = std::rc::Rc::new(std::cell::Cell::new(prompt.activate_on_phone));
+    let discard = std::rc::Rc::new(std::cell::Cell::new(true));
+    let reset = std::rc::Rc::new(std::cell::Cell::new(prompt.reset_active_on_rv));
     let on_confirm = std::rc::Rc::new(on_confirm);
     window.open_alert_dialog(cx, move |alert, _, cx| {
-        let accept = accepted.clone();
         let confirm = on_confirm.clone();
-        let checked = accepted.clone();
-        let mut content = v_flex()
+        let selected = activate.clone();
+        let checkbox = activate.clone();
+        let discarded = discard.clone();
+        let discard_checkbox = discard.clone();
+        let reset_selected = reset.clone();
+        let reset_checkbox = reset.clone();
+        let content = v_flex()
             .gap_3()
             .text_sm()
             .font_normal()
@@ -181,31 +200,49 @@ pub(crate) fn confirm_execution_handoff(
                     .child(Icon::new(IconName::File).text_color(theme::muted(cx)))
                     .child(typography::caption(prompt.backup.clone(), cx)),
             )
-            .child(div().text_xs().font_normal().text_color(theme::muted(cx))
-                .whitespace_normal().line_height(relative(1.5)).child(prompt.description));
-        if let Some(label) = prompt.acknowledgement {
-            content = content.child(
-                Checkbox::new("handoff-acknowledgement")
-                    .small()
+            .child(gpui_component::alert::Alert::info("handoff-description", prompt.description))
+            .when(prompt.reset_active_on_rv, |content| content
+                .child(gpui_component::checkbox::Checkbox::new("handoff-backup-reset")
+                    .debug_selector(|| "handoff-backup-reset".into())
+                    .label("当前环境先备份并重置")
+                    .text_sm()
                     .font_normal()
-                    .debug_selector(|| "handoff-acknowledgement".into())
-                    .label(label)
-                    .checked(accepted.get())
-                    .on_click(move |value, window, _| {
-                        checked.set(*value);
+                    .checked(reset.get())
+                    .on_click(move |checked, window, _| {
+                        reset_checkbox.set(*checked);
                         window.refresh();
-                    }),
-            );
-        }
+                    })))
+            .when(prompt.activate_on_phone, |content| content
+                .child(gpui_component::checkbox::Checkbox::new("handoff-activate")
+                    .debug_selector(|| "handoff-activate".into())
+                    .label("交接后恢复为当前环境")
+                    .text_sm()
+                    .font_normal()
+                    .checked(activate.get())
+                    .on_click(move |checked, window, _| {
+                        checkbox.set(*checked);
+                        window.refresh();
+                    }))
+                .when(activate.get() && !prompt.activation_submitted, |content| content.child(
+                    gpui_component::checkbox::Checkbox::new("handoff-discard-unbacked")
+                        .debug_selector(|| "handoff-discard-unbacked".into())
+                        .label("丢弃未备份的当前环境")
+                        .text_sm()
+                        .font_normal()
+                        .checked(discard.get())
+                        .on_click(move |checked, window, _| {
+                            discard_checkbox.set(*checked);
+                            window.refresh();
+                        })))
+                .when(prompt.activation_submitted, |content| content.child(
+                    gpui_component::alert::Alert::warning("handoff-activate-info",
+                        "恢复已提交；取消勾选不会撤销原恢复。"))));
         alert
             .title(prompt.title)
             .icon(Icon::new(prompt.icon.clone()).text_color(theme::accent(cx)))
             .child(content)
             .on_ok(move |_, window, cx| {
-                if !accept.get() {
-                    return false;
-                }
-                confirm(window, cx);
+                confirm(selected.get(), selected.get() && discarded.get(), reset_selected.get(), window, cx);
                 true
             })
             .footer(
@@ -221,7 +258,6 @@ pub(crate) fn confirm_execution_handoff(
                             .icon(prompt.icon.clone())
                             .label(prompt.title)
                             .debug_selector(|| "handoff-confirm".into())
-                            .disabled(!accepted.get())
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(Confirm { secondary: false }), cx)
                             }),

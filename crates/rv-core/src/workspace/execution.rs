@@ -67,7 +67,8 @@ impl WorkspaceStore {
         id: &AppId,
         device: ConnectionId,
     ) -> Result<AppExecution, StoreError> {
-        self.db.execute_batch("SAVEPOINT begin_phone_handoff")?;
+        let own_transaction = self.db.is_autocommit();
+        self.db.execute_batch(if own_transaction { "BEGIN IMMEDIATE" } else { "SAVEPOINT begin_phone_handoff" })?;
         let checkpoint = self.changes.checkpoint();
         let result = (|| {
             let current = self.execution(id)?;
@@ -96,13 +97,13 @@ impl WorkspaceStore {
         })();
         match result {
             Ok(value) => {
-                self.db.execute_batch("RELEASE begin_phone_handoff")?;
+                self.db.execute_batch(if own_transaction { "COMMIT" } else { "RELEASE begin_phone_handoff" })?;
                 self.publish_changes();
                 Ok(value)
             }
             Err(error) => {
                 self.db.execute_batch(
-                    "ROLLBACK TO begin_phone_handoff; RELEASE begin_phone_handoff",
+                    if own_transaction { "ROLLBACK" } else { "ROLLBACK TO begin_phone_handoff; RELEASE begin_phone_handoff" },
                 )?;
                 self.changes.restore(checkpoint);
                 Err(error)
@@ -123,7 +124,7 @@ impl WorkspaceStore {
         if self.has_running_task(id)? {
             return Err(StoreError::Conflict);
         }
-        let unknown: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE app_id=?1 AND status='unknown' AND kind IN ('refresh','chat_send','chat_read'))",[id.as_str()],|row|row.get(0))?;
+        let unknown: bool = self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE app_id=?1 AND status='unknown' AND kind IN ('refresh','chat_send'))",[id.as_str()],|row|row.get(0))?;
         if unknown {
             return Err(StoreError::Invalid(
                 "账号存在结果待确认的写操作，请先核对，暂不发送备份".into(),
@@ -157,6 +158,11 @@ impl WorkspaceStore {
         match self.token_source(id)? {
             TokenSource::Phone(Some(source)) if source == device => {}
             TokenSource::Rv if execution.mode == ExecutionMode::Phone && execution.device_id == Some(device) => {}
+            // A directory entry has no adopted credentials yet. Explicit
+            // takeover is its first full state import, from the linked backup.
+            TokenSource::Rv if execution.mode == ExecutionMode::Rv && self.db.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM app_auth WHERE app_id=?1) AND NOT EXISTS(SELECT 1 FROM app_states WHERE app_id=?1)",
+                [id.as_str()], |row| row.get::<_, bool>(0))? => {}
             _ => return Err(StoreError::Invalid("请选择提供账号凭据的手机备份".into())),
         }
         if !self.backups(id)?.iter().any(|link| {
@@ -187,6 +193,7 @@ impl WorkspaceStore {
             let timestamp = models::now();
             // Explicit handover adopts this phone backup, unlike catalogue refresh
             // or ordinary state synchronisation. Publish source and credentials together.
+            self.changes.deleting_app_rows(&self.db,"app_token_sources",id.as_str())?;
             self.db.execute("DELETE FROM app_token_sources WHERE app_id=?1", [id.as_str()])?;
             self.db.execute("INSERT INTO app_execution(app_id,mode,device_id,operation_id,state_sha256,updated_at) VALUES(?1,'rv',?2,?3,?4,?5) ON CONFLICT(app_id) DO UPDATE SET mode='rv',device_id=excluded.device_id,operation_id=excluded.operation_id,state_sha256=excluded.state_sha256,updated_at=excluded.updated_at",params![id.as_str(),device.to_string(),uuid::Uuid::new_v4().to_string(),state_sha256(state.archive()),timestamp])?;
             Ok(())
@@ -204,6 +211,49 @@ impl WorkspaceStore {
                 Err(error)
             }
         }
+    }
+    /// A row without a native ID means submission may have reached the phone.
+    /// It must never be interpreted as permission to submit another restore.
+    pub fn phone_handoff_activation(
+        &self, id: &AppId, operation: &str,
+    ) -> Result<Option<Option<String>>, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT native_operation_id FROM app_handoff_activation WHERE app_id=?1 AND handoff_operation_id=?2",
+            params![id.as_str(), operation], |row| row.get(0),
+        ).optional()?)
+    }
+    pub fn reserve_phone_handoff_activation(
+        &mut self, id: &AppId, operation: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.db.execute(
+            "INSERT INTO app_handoff_activation(app_id,handoff_operation_id) SELECT app_id,operation_id FROM app_execution WHERE app_id=?1 AND mode='to_phone' AND operation_id=?2
+             ON CONFLICT(app_id) DO UPDATE SET handoff_operation_id=excluded.handoff_operation_id,native_operation_id=NULL WHERE app_handoff_activation.handoff_operation_id<>excluded.handoff_operation_id",
+            params![id.as_str(),operation],
+        )?;
+        if changed != 1 { return Err(StoreError::Conflict); }
+        Ok(())
+    }
+    /// Reserve one user-requested continuation after the phone confirms the
+    /// original target remains pending. A missing acknowledgement stays unknown.
+    pub fn reserve_phone_handoff_restore_resume(
+        &mut self, id: &AppId, operation: &str, previous_native: &str, state_sha: &str,
+    ) -> Result<(), StoreError> {
+        if previous_native.is_empty() || self.db.execute(
+            "UPDATE app_handoff_activation SET native_operation_id=NULL
+             WHERE app_id=?1 AND handoff_operation_id=?2 AND native_operation_id=?3
+             AND EXISTS(SELECT 1 FROM app_execution WHERE app_id=?1 AND operation_id=?2 AND mode='to_phone' AND state_sha256=?4)",
+            params![id.as_str(),operation,previous_native,state_sha],
+        )? != 1 { return Err(StoreError::Conflict); }
+        Ok(())
+    }
+    pub fn record_phone_handoff_activation(
+        &mut self, id: &AppId, operation: &str, native: &str,
+    ) -> Result<(), StoreError> {
+        if native.is_empty() || self.db.execute(
+            "UPDATE app_handoff_activation SET native_operation_id=?3 WHERE app_id=?1 AND handoff_operation_id=?2 AND native_operation_id IS NULL",
+            params![id.as_str(),operation,native],
+        )? != 1 { return Err(StoreError::Conflict); }
+        Ok(())
     }
     pub fn complete_phone_handoff(
         &mut self,

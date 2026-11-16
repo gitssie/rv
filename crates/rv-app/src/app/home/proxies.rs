@@ -776,7 +776,7 @@ impl AddressBookApp {
                                     self.proxy_form(cx)
                                         .is_ok_and(|p| proxy_form_key(&p) == *key)
                                 })
-                                .map(|(_, text)| crate::typography::caption(text.clone(), cx)),
+                                .map(|(_, text)| gpui_component::alert::Alert::info("proxy-inspection-result", text.clone())),
                         ),
                 ),
             )
@@ -846,7 +846,7 @@ impl AddressBookApp {
                     .children(
                         view.error
                             .as_ref()
-                            .map(|error| crate::typography::caption(error.clone(), cx)),
+                            .map(|error| gpui_component::alert::Alert::error("proxy-form-error", error.clone())),
                     ),
             )
             .child(

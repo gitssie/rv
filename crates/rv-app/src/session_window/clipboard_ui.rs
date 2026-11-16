@@ -108,7 +108,6 @@ impl SessionView {
         if self.view_only()
             || self.phase != Phase::Connected
             || self.clipboard_transfer.busy()
-            || self.touch_gesture.busy()
         {
             return;
         }

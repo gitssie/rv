@@ -61,7 +61,7 @@ impl AddressBookApp {
                             DescriptionItem::new("City").value(ip.city.clone()),
                         ])
                         .into_any_element(),
-                    Some(Err(error)) => div().text_sm().child(error.clone()).into_any_element(),
+                    Some(Err(error)) => gpui_component::alert::Alert::error("shop-ip-error", error.clone()).into_any_element(),
                     None => div().into_any_element(),
                 }
             })

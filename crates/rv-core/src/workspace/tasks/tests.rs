@@ -46,6 +46,42 @@ fn cron_alone_determines_finite_and_repeated_schedules() {
     assert!(next_task_time("not cron", time).is_err());
 }
 #[test]
+fn elapsed_keepalive_intervals_cross_month_and_year_boundaries() {
+    for date in [(2030, 1, 30), (2030, 12, 30), (2032, 2, 27)] {
+        let start = Local.with_ymd_and_hms(date.0, date.1, date.2, 9, 34, 0).single().unwrap().timestamp();
+        for days in [1, 7, 14, 20] {
+            let expression = format!("@every {days}d");
+            let next = next_task_time(&expression, start).unwrap().unwrap();
+            assert_eq!(next - start, days * 86400);
+            assert_eq!(next_task_time(&expression, next).unwrap(), Some(next + days * 86400));
+        }
+    }
+    for invalid in ["@every 0d", "@every -7d", "@every 7", "@every 中文", "@every 999999999999999999d"] {
+        assert!(next_task_time(invalid, 0).is_err(), "{invalid}");
+    }
+}
+#[test]
+fn keepalive_interval_edits_preserve_stop_and_survive_restart_and_completion() {
+    let (mut store, id, dir) = fixture();
+    let task = store.enqueue_task(&id, &TaskSpec::new("refresh", "0 34 * * * *")).unwrap();
+    store.set_task_enabled(&task.id, false).unwrap();
+    let stopped = store.reschedule_task(&task.id, "@every 14d").unwrap();
+    assert!(!stopped.enabled);
+    assert_eq!(stopped.next_run_at, None);
+    let paths = StorePaths::in_dir(dir.path().into());
+    drop(store);
+    let mut store = WorkspaceStore::open(&paths).unwrap();
+    assert_eq!(store.task(&task.id).unwrap().cron_expression, "@every 14d");
+    let ready = store.set_task_enabled(&task.id, true).unwrap();
+    store.claim_task_when(&ready, |_| Ok(())).unwrap();
+    store.reschedule_task(&task.id, "@every 7d").unwrap();
+    store.finish_task(&task.id, "completed", &json!({})).unwrap();
+    let next = store.task(&task.id).unwrap();
+    assert_eq!(next.next_run_at, Some(next.finished_at.unwrap() + 7 * 86400));
+    let changed = store.reschedule_task(&task.id, "@every 14d").unwrap();
+    assert_eq!(changed.next_run_at, Some(changed.updated_at + 14 * 86400));
+}
+#[test]
 fn one_row_is_reused_and_latest_result_is_retained() {
     let (mut store, id, _dir) = fixture();
     let task = queued(&mut store, &id, true, 1);
@@ -349,7 +385,7 @@ fn opening_version_nine_reinitializes_empty_task_schema_and_preserves_apps() {
         .db
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 15);
+    assert_eq!(version, 18);
 }
 #[test]
 fn incompatible_nonempty_task_schema_is_not_deleted() {
@@ -489,4 +525,38 @@ fn enabled_bootstrap_retries_after_errors_and_finishes_once_after_success() {
     let failed=store.task(&task.id).unwrap();assert!(failed.enabled);assert_eq!(failed.status,"pending");assert!(failed.next_run_at.is_some());
     let ready=store.run_task_now(&task.id).unwrap();store.claim_task_when(&ready,|_|Ok(())).unwrap();store.finish_task(&task.id,"completed",&json!({})).unwrap();
     let done=store.task(&task.id).unwrap();assert_eq!(done.status,"completed");assert!(done.next_run_at.is_none());
+}
+
+#[test]
+fn provisioning_waits_for_a_concurrent_writer_before_reading() {
+    let (mut writer, id, dir) = fixture();
+    let paths = StorePaths::in_dir(dir.path().into());
+    let mut provisioner = WorkspaceStore::open(&paths).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    writer.db.execute("UPDATE app_instances SET title='concurrent' WHERE id=?1", [id.as_str()]).unwrap();
+    let (send, recv) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let result = provisioner.ensure_stopped_task(&id, "keepalive", &TaskSpec::new("refresh", "0 37 * * * *"));
+        send.send(result.map(|task| !task.enabled && task.next_run_at.is_none())).unwrap();
+    });
+    let early = recv.recv_timeout(std::time::Duration::from_millis(100));
+    writer.db.execute_batch("COMMIT").unwrap();
+    assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "provisioning should wait for the writer: {early:?}");
+    assert!(recv.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap());
+    thread.join().unwrap();
+}
+
+
+#[test]
+fn refresh_can_unblock_running_business_but_refreshes_remain_single_flight() {
+    let (mut store,id,_dir)=fixture();
+    let business=queued(&mut store,&id,true,1);
+    store.claim_task_when(&business,|_|Ok(())).unwrap();
+    let at=now()-2;
+    let refresh=store.enqueue_task_at(&id,&TaskSpec::new("refresh","* * * * * * *"),at).unwrap();
+    assert!(store.due_tasks(now()).unwrap().iter().any(|task|task.id==refresh.id));
+    store.claim_task_when(&refresh,|_|Ok(())).unwrap();
+    let second=store.enqueue_task_at(&id,&TaskSpec::new("refresh","* * * * * * *"),at).unwrap();
+    assert!(store.claim_task_when(&second,|_|Ok(())).is_err());
+    assert!(store.due_tasks(now()).unwrap().iter().all(|task|task.id!=second.id));
 }

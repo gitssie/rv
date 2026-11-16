@@ -2,6 +2,7 @@
 mod apple_accounts;
 mod general;
 mod tasks;
+mod decisions;
 use super::{AddressBookApp, Modal};
 use gpui::*;
 use gpui_component::{
@@ -20,12 +21,14 @@ pub(super) enum SettingsPage {
     Proxies,
     AppleAccounts,
     Tasks,
+    OfferRules,
 }
 pub(super) struct SettingsState {
     pub page: Option<SettingsPage>,
     pub revision: u64,
     apple_accounts: apple_accounts::AppleAccountsView,
     tasks: tasks::TasksView,
+    decisions: decisions::DecisionsView,
     pub theme: Entity<SelectState<Vec<String>>>,
     pub scale: Entity<SelectState<Vec<String>>>,
     pub menu_key: Entity<SelectState<Vec<String>>>,
@@ -36,6 +39,7 @@ impl SettingsState {
             page: None,
             apple_accounts: apple_accounts::AppleAccountsView::new(window, cx),
             tasks: tasks::TasksView::new(window, cx),
+            decisions: decisions::DecisionsView::new(window,cx),
             revision: 0,
             theme: cx.new(|cx| {
                 SelectState::new(
@@ -268,6 +272,13 @@ impl AddressBookApp {
             SettingsPage::Proxies => self.render_proxy_manager(window, cx),
             SettingsPage::AppleAccounts => self.render_apple_accounts(cx),
             SettingsPage::Tasks => self.render_task_list(cx),
+            SettingsPage::OfferRules => v_flex().gap_3().items_start()
+                .child(crate::typography::label("全局报价规则",cx))
+                .child(crate::typography::caption("适用于未单独设置规则的商品。",cx))
+                .child(Button::new("settings-offer-rules").ghost().icon(IconName::Settings2)
+                    .tooltip("编辑全局规则").accessibility_label("编辑全局规则")
+                    .on_click(cx.listener(|this,_,window,cx|this.edit_global_offer_rule(window,cx))))
+                .into_any_element(),
         }
     }
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -309,6 +320,13 @@ impl AddressBookApp {
                     })
                 }
             })));
+        let offer_rules=SettingPage::new("报价规则")
+            .icon(IconName::Settings).resettable(false)
+            .header_style(&StyleRefinement::default().hidden())
+            .group(SettingGroup::new().item(SettingItem::render({
+                let owner=owner.clone();
+                move|_,window,cx|owner.update(cx,|this,cx|this.render_settings_content(SettingsPage::OfferRules,window,cx))
+            })));
         let accounts = SettingPage::new("Apple ID")
             .icon(IconName::User)
             .resettable(false)
@@ -337,13 +355,15 @@ impl AddressBookApp {
                             SettingsPage::Proxies => 1,
                             SettingsPage::AppleAccounts => 2,
                             SettingsPage::Tasks => 3,
+                            SettingsPage::OfferRules => 4,
                         },
                         group_ix: None,
                     })
                     .page(general)
                     .page(proxies)
                     .page(accounts)
-                    .page(tasks),
+                    .page(tasks)
+                    .page(offer_rules),
             )
             .into_any_element()
     }

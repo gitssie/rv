@@ -15,6 +15,92 @@ fn result(id: &str) -> serde_json::Value {
     json!({"bundle_id":"lt.manodrabuziai.fr","backups":[{"backup_id":"snapshot:1","kind":"snapshot","display_name":"店铺法国","note":"每日检查商品与消息","idfv":id,"future_field":{"a":1}}]})
 }
 #[test]
+fn home_search_matches_all_backup_titles_and_content_and_tracks_edits() {
+    let (mut store,device,_dir)=fixture();
+    let id=AppId::from_idfv(ID).unwrap();
+    let mut catalogue=json!({"bundle_id":"lt.manodrabuziai.fr","backups":[
+        {"kind":"snapshot","backup_id":"snapshot:first","idfv":ID,"display_name":"UniqueArchive","note":"mail@example.com 两字 50% x_y \"q\""},
+        {"kind":"snapshot","backup_id":"snapshot:second","idfv":ID,"display_name":"Another backup","content":"SecondContent"}
+    ]});
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&catalogue).unwrap();
+    let mut app=store.load(&id).unwrap();app.title="Local title".into();app.note.clear();store.save(&app).unwrap();
+    for text in ["UniqueArchive","mail@example.com","两字","%","_","\"","SecondContent","backup"] {
+        let rows=store.list(&AppQuery{text,..Default::default()}).unwrap();
+        assert_eq!(rows.len(),1,"{text}");
+        assert_eq!(rows[0].id,id);
+        assert_eq!(store.list_for_ids(&AppQuery{text,filter:AppFilter::Phone,..Default::default()},std::slice::from_ref(&id)).unwrap().len(),1);
+    }
+    assert!(store.list(&AppQuery{text:"not-present",..Default::default()}).unwrap().is_empty());
+    catalogue["backups"][0]["display_name"]=json!("RenamedBackup");
+    catalogue["backups"][0]["note"]=json!("updated-backup-text");
+    catalogue["backups"].as_array_mut().unwrap().pop();
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&catalogue).unwrap();
+    for text in ["UniqueArchive","mail@example.com","SecondContent"] {
+        assert!(store.list(&AppQuery{text,..Default::default()}).unwrap().is_empty(),"old {text} must leave index");
+    }
+    assert_eq!(store.list(&AppQuery{text:"updated-backup-text",..Default::default()}).unwrap().len(),1);
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&json!({"bundle_id":"lt.manodrabuziai.fr","backups":[]})).unwrap();
+    assert!(store.list(&AppQuery{text:"RenamedBackup",..Default::default()}).unwrap().is_empty());
+}
+
+#[test]
+fn backup_search_backfills_existing_version_15_catalogues_without_reimporting() {
+    let (mut store,device,dir)=fixture();
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&result(ID)).unwrap();
+    let id=AppId::from_idfv(ID).unwrap();
+    let mut app=store.load(&id).unwrap();app.title="Local title".into();app.note.clear();store.save(&app).unwrap();
+    store.save_auth(&id,&AppAuth{access_token:"preserved".into(),..Default::default()}).unwrap();
+    let task=store.ensure_stopped_task(&id,"keepalive",&TaskSpec::new("refresh","@every 20d")).unwrap();
+    let before=store.load(&id).unwrap();
+    store.db.execute_batch("DROP TRIGGER app_backup_search_insert; DROP TRIGGER app_backup_search_update; DROP TRIGGER app_backup_search_delete; DROP TABLE app_backup_search; PRAGMA user_version=15;").unwrap();
+    drop(store);
+    let store=WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    assert_eq!(store.list(&AppQuery{text:"每日检查",..Default::default()}).unwrap().len(),1);
+    assert_eq!(store.load(&id).unwrap().revision,before.revision);
+    assert_eq!(store.auth(&id).unwrap().unwrap().access_token,"preserved");
+    assert_eq!(store.task(&task.id).unwrap(),task);
+    assert!(store.app_state_info(&id).unwrap().is_none());
+}
+
+#[test]
+fn ownership_filters_include_directory_entries_as_phone_and_compose_with_search() {
+    let (mut store,device,_dir)=fixture();
+    let ids:Vec<_>=(0..3).map(|_|AppId::from_idfv(&uuid::Uuid::new_v4().to_string()).unwrap()).collect();
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&json!({"bundle_id":"lt.manodrabuziai.fr","backups":ids.iter().map(|id|
+        json!({"kind":"snapshot","idfv":id.as_str(),"backup_id":format!("snapshot:{}",id.as_str()),"display_name":"店铺法国"})).collect::<Vec<_>>()})).unwrap();
+    for id in &ids[..2] {store.save_auth(id,&AppAuth {access_token:"fixture".into(),..Default::default()}).unwrap();}
+    store.set_token_source(&ids[1],TokenSource::Phone(Some(device.id))).unwrap();
+    let rv=store.list(&AppQuery{filter:AppFilter::Rv,..Default::default()}).unwrap();
+    assert_eq!(rv.iter().map(|app|&app.id).collect::<Vec<_>>(),vec![&ids[0]]);
+    let phone=store.list(&AppQuery{filter:AppFilter::Phone,..Default::default()}).unwrap();
+    assert_eq!(phone.len(),2);
+    assert!(phone.iter().any(|app|app.id==ids[2]));
+    assert!(store.list(&AppQuery{filter:AppFilter::Rv,text:"missing",..Default::default()}).unwrap().is_empty());
+    assert_eq!(store.list_for_ids(&AppQuery{filter:AppFilter::Phone,text:"法国",..Default::default()},&ids[..1]).unwrap().len(),0);
+    store.set_token_source(&ids[1],TokenSource::Rv).unwrap();
+    assert_eq!(store.list_for_ids(&AppQuery{filter:AppFilter::Rv,..Default::default()},&ids[1..2]).unwrap().len(),1);
+}
+
+#[test]
+fn scoped_list_applies_search_and_filters_without_returning_other_ids() {
+    let (mut store,device,_dir)=fixture();
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&result(ID)).unwrap();
+    let id=AppId::from_idfv(ID).unwrap();
+    assert_eq!(store.list_for_ids(&AppQuery::default(),std::slice::from_ref(&id)).unwrap().len(),1);
+    assert!(store.list_for_ids(&AppQuery {filter:AppFilter::Favorites,..Default::default()},std::slice::from_ref(&id)).unwrap().is_empty());
+    let mut app=store.load(&id).unwrap();app.favorite=true;app.tags=vec!["tag".into()];store.save(&app).unwrap();
+    assert_eq!(store.list_for_ids(&AppQuery {text:"法国",filter:AppFilter::Favorites,tag:Some("tag"),..Default::default()},std::slice::from_ref(&id)).unwrap().len(),1);
+    assert!(store.list_for_ids(&AppQuery {text:"missing",..Default::default()},std::slice::from_ref(&id)).unwrap().is_empty());
+    let other=AppId::from_idfv("C9EB7804-2062-4519-AC8D-6F68972574F4").unwrap();
+    assert!(store.list_for_ids(&AppQuery::default(),&[other]).unwrap().is_empty());
+    let events=crate::events::workspace_bus(&StorePaths::in_dir(_dir.path().into())).unwrap().subscribe::<crate::events::WorkspaceChanged>();
+    store.set_token_source(&id,TokenSource::Phone(Some(device.id))).unwrap();
+    while events.try_recv().is_ok() {}
+    store.set_token_source(&id,TokenSource::Rv).unwrap();
+    let event=events.try_recv().unwrap();
+    assert!(event.changes.iter().all(|change|change.app_id.as_deref()==Some(id.as_str())),"source deletion must retain its IDFV");
+}
+#[test]
 fn existing_database_upgrades_before_backup_sync_without_losing_local_data() {
     let (mut store, device, dir) = fixture();
     store
@@ -701,4 +787,106 @@ fn initial_batch_proxy_assignment_is_atomic_and_preserves_existing_choices() {
     store.bind_initial_proxies(&[a.clone(), b.clone()], &proxy.id).unwrap();
     assert_eq!(store.proxy_binding(&a).unwrap(), Some(existing.id));
     assert_eq!(store.proxy_binding(&b).unwrap(), Some(proxy.id));
+}
+
+#[test]
+fn unchanged_phone_catalogue_does_not_rewrite_links_or_publish_events() {
+    use crate::events::*;
+    let (mut store,device,dir)=fixture();
+    let snapshot=result(ID);
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap();
+    let before=store.db.total_changes();
+    let receiver=workspace_bus(&StorePaths::in_dir(dir.path().into())).unwrap().subscribe::<WorkspaceChanged>();
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap();
+    assert_eq!(store.db.total_changes(),before,"identical catalogue must be read-only");
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn unchanged_catalogue_ignores_order_and_does_not_need_the_writer() {
+    let (mut store,device,dir)=fixture();
+    let mut snapshot=result(ID);
+    let other="7A70B21A-2F9D-4F66-81C4-6D21355758D7";
+    let mut row=snapshot["backups"][0].clone();
+    row["idfv"]=json!(other); row["backup_id"]=json!("snapshot:2");
+    snapshot["backups"].as_array_mut().unwrap().push(row);
+    assert!(store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap().changed);
+    snapshot["backups"].as_array_mut().unwrap().reverse();
+    let writer=WorkspaceStore::open(&StorePaths::in_dir(dir.path().into())).unwrap();
+    writer.db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    store.db.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let before=store.db.total_changes();
+    let report=store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap();
+    assert!(!report.changed);
+    assert_eq!(report.linked,2);
+    assert_eq!(store.db.total_changes(),before);
+    writer.db.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn changed_catalogue_updates_only_the_changed_association() {
+    use crate::events::*;
+    let (mut store,device,dir)=fixture();
+    let mut snapshot=result(ID);
+    let other="7A70B21A-2F9D-4F66-81C4-6D21355758D7";
+    let mut row=snapshot["backups"][0].clone();
+    row["idfv"]=json!(other);row["backup_id"]=json!("snapshot:2");
+    snapshot["backups"].as_array_mut().unwrap().push(row);
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap();
+    let rowid:i64=store.db.query_row("SELECT rowid FROM app_backups WHERE app_id=?1",[other],|r|r.get(0)).unwrap();
+    let receiver=workspace_bus(&StorePaths::in_dir(dir.path().into())).unwrap().subscribe::<WorkspaceChanged>();
+    snapshot["backups"][0]["display_name"]=json!("Renamed phone backup");
+    let report=store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap();
+    assert!(report.changed);assert_eq!(report.created,0);
+    let after:i64=store.db.query_row("SELECT rowid FROM app_backups WHERE app_id=?1",[other],|r|r.get(0)).unwrap();
+    assert_eq!(rowid,after,"unchanged row must not be deleted/reinserted");
+    let event=receiver.try_recv().unwrap();
+    assert!(event.changes.iter().all(|change|change.app_id.as_deref()==Some(ID)));
+    assert!(!store.sync_backups(device.id,"lt.manodrabuziai.fr",&snapshot).unwrap().changed);
+    assert!(receiver.try_recv().is_err());
+}
+
+#[test]
+fn backup_date_sets_creation_time_and_sync_stays_stable() {
+    let (mut store,device,_dir)=fixture();let id=AppId::from_idfv(ID).unwrap();
+    let mut data=result(ID);data["backups"][0]["date"]=json!("2020-01-02T00:00:00Z");
+    let mut earlier=data["backups"][0].clone();earlier["backup_id"]=json!("snapshot:earlier");earlier["date"]=json!("2020-01-01T02:00:00.123+02:00");data["backups"].as_array_mut().unwrap().push(earlier);
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap();
+    let app=store.load(&id).unwrap();assert_eq!(app.created_at,1577836800);assert!(app.updated_at>app.created_at);
+    let changes=store.db.total_changes();
+    data["backups"].as_array_mut().unwrap().reverse();
+    assert!(!store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap().changed);
+    assert_eq!(store.db.total_changes(),changes);
+    data["backups"][0]["date"]=json!("2021-01-01T00:00:00Z");
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap();
+    assert_eq!(store.load(&id).unwrap().created_at,1577836800);
+}
+#[test]
+fn backup_date_missing_or_invalid_uses_sync_time() {
+    for value in [json!(null),json!("bad-date"),json!("2020-99-99T00:00:00Z")] {
+        let (mut store,device,_dir)=fixture();let mut data=result(ID);data["backups"][0]["date"]=value;
+        store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap();
+        let app=store.load(&AppId::from_idfv(ID).unwrap()).unwrap();assert_eq!(app.created_at,app.updated_at);
+    }
+}
+#[test]
+fn backup_date_upgrade_backfills_local_metadata_without_reimport() {
+    let (mut store,device,dir)=fixture();let id=AppId::from_idfv(ID).unwrap();let mut data=result(ID);data["backups"][0]["date"]=json!("2020-01-01T00:00:00Z");
+    store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap();
+    store.db.execute("UPDATE app_instances SET created_at=999 WHERE id=?1",[ID]).unwrap();
+    let updated=store.load(&id).unwrap().updated_at;
+    store.db.pragma_update(None,"user_version",16).unwrap();drop(store);
+    let paths=StorePaths::in_dir(dir.path().into());let mut store=WorkspaceStore::open(&paths).unwrap();
+    assert_eq!(store.load(&id).unwrap().created_at,1577836800);assert_eq!(store.load(&id).unwrap().updated_at,updated);
+    assert!(!store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap().changed);
+    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),18);
+}
+
+
+#[test]
+fn access_expiry_admission_uses_known_timestamp_or_jwt_without_guessing_unknown_expiry() {
+    let mut auth=AppAuth {access_token:"opaque".into(),expires_at:Some(100),..Default::default()};
+    assert!(!auth.access_token_expired_at(99));assert!(auth.access_token_expired_at(100));
+    auth.expires_at=None;assert!(!auth.access_token_expired_at(200));
+    auth.access_token="x.eyJleHAiOjEwMH0.x".into();assert!(auth.access_token_expired_at(100));
 }

@@ -33,7 +33,7 @@ pub(super) fn token_indicator(
     let (access, access_detail, access_expired) = expiry_text("Access Token", expiry.access, now);
     let (refresh, refresh_detail, refresh_expired) =
         expiry_text("Refresh Token", expiry.refresh, now);
-    let tooltip = format!("{access_detail}\n{refresh_detail}\n到期时间不代表服务器已接受当前凭据");
+    let tooltip = format!("{access_detail}\n{refresh_detail}");
     let icon_color = match expiry.access {
         Some(time) if time > now => theme::success(cx),
         Some(_) => theme::danger(cx),

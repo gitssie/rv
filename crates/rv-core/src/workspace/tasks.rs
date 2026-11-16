@@ -67,8 +67,20 @@ pub struct TaskFinishPolicy {
     pub stop_on_failure: bool,
 }
 
-/// Six fields (seconds first), or seven with an explicit year. Uses RV's local clock.
+/// Cron uses RV's local clock. `@every Nh` / `@every Nd` measures an elapsed
+/// interval from `after`, including across month/year and daylight-saving changes.
 pub fn next_task_time(expression: &str, after: i64) -> Result<Option<i64>, StoreError> {
+    if let Some(interval) = expression.strip_prefix("@every ") {
+        let (number, multiplier) = if let Some(number) = interval.strip_suffix('h') {
+            (number, 3600)
+        } else if let Some(number) = interval.strip_suffix('d') { (number, 86400) }
+        else { ("", 0) };
+        let seconds = number.parse::<i64>().ok().filter(|n| *n > 0)
+            .and_then(|n| n.checked_mul(multiplier)).filter(|seconds| *seconds > 0);
+        return seconds.and_then(|seconds| after.checked_add(seconds))
+            .filter(|time| chrono::DateTime::from_timestamp(*time, 0).is_some())
+            .map(Some).ok_or_else(|| StoreError::Invalid("间隔格式：@every 1h 或 @every 7d（正整数小时或天）".into()));
+    }
     if expression.len() > 256 || !matches!(expression.split_whitespace().count(), 6 | 7) {
         return Err(StoreError::Invalid(
             "cron 需要六段或七段：秒 分 时 日 月 星期 [年]".into(),
@@ -169,8 +181,14 @@ fn recover(db: &Connection, timestamp: i64) -> Result<(), StoreError> {
         };
         db.execute("UPDATE tasks SET status=?2,last_run_status=CASE WHEN ?4 THEN 'unknown' ELSE last_run_status END,next_run_at=?3,deadline=NULL,finished_at=CASE WHEN ?4 THEN ?5 ELSE finished_at END,updated_at=?5,error_code=CASE WHEN ?4 THEN 'interrupted' ELSE error_code END,error_message=CASE WHEN ?4 THEN '执行中断' ELSE error_message END WHERE id=?1 AND status=?6 AND enabled=?7 AND deadline IS ?8 AND updated_at=?9 AND next_run_at IS ?10 AND attempt_count=?11 AND (status<>'running' OR deadline<=?5)",params![task.id,state,next,was_running,timestamp,task.status,task.enabled,task.deadline,task.updated_at,task.next_run_at,task.attempt_count])?;
     }
-    db.execute("UPDATE tasks SET status='cancelled',next_run_at=NULL,finished_at=?1,updated_at=?1,error_code='expired',error_message='任务已过期' WHERE status='pending' AND expires_at IS NOT NULL AND expires_at<=?1",[timestamp])?;
-    db.execute("UPDATE tasks SET status='cancelled',next_run_at=NULL,finished_at=?1,updated_at=?1,error_code='archived',error_message='虚拟 App 已归档' WHERE status='pending' AND app_id IN (SELECT id FROM app_instances WHERE archived=1)",[timestamp])?;
+    let has_expired: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE status='pending' AND expires_at IS NOT NULL AND expires_at<=?1)", [timestamp], |r|r.get(0))?;
+    if has_expired {
+        db.execute("UPDATE tasks SET status='cancelled',next_run_at=NULL,finished_at=?1,updated_at=?1,error_code='expired',error_message='任务已过期' WHERE status='pending' AND expires_at IS NOT NULL AND expires_at<=?1",[timestamp])?;
+    }
+    let has_archived: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE status='pending' AND app_id IN (SELECT id FROM app_instances WHERE archived=1))", [], |r|r.get(0))?;
+    if has_archived {
+        db.execute("UPDATE tasks SET status='cancelled',next_run_at=NULL,finished_at=?1,updated_at=?1,error_code='archived',error_message='虚拟 App 已归档' WHERE status='pending' AND app_id IN (SELECT id FROM app_instances WHERE archived=1)",[timestamp])?;
+    }
     Ok(())
 }
 
@@ -196,7 +214,8 @@ impl WorkspaceStore {
         {
             return Err(StoreError::Invalid("任务参数无效".into()));
         }
-        let next = next_task_time(&spec.cron_expression, timestamp.saturating_sub(1))?
+        let after = if spec.cron_expression.starts_with("@every ") { timestamp } else { timestamp.saturating_sub(1) };
+        let next = next_task_time(&spec.cron_expression, after)?
             .ok_or_else(|| StoreError::Invalid("cron 没有后续执行时间".into()))?;
         if spec.kind == "set_avatar"
             && (spec.max_attempts != 1 || next_task_time(&spec.cron_expression, next)?.is_some())
@@ -222,7 +241,29 @@ impl WorkspaceStore {
         parent: Option<&str>,
         first_run: i64,
     ) -> Result<AppTask, StoreError> {
-        self.db.execute_batch("SAVEPOINT ensure_task")?;
+        self.ensure_task_with_enabled(id, key, spec, parent, first_run, true)
+    }
+    /// Provision a stopped task atomically; never change an existing task's switch.
+    pub fn ensure_stopped_task(
+        &mut self, id: &AppId, key: &str, spec: &TaskSpec,
+    ) -> Result<AppTask, StoreError> {
+        self.ensure_task_with_enabled(id, key, spec, None, 0, false)
+    }
+    fn ensure_task_with_enabled(
+        &mut self, id: &AppId, key: &str, spec: &TaskSpec,
+        parent: Option<&str>, first_run: i64, enabled: bool,
+    ) -> Result<AppTask, StoreError> {
+        // Existing rows need no write transaction during repeated provisioning.
+        use rusqlite::OptionalExtension;
+        let existing: Option<String> = self.db.query_row(
+            "SELECT id FROM tasks WHERE app_id=?1 AND task_key=?2",
+            params![id.as_str(), key], |r| r.get(0),
+        ).optional()?;
+        if let Some(existing) = existing { return self.task(&existing); }
+        // Reserve the writer before reading: a deferred read snapshot cannot be
+        // upgraded after another connection commits, even with busy_timeout.
+        let own_transaction = self.db.is_autocommit();
+        self.db.execute_batch(if own_transaction { "BEGIN IMMEDIATE" } else { "SAVEPOINT ensure_task" })?;
         let checkpoint = self.changes.checkpoint();
         let result = (|| {
             use rusqlite::OptionalExtension;
@@ -247,17 +288,18 @@ impl WorkspaceStore {
                 "UPDATE tasks SET task_key=?2,depends_on=?3,next_run_at=?4 WHERE id=?1",
                 params![task.id, key, parent, first_run],
             )?;
+            if !enabled { self.set_task_enabled(&task.id, false)?; }
             self.task(&task.id)
         })();
         match result {
             Ok(task) => {
-                self.db.execute_batch("RELEASE ensure_task")?;
+                self.db.execute_batch(if own_transaction { "COMMIT" } else { "RELEASE ensure_task" })?;
                 self.publish_changes();
                 Ok(task)
             }
             Err(error) => {
                 self.db
-                    .execute_batch("ROLLBACK TO ensure_task; RELEASE ensure_task")?;
+                    .execute_batch(if own_transaction { "ROLLBACK" } else { "ROLLBACK TO ensure_task; RELEASE ensure_task" })?;
                 self.changes.restore(checkpoint);
                 Err(error)
             }
@@ -331,10 +373,13 @@ impl WorkspaceStore {
     pub fn configured_tasks(&self, id: &AppId) -> Result<Vec<AppTask>, StoreError> {
         Ok(self.db.prepare(&format!("SELECT {COLUMNS} FROM tasks WHERE app_id=?1 AND task_key IS NOT NULL ORDER BY created_at,rowid"))?.query_map([id.as_str()],row)?.collect::<Result<Vec<_>,_>>()?)
     }
+    pub fn keepalive_enabled(&self, id: &AppId) -> Result<bool, StoreError> {
+        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE app_id=?1 AND kind='refresh' AND enabled=1)",[id.as_str()],|r|r.get(0))?)
+    }
     pub fn due_tasks(&mut self, timestamp: i64) -> Result<Vec<AppTask>, StoreError> {
         recover(&self.db, timestamp)?;
         self.publish_changes();
-        Ok(self.db.prepare(&format!("SELECT {COLUMNS} FROM tasks WHERE enabled=1 AND status='pending' AND next_run_at<=?1 AND (depends_on IS NULL OR EXISTS(SELECT 1 FROM tasks parent WHERE parent.id=tasks.depends_on AND parent.last_run_status='completed')) AND NOT EXISTS(SELECT 1 FROM tasks active WHERE active.app_id=tasks.app_id AND active.status='running') ORDER BY next_run_at,created_at,id"))?.query_map([timestamp],row)?.collect::<Result<Vec<_>,_>>()?)
+        Ok(self.db.prepare(&format!("SELECT {COLUMNS} FROM tasks WHERE enabled=1 AND status='pending' AND next_run_at<=?1 AND (depends_on IS NULL OR EXISTS(SELECT 1 FROM tasks parent WHERE parent.id=tasks.depends_on AND parent.last_run_status='completed')) AND NOT EXISTS(SELECT 1 FROM tasks active WHERE active.app_id=tasks.app_id AND active.status='running' AND (tasks.kind<>'refresh' OR active.kind='refresh')) ORDER BY next_run_at,created_at,id"))?.query_map([timestamp],row)?.collect::<Result<Vec<_>,_>>()?)
     }
     pub fn cancel_task(&mut self, id: &str) -> Result<(), StoreError> {
         if self.db.execute("UPDATE tasks SET status='cancelled',enabled=0,next_run_at=NULL,updated_at=?2,finished_at=?2 WHERE id=?1 AND status='pending'",params![id,now()])?!=1 {return Err(StoreError::Conflict);}
@@ -366,9 +411,13 @@ impl WorkspaceStore {
         self.task(id)
     }
     pub fn reschedule_task(&mut self, id: &str, cron: &str) -> Result<AppTask, StoreError> {
-        let task = self.task(id)?;
+        // Serialize the state read with completion and stop/start. Otherwise a
+        // stale running/disabled snapshot could erase a newly scheduled run.
+        let tx = self.db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let task = get(&tx, id)?;
         let timestamp = now();
-        let next = next_task_time(cron, timestamp.saturating_sub(1))?
+        let after = if cron.starts_with("@every ") { timestamp } else { timestamp.saturating_sub(1) };
+        let next = next_task_time(cron, after)?
             .ok_or_else(|| StoreError::Invalid("cron 没有后续执行时间".into()))?;
         if task.kind == "set_avatar" && next_task_time(cron, next)?.is_some() {
             return Err(StoreError::Invalid("设置头像不支持周期计划".into()));
@@ -384,8 +433,11 @@ impl WorkspaceStore {
             None
         };
         // Editing does not start a task. Explicit start/retry is a separate action.
-        self.db.execute("UPDATE tasks SET cron_expression=?2,next_run_at=?3,status=CASE WHEN enabled=1 AND status IN ('completed','failed') THEN 'pending' ELSE status END,attempt_count=CASE WHEN status='running' THEN attempt_count ELSE 0 END,updated_at=?4 WHERE id=?1",params![id,cron,schedule,timestamp])?;
-        self.task(id)
+        tx.execute("UPDATE tasks SET cron_expression=?2,next_run_at=?3,status=CASE WHEN enabled=1 AND status IN ('completed','failed') THEN 'pending' ELSE status END,attempt_count=CASE WHEN status='running' THEN attempt_count ELSE 0 END,updated_at=?4 WHERE id=?1",params![id,cron,schedule,timestamp])?;
+        let saved = get(&tx, id)?;
+        tx.commit()?;
+        self.publish_changes();
+        Ok(saved)
     }
     pub fn has_running_task(&self, id: &AppId) -> Result<bool, StoreError> {
         Ok(self.db.query_row(
@@ -419,8 +471,8 @@ impl WorkspaceStore {
             }
         }
         let busy: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE app_id=?1 AND status='running')",
-            [&current.app_id],
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE app_id=?1 AND status='running' AND (?2<>'refresh' OR kind='refresh'))",
+            params![current.app_id,current.kind],
             |r| r.get(0),
         )?;
         if busy {

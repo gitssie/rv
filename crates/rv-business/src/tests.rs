@@ -412,13 +412,13 @@ async fn direct_request_completes_without_phone_and_result_survives_reopen_witho
 #[tokio::test]
 async fn execute_now_bypasses_future_schedules_and_preserves_stopped_tasks() {
     let (_dir,paths,mut store,id)=fixture();
-    for kind in ["products","chat_threads","chat_send","chat_read"] {
+    for kind in ["products","chat_threads","chat_send"] {
         let task=store.ensure_task(&id,kind,&TaskSpec::new(kind,"0 0 * * * *"),None,chrono::Utc::now().timestamp()+86400).unwrap();
         store.set_task_enabled(&task.id,false).unwrap();
     }
     let before=store.tasks(&id).unwrap();
     // Empty consumers finish immediately, even with future, stopped schedules.
-    for kind in ["chat_send","chat_read"] {
+    for kind in ["chat_send"] {
         tokio::time::timeout(Duration::from_secs(2),shop_sync::execute_now(paths.clone(),id.clone(),kind.into()))
             .await.unwrap().unwrap();
     }
@@ -1009,4 +1009,119 @@ async fn single_product_deleted_http_result_commits_as_success_without_tasks() {
     assert_eq!(page.total,1);
     assert_eq!(page.rows[0].payload["_rv_deleted"],true);
     assert_eq!(page.rows[0].title,"Deleted bag");
+}
+
+#[test]
+fn card_previews_use_a_read_snapshot_while_another_connection_owns_the_writer() {
+    let (_dir, paths, mut store, id) = fixture();
+    commit(&mut store, &id, Operation::Products, &json!({"code":0,"items":[{"id":1,"user_id":123,"title":"older"},{"id":2,"user_id":123,"title":"newer"}]})).unwrap();
+    let apps = vec![store.load(&id).unwrap()];
+    let mut writer = WorkspaceStore::open(&paths).unwrap();
+    let previews = writer.business_transaction(|_| {
+        let result = data::read_previews(&store, &apps).unwrap();
+        let page = data::read_data(&paths, &id, Dataset::Products, "", 0).unwrap();
+        assert_eq!(result[&id].id, page.rows[0].id);
+        assert_eq!(result[&id].title, "newer");
+        Ok(result)
+    }).unwrap();
+    assert_eq!(previews.len(), 1);
+}
+
+#[test]
+fn short_wardrobe_checks_only_missing_non_deleted_products() {
+    let (_dir,_paths,mut store,id)=fixture();
+    commit(&mut store,&id,Operation::Products,&json!({"code":0,"items":[{"id":1,"user_id":123},{"id":2,"user_id":123},{"id":3,"user_id":123}]})).unwrap();
+    let deleted=vinted::Vinted.product_refresh("3").unwrap();
+    let marker=deleted.project(Operation::Products,404,&json!({"code":104}));
+    store.business_transaction(|db|deleted.persist(db,&id,Operation::Products,&marker)).unwrap();
+    let checks=|rows:Value|store.business_read(|db|vinted::Vinted.detail_checks(db,&id,Operation::Products,&json!({"http_status":200,"response":{"code":0,"items":rows}})).map_err(rv_core::StoreError::Invalid)).unwrap();
+    let found=checks(json!([{"id":1}]));assert_eq!(found.len(),1);
+    assert!(found[0].request(Operation::Products,&AppAuth::default()).unwrap().url.ends_with("/items/2/details"));
+    assert_eq!(checks(json!([])).len(),2);
+    assert_eq!(checks(json!((10..19).map(|id|json!({"id":id})).collect::<Vec<_>>())).len(),2);
+    assert_eq!(checks(json!((10..20).map(|id|json!({"id":id})).collect::<Vec<_>>())).len(),0);
+}
+
+#[tokio::test]
+async fn short_wardrobe_details_reconcile_atomically_without_scheduler_tasks() {
+    struct Local {base:String,inner:Box<dyn BusinessStrategy>}
+    impl Local {
+        fn rewrite(&self,mut p:RequestPlan)->RequestPlan {let u=reqwest::Url::parse(&p.url).unwrap();p.url=format!("{}{}",self.base,u.path());p}
+    }
+    impl BusinessStrategy for Local {
+        fn request(&self,o:Operation,a:&AppAuth)->Result<RequestPlan,String>{self.inner.request(o,a).map(|p|self.rewrite(p))}
+        fn request_page(&self,o:Operation,a:&AppAuth,app:&AppInstance,p:u32,d:Option<&str>)->Result<RequestPlan,String>{self.inner.request_page(o,a,app,p,d).map(|p|self.rewrite(p))}
+        fn collect_page(&self,o:Operation,r:Value,c:&mut Value,p:u32,d:Option<&str>)->Result<bool,String>{self.inner.collect_page(o,r,c,p,d)}
+        fn detail_checks(&self,db:&rusqlite::Connection,id:&AppId,o:Operation,r:&Value)->Result<Vec<Box<dyn BusinessStrategy>>,String>{Ok(self.inner.detail_checks(db,id,o,r)?.into_iter().map(|inner|Box::new(Self{base:self.base.clone(),inner}) as Box<dyn BusinessStrategy>).collect())}
+        fn project(&self,o:Operation,s:u16,r:&Value)->Value{self.inner.project(o,s,r)}
+        fn is_success(&self,o:Operation,s:u16,r:&Value)->bool{self.inner.is_success(o,s,r)}
+        fn persist(&self,db:&rusqlite::Connection,id:&AppId,o:Operation,r:&Value)->Result<(),rv_core::StoreError>{self.inner.persist(db,id,o,r)}
+    }
+    for deletion_code in [104,999] {
+        let (_dir,paths,mut store,id)=fixture();
+        commit(&mut store,&id,Operation::Products,&json!({"code":0,"items":[{"id":1,"user_id":123,"title":"old"},{"id":2,"user_id":123,"title":"missing"},{"id":3,"user_id":123,"title":"hidden"}]})).unwrap();
+        let tasks=store.tasks(&id).unwrap().len();
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plugin=Local{base:format!("http://{}",listener.local_addr().unwrap()),inner:Box::new(vinted::Vinted)};
+        let server=tokio::spawn(async move {
+            let replies=vec![("/api/v2/wardrobe/123/items",200,json!({"code":0,"items":[{"id":1,"user_id":123,"title":"new"}],"pagination":{"current_page":1,"total_pages":1}})),("/api/v2/items/2/details",404,json!({"code":deletion_code})),("/api/v2/items/3/details",200,json!({"code":0,"item":{"id":3,"user_id":123,"title":"hidden updated","is_hidden":true}}))];
+            for (path,status,body) in replies {
+                if path.ends_with("/3/details") && deletion_code!=104 {break;}
+                let (mut socket,_)=listener.accept().await.unwrap();let mut request=[0;8192];let n=socket.read(&mut request).await.unwrap();assert!(String::from_utf8_lossy(&request[..n]).starts_with(&format!("GET {path} ")));
+                let body=body.to_string();socket.write_all(format!("HTTP/1.1 {status} Reply\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let result=OfflineRunner::new(None).unwrap().run_with_strategy(&paths,&id,Operation::Products,&plugin).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5),server).await
+            .unwrap_or_else(|_|panic!("expected detail requests missing; result={result:?}")).unwrap();
+        assert_eq!(result.is_ok(),deletion_code==104,"{result:?}");
+        let page=data::read_data(&paths,&id,Dataset::Products,"",0).unwrap();
+        let missing=page.rows.iter().find(|r|r.id=="2").unwrap();assert_eq!(missing.payload["_rv_deleted"]==true,deletion_code==104);
+        assert_eq!(page.rows.iter().find(|r|r.id=="1").unwrap().title,if deletion_code==104 {"new"} else {"old"});
+        if deletion_code==104 {assert!(page.rows.iter().any(|r|r.id=="3" && r.title=="hidden updated"));}
+        assert_eq!(store.tasks(&id).unwrap().len(),tasks);
+    }
+}
+
+
+#[tokio::test]
+async fn expired_phone_token_is_rejected_without_requesting_or_refreshing_source() {
+    let (_dir,paths,mut store,id)=fixture();
+    let phone=AddressBook::load(paths.clone()).unwrap().connections()[0].id;
+    store.set_token_source(&id,TokenSource::Phone(Some(phone))).unwrap();
+    let mut auth=store.auth(&id).unwrap().unwrap();auth.expires_at=Some(chrono::Utc::now().timestamp()-1);store.save_auth(&id,&auth).unwrap();
+    let events=rv_core::events::workspace_bus(&paths).unwrap().subscribe::<rv_core::events::PhoneTokenRequested>();
+    let error=crate::auth_gate::ready(&paths,&id).await.unwrap_err();
+    assert!(error.contains("RV 不自动刷新"));assert!(events.try_recv().is_err());
+    assert_eq!(store.auth(&id).unwrap().unwrap().access_token,auth.access_token);
+}
+
+#[tokio::test]
+async fn concurrent_requests_wait_for_one_credential_update_and_use_new_token_session() {
+    let (_dir,paths,mut store,id)=fixture();tasks::initialize(&paths,&id).unwrap();
+    let refresh=store.configured_tasks(&id).unwrap().into_iter().find(|task|task.kind=="refresh").unwrap();
+    store.set_task_enabled(&refresh.id,true).unwrap();
+    let mut expired=store.auth(&id).unwrap().unwrap();expired.expires_at=Some(chrono::Utc::now().timestamp()-1);store.save_auth(&id,&expired).unwrap();
+    let expired=store.request_auth(&id).unwrap().unwrap();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/profile",listener.local_addr().unwrap());
+    let mut requests=Vec::new();
+    for _ in 0..2 {
+        let (paths,id,url,auth)=(paths.clone(),id.clone(),url.clone(),expired.clone());
+        requests.push(tokio::spawn(async move {
+            let mut runner=OfflineRunner::new(None).unwrap();runner.credentials=Some((paths,id));
+            runner.send_authenticated(device_headers(runner.client.get(url),&auth).bearer_auth(&auth.access_token),&auth,false).await
+        }));
+    }
+    assert!(tokio::time::timeout(std::time::Duration::from_millis(30),listener.accept()).await.is_err(),"expired credentials must not reach HTTP");
+    let mut fresh=expired.clone();fresh.access_token="callback-fresh-token".into();fresh.expires_at=Some(chrono::Utc::now().timestamp()+3600);store.save_auth(&id,&fresh).unwrap();
+    let expected_session=store.request_auth(&id).unwrap().unwrap().headers["X-Session-Id"].clone();
+    for _ in 0..2 {
+        let (mut socket,_)=tokio::time::timeout(std::time::Duration::from_secs(2),listener.accept()).await.unwrap().unwrap();
+        let mut raw=Vec::new();loop {let mut b=[0;4096];let n=socket.read(&mut b).await.unwrap();assert!(n>0);raw.extend_from_slice(&b[..n]);if raw.windows(4).any(|b|b==b"\r\n\r\n"){break;}}
+        let request=String::from_utf8_lossy(&raw);assert!(request.contains("Bearer callback-fresh-token"));assert!(!request.contains("Bearer fixture"));
+        assert_eq!(request.lines().filter(|line|line.to_ascii_lowercase().starts_with("x-session-id:")).count(),1);
+        assert!(request.contains(&expected_session));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    }
+    for request in requests {assert!(request.await.unwrap().unwrap().status().is_success());}
 }

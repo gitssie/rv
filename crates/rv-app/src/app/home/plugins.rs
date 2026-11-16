@@ -1,5 +1,6 @@
 //! UI plugins own business-specific rendering; the common card knows no Bundle IDs.
-use crate::{assets::FunctionIcon, theme};
+use crate::{app::AddressBookApp, assets::FunctionIcon, theme};
+use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::{Icon, IconName, Sizable, StyledExt, h_flex, tooltip::Tooltip, v_flex};
 use rv_core::workspace::{
@@ -14,7 +15,7 @@ pub(in crate::app) trait AppRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
-        cx: &App,
+        cx: &mut Context<AddressBookApp>,
     ) -> AnyElement;
     fn identity(&self, app: &AppInstance) -> (String, &'static str, u32, &'static str);
     fn display_title(&self, app: &AppInstance) -> String {
@@ -42,10 +43,25 @@ pub(in crate::app) trait AppRenderer {
     fn datasets(&self) -> &'static [rv_business::data::Dataset] {
         &[]
     }
-    fn preview_refresh_id(&self, _: &rv_business::data::BusinessRow) -> Option<String> { None }
-    fn card_preview(&self, row: Option<&rv_business::data::BusinessRow>, _refresh: Option<AnyElement>, cx: &App) -> AnyElement {
+    fn preview_refresh_id(&self, _: &rv_business::data::BusinessRow) -> Option<String> {
+        None
+    }
+    fn card_preview(
+        &self,
+        row: Option<&rv_business::data::BusinessRow>,
+        _refresh: Option<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
         row.map(|row| self.business_row(row, cx))
             .unwrap_or_else(|| div().into_any_element())
+    }
+    fn list_preview(
+        &self,
+        row: Option<&rv_business::data::BusinessRow>,
+        refresh: Option<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
+        self.card_preview(row, refresh, cx)
     }
     fn business_row(&self, row: &rv_business::data::BusinessRow, cx: &App) -> AnyElement {
         v_flex()
@@ -102,7 +118,7 @@ impl AppRenderer for EnvironmentRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
-        cx: &App,
+        cx: &mut Context<AddressBookApp>,
     ) -> AnyElement {
         let _ = expiry;
         let p = EnvironmentStrategy.project(app, backups);
@@ -190,14 +206,30 @@ impl AppRenderer for VintedRenderer {
     }
 
     fn business_row(&self, row: &rv_business::data::BusinessRow, cx: &App) -> AnyElement {
-        vinted_product(row, 64., false, None, cx)
+        vinted_product(row, 64., false, None, false, cx)
     }
-    fn preview_refresh_id(&self, row: &rv_business::data::BusinessRow) -> Option<String> { Some(row.id.clone()) }
-    fn card_preview(&self, row: Option<&rv_business::data::BusinessRow>, refresh: Option<AnyElement>, cx: &App) -> AnyElement {
+    fn preview_refresh_id(&self, row: &rv_business::data::BusinessRow) -> Option<String> {
+        Some(row.id.clone())
+    }
+    fn card_preview(
+        &self,
+        row: Option<&rv_business::data::BusinessRow>,
+        refresh: Option<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
         if let Some(row) = row {
-            return vinted_product(row, 56., true, refresh, cx);
+            return vinted_product(row, 56., true, refresh, false, cx);
         }
         div().into_any_element()
+    }
+    fn list_preview(
+        &self,
+        row: Option<&rv_business::data::BusinessRow>,
+        refresh: Option<AnyElement>,
+        cx: &App,
+    ) -> AnyElement {
+        row.map(|row| vinted_product(row, 56., true, refresh, true, cx))
+            .unwrap_or_else(|| div().into_any_element())
     }
     fn datasets(&self) -> &'static [rv_business::data::Dataset] {
         &[
@@ -221,14 +253,79 @@ impl AppRenderer for VintedRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
-        cx: &App,
+        cx: &mut Context<AddressBookApp>,
     ) -> AnyElement {
         let _ = backups;
         vinted_status(app, expiry, cx)
     }
 }
-fn vinted_product(row: &rv_business::data::BusinessRow, size: f32, compact: bool, refresh: Option<AnyElement>, cx: &App) -> AnyElement {
-    let photo:AnyElement=if let Some(path)=&row.visual.image_path {
+fn vinted_product(
+    row: &rv_business::data::BusinessRow,
+    size: f32,
+    compact: bool,
+    mut refresh: Option<AnyElement>,
+    list: bool,
+    cx: &App,
+) -> AnyElement {
+    let title_refresh = if list { None } else { refresh.take() };
+    let metrics = h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child(div().text_xs().mr_1().child(row.visual.price.clone()))
+        .children(row.visual.badges.iter().map(|label| {
+            let (icon, color) = product_status(label, cx);
+            let tooltip = label.clone();
+            let mut status = h_flex()
+                .id(SharedString::from(format!(
+                    "product-status-{}-{label}",
+                    row.id
+                )))
+                .items_center()
+                .gap_1()
+                .text_color(color)
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(icon.small());
+            if !compact {
+                status = status.child(div().text_xs().child(label.clone()));
+            }
+            status
+        }))
+        .children(
+            [
+                ("views", IconName::Eye, row.visual.view_count, "浏览量"),
+                (
+                    "favourites",
+                    IconName::Heart,
+                    row.visual.favourite_count,
+                    "喜欢量",
+                ),
+            ]
+            .into_iter()
+            .filter_map(|(key, icon, count, label)| {
+                count.map(|count| {
+                    metric(
+                        format!("product-{key}-{}", row.id).into(),
+                        Icon::new(icon).small(),
+                        count.to_string(),
+                        label,
+                        cx,
+                    )
+                })
+            }),
+        );
+    let statistics = if list {
+        h_flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .child(metrics.flex_1().min_w_0())
+            .children(refresh)
+            .into_any_element()
+    } else {
+        metrics.into_any_element()
+    };
+    let photo: AnyElement = if let Some(path) = &row.visual.image_path {
         img(path.clone())
             .size(px(size))
             .flex_shrink_0()
@@ -236,10 +333,14 @@ fn vinted_product(row: &rv_business::data::BusinessRow, size: f32, compact: bool
             .rounded(theme::radius_large(cx))
             .into_any_element()
     } else {
-        div().size(px(size)).flex_shrink_0()
+        div()
+            .size(px(size))
+            .flex_shrink_0()
             .rounded(theme::radius_large(cx))
             .bg(theme::selected(cx))
-            .flex().items_center().justify_center()
+            .flex()
+            .items_center()
+            .justify_center()
             .child(Icon::new(FunctionIcon::Products).text_color(theme::muted(cx)))
             .into_any_element()
     };
@@ -247,77 +348,61 @@ fn vinted_product(row: &rv_business::data::BusinessRow, size: f32, compact: bool
         .gap_3()
         .items_center()
         .py_1()
+        .when(list, |row| row.py_0().gap_2().min_w_0().w_full())
         .child(photo)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_1()
-                .child(
-                    h_flex().min_w_0().gap_1().child(
-                        div().flex_1().min_w_0().text_sm().font_normal()
-                            .text_ellipsis().child(row.title.clone())
-                    ).children(refresh),
-                )
+                .when(list, |column| column.gap_0())
                 .child(
                     h_flex()
-                        .flex_wrap()
-                        .items_center()
+                        .min_w_0()
                         .gap_1()
-                        .child(div().text_xs().mr_1().child(row.visual.price.clone()))
-                        .children(row.visual.badges.iter().map(|label| {
-                            let (icon,color)=product_status(label,cx);
-                            let tooltip=label.clone();
-                            let mut status=h_flex()
-                                .id(SharedString::from(format!("product-status-{}-{label}",row.id)))
-                                .items_center()
-                                .gap_1()
-                                .text_color(color)
-                                .tooltip(move |window,cx|Tooltip::new(tooltip.clone()).build(window,cx))
-                                .child(icon.small());
-                            if !compact {status=status.child(div().text_xs().child(label.clone()));}
-                            status
-                        }))
-                        .children([
-                            ("views", IconName::Eye, row.visual.view_count, "浏览量"),
-                            ("favourites", IconName::Heart, row.visual.favourite_count, "喜欢量"),
-                        ].into_iter().filter_map(|(key,icon,count,label)| {
-                            count.map(|count| metric(
-                                format!("product-{key}-{}",row.id).into(),
-                                Icon::new(icon).small(),count.to_string(),label,cx,
-                            ))
-                        })),
-                ),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .font_normal()
+                                .text_ellipsis()
+                                .when(list, |title| title.whitespace_nowrap())
+                                .child(row.title.clone()),
+                        )
+                        .children(title_refresh),
+                )
+                .child(statistics),
         )
         .into_any_element()
 }
-fn product_status(label:&str,cx:&App)->(Icon,Hsla) {
-    let icon=match label {
-        "已删除"=>Icon::new(IconName::Delete),
-        "激活"=>Icon::new(IconName::Eye),
-        "隐藏"=>Icon::new(IconName::EyeOff),
-        "不可交易"=>Icon::new(IconName::CircleX),
-        "延迟发布"=>Icon::new(FunctionIcon::Recent),
-        "草稿"=>Icon::new(FunctionIcon::Edit),
-        "预留"=>Icon::new(IconName::Pause),
-        "处理中"=>Icon::new(IconName::LoaderCircle),
-        "已关闭"=>Icon::new(FunctionIcon::Archive),
-        "可交易"|"已完成"=>Icon::new(IconName::CircleCheck),
-        "待发货"=>Icon::new(FunctionIcon::Products),
-        "卖出"=>Icon::new(IconName::ArrowUp),
-        "买入"=>Icon::new(IconName::ArrowDown),
-        _=>Icon::new(IconName::Info),
+fn product_status(label: &str, cx: &App) -> (Icon, Hsla) {
+    let icon = match label {
+        "已删除" => Icon::new(IconName::Delete),
+        "激活" => Icon::new(IconName::Eye),
+        "隐藏" => Icon::new(IconName::EyeOff),
+        "不可交易" => Icon::new(IconName::CircleX),
+        "延迟发布" => Icon::new(FunctionIcon::Recent),
+        "草稿" => Icon::new(FunctionIcon::Edit),
+        "预留" => Icon::new(IconName::Pause),
+        "处理中" => Icon::new(IconName::LoaderCircle),
+        "已关闭" => Icon::new(FunctionIcon::Archive),
+        "可交易" | "已完成" => Icon::new(IconName::CircleCheck),
+        "待发货" => Icon::new(FunctionIcon::Products),
+        "卖出" => Icon::new(IconName::ArrowUp),
+        "买入" => Icon::new(IconName::ArrowDown),
+        _ => Icon::new(IconName::Info),
     };
-    let color=match label {
-        "已删除"=>theme::danger(cx),
-        "隐藏"=>theme::muted(cx),
-        "不可交易"=>theme::warning(cx),
-        "延迟发布"|"处理中"|"待发货"=>theme::warning(cx),
-        "激活"|"可交易"|"预留"|"已完成"=>theme::success(cx),
-        "已关闭"|"草稿"=>theme::muted(cx),
-        _=>theme::accent(cx),
+    let color = match label {
+        "已删除" => theme::danger(cx),
+        "隐藏" => theme::muted(cx),
+        "不可交易" => theme::warning(cx),
+        "延迟发布" | "处理中" | "待发货" => theme::warning(cx),
+        "激活" | "可交易" | "预留" | "已完成" => theme::success(cx),
+        "已关闭" | "草稿" => theme::muted(cx),
+        _ => theme::accent(cx),
     };
-    (icon,color)
+    (icon, color)
 }
 fn metric(
     id: SharedString,
@@ -340,9 +425,28 @@ fn metric(
 fn vinted_status(
     app: &AppInstance,
     expiry: rv_core::workspace::TokenExpirations,
-    cx: &App,
+    cx: &mut Context<AddressBookApp>,
 ) -> AnyElement {
     let details = VintedStrategy.project(app, 0);
+    let id = app.id.clone();
+    let unread = div()
+        .id(format!("card-chat-{}", id.as_str()))
+        .debug_selector({
+            let id = id.clone();
+            move || format!("card-chat-{}", id.as_str())
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            cx.stop_propagation();
+            this.open_chat_for(id.clone(), window, cx);
+        }))
+        .child(metric(
+            format!("card-unread-{}", app.id.as_str()).into(),
+            FunctionIcon::Chat.into(),
+            details.facts[1].value.clone(),
+            "未读消息",
+            cx,
+        ));
     h_flex()
         .gap_2()
         .items_center()
@@ -352,12 +456,6 @@ fn vinted_status(
             false,
             cx,
         ))
-        .child(metric(
-            format!("card-unread-{}", app.id.as_str()).into(),
-            FunctionIcon::Chat.into(),
-            details.facts[1].value.clone(),
-            "未读消息",
-            cx,
-        ))
+        .child(unread)
         .into_any_element()
 }

@@ -105,10 +105,10 @@ async fn main()->Result<(),Error>{
             // Do not start any scheduler; this probe sends only the requested handover.
             store.set_token_source(&id,TokenSource::Phone(Some(device.id)))?;
             let execution=store.execution(&id)?;
-            AppCommand::TakeoverBackup{app_id:id.clone(),bundle:BUNDLE.into(),backup:format!("snapshot:{}",id.as_str()),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id}
+            AppCommand::TakeoverBackup{backup_and_reset_active:false,app_id:id.clone(),bundle:BUNDLE.into(),backup:format!("snapshot:{}",id.as_str()),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id}
         }else{
             let execution=store.begin_phone_handoff(&id,device.id)?;
-            AppCommand::HandoffBackup{app_id:id.clone(),bundle:BUNDLE.into(),backup:format!("snapshot:{}",id.as_str()),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id}
+            AppCommand::HandoffBackup{activate:false,discard_unbacked_current:false,app_id:id.clone(),bundle:BUNDLE.into(),backup:format!("snapshot:{}",id.as_str()),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id}
         };
         session.app(command);
         let deadline=Instant::now()+Duration::from_secs(120);

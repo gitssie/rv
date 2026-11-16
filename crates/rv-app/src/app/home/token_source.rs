@@ -8,10 +8,9 @@ impl AddressBookApp {
             return div().into_any_element();
         };
         let id = app.id.clone();
-        let Ok(TokenSource::Phone(device)) = WorkspaceStore::open(self.book.paths())
-            .and_then(|store| store.token_source(&id)) else {
-                return div().into_any_element();
-            };
+        let Some(TokenSource::Phone(device)) = self.home.card_context.get(&id).map(|context|context.token_source) else {
+            return div().into_any_element();
+        };
         Button::new("shop-phone-token")
             .ghost()
             .icon(crate::assets::FunctionIcon::Refresh)

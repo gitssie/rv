@@ -6,7 +6,7 @@
 
 - `rv-business::chat::repository`：SQLite 查询与业务结果落库，不进行 HTTP。
 - `queue`：只保存发送／已读／会话选择意图，不创建或唤醒 Tasks。`sync`：立即异步刷新、发送和已读，复用共享执行器；周期任务作后台同步及消费兜底。
-- `workflow`：发送、详情、已读消费者，由定时任务或手动异步操作共用；代理等待完成后重新校验任务、接管模式、会话权限和发送正文，再领取队列。
+- `workflow`：发送、详情由定时任务或手动异步操作共用，已读消费者仅由会话阅读直接触发；代理等待完成后重新校验任务、接管模式、会话权限和发送正文，再领取队列。
 - `vinted`：HTTP 协议、响应解析和客户字段提取；其他 Bundle 可注册独立策略。
 - `translation`：预留异步 `TranslationProvider` 接口、输入与结果类型。暂未调用提供商；语言设置仅保存客户沟通语言。
 - `rv-app::app::chat`：SQLite DTO 与本地图片展示、草稿、选择和用户意图；不发业务或图片 HTTP。
@@ -22,14 +22,15 @@
 | chat_outbox | 动态发送队列：原文、可选待发译文／语言、可发送时间、当前结果、关联固定任务和平台回执 |
 | chat_drafts | 每个会话一个本地草稿 |
 | chat_view_state | 每个店铺当前关注会话，固定详情任务优先同步 |
-| chat_read_requests | 用户标记已读的待处理意图 |
+| chat_read_requests | 按会话保存的已读待提交记录 |
+| chat_read_targets、chat_read_receipts | 会话未提交／已确认的内容进度，仅用于本地去重，不逐条发 HTTP |
 | chat_detail_sync | 已覆盖的会话更新时间及本地拉取时间，用于详情增量选择和公平轮询；不保存任务执行日志 |
 
 客户语言优先采用显式设置，其次平台语言，再按国家提供默认值；手动设置不会被资料更新覆盖。未知国家不猜语言。消息的原文与已有译文会在后续远端同步中保留。
 
 ## 执行路径
 
-导入凭据后创建固定店铺任务。收件箱默认每分钟，详情每 15 秒、发送每 2 秒、已读每 5 秒；这些任务沿用店铺 cron 配置和启停。无队列／无待读取会话时，消费者不占代理、不发 HTTP。会话保持只控制自动刷新 token，不阻止现有 token 的请求；手机接管和 401 拒绝状态由共享 HTTP 管线校验。
+导入凭据后创建固定店铺任务。收件箱默认每分钟，详情每 15 秒、发送每 2 秒；这些任务沿用店铺 cron 配置和启停。已读不建立定时任务：会话阅读生成待提交记录后立即异步消费，一次 POST 标记整个会话；同一已确认进度再次进入不重复提交，新增未读进度才再次提交。失败保留记录。无队列／无待读取会话时，消费者不占代理、不发 HTTP。会话保持只控制自动刷新 token，不阻止现有 token 的请求；手机接管和 401 拒绝状态由共享 HTTP 管线校验。
 
 发送先在事务中保存 outbox 并删除草稿，再清空输入框。异步消费者按会话顺序消费，拿到有效平台消息 ID 才记为 submitted。会话详情按同一平台 ID 确认并合并；不靠文本相同猜测送达。网络中断、无回执或结果落库未确认标为 unknown，不自动重放。用户核对后可取消该记录；取消未知记录不停止整个店铺发送消费者。确定失败保留记录，不自动重新发送该消息。
 
@@ -100,3 +101,63 @@
 会话可见且本地消息加载成功后，异步登记 chat_read_requests（同会话幂等），由既有 chat_read 周期任务提交；成功后唤醒服务端未读统计。无需手动标记已读菜单。凭据暂不可用仍可登记本地已读意图，不会启用用户停止的任务。系统事件使用 App 头像与真实 subtitle 正文，尺寸与其它消息一致。
 
 会话阅读意图与本地 unread=false 在同一 SQLite 事务提交；界面立即去掉未读状态。待提交期间旧 Inbox 不覆盖本地已读状态，新消息仍可显示未读；店铺未读总数保持使用接口返回值。
+
+## 聊天列表商品预览与排序
+
+店铺列表优先显示最近拉取且未删除商品的本地缓存图片；没有缓存图片时使用既有店铺头像。商品图沿用原生 Avatar 默认尺寸和圆形裁剪，后台复用头像缓存生成正方形缩略图，避免长方形原图在 contain 模式下露出裁剪区域，原始商品图片不变。会话列表保留买家头像，第二行仅显示关联商品标题和价格，不显示消息摘要。未读数量使用原生 Badge，位于图片／头像左上方；平台只提供会话未读布尔值时显示圆点。
+
+店铺排序：有会话的按最近会话时间倒序；没有会话但有未删除商品的按本地商品拉取时间倒序；其余放最后。同时间按店铺名称及 ID 稳定排序，未读数量不影响顺序。商品预览批量从本地读取，查询选取预览前剔除 `_rv_deleted` 商品，不在渲染中查询或发请求。
+
+
+### 成交系统消息与面单
+
+Vinted `legacy_action` 使用原生 GroupBox 显示服务器标题及纯文本正文，保留商品鉴定说明；`sale/success` 显示成交状态图标。只有服务器提供 `get_shipping_label` 或 `download_shipping_label` 时显示面单操作。隐藏消息不提供操作。
+
+点击先在对应店铺代理下刷新会话并核对订单和消息，再以真实 `shipment_id` 调用 `GET /api/v2/shipments/{shipmentId}/label_url`（26.40 原客户端 builder 0x1898b8）。不能把 order_id / escrow_order_id 当作 shipment_id。下载全程持有同一代理租约，文档请求不携带账号 Bearer，复用有界重定向客户端，限制 20 MB 并校验 PDF 签名，成功后使用系统保存窗口。加载时禁止重复点击，取消保存不报成功。
+
+聊天「获取面单」现在先刷新同一店铺的会话及 `GET /api/v2/transactions/{orderId}`，从真实 `transaction.shipment.id` 读取物流ID；订单身份必须与会话一致。已生成（220/230/250）直接下载 PDF；生成中（200）或本地结果未知只读核对，不重复申请。历史只读下载接口仍支持消息结构化 shipment_id 或已验证的 drop_off_point_map 链接，绝不用 order_id 代替 shipment_id。
+
+未生成时读取 `GET /api/v2/shipments/{shipmentId}/label_options?drop_off_rewrite=true` 和 `GET https://api.vinted.com/shipping-estimation/external/shipping_orders/{shipping_order_id}/shipping_profile`。使用原生紧凑 Dialog：缺地址才显示法国地址表单及显式随机生成图标，缺必需电话才显示电话；字段可手动修改。本笔面单的 shipping_profile 已有完整地址时显示复用提示，确认按钮才进入写流程。只申请服务器明确提供、无需预约的 printable PDF，优先点寄；不代选预约日期或上门取件。
+
+确认后按原App字段调用网关 `POST /shipping-estimation/external/shipping_address`（必需的 shipping_order_id、address_form）；必要时 `PUT /shipping-estimation/external/shipping_phone_number`（字符串 shipping_order_id、shipping_phone_number、save_for_later=false，仅用于本笔面单）。shipping_order_id 仅从当前 `label_options.shipping_order_id` 读取；电话接口要求字符串，不能把接口返回的数字直接作为JSON数字提交，也不能拿 escrow/order/shipment ID 顶替。缺少该ID时不读取或修改默认地址，也不提交地址或电话。不能用账户默认发货地址或账单地址的完整性代替本笔面单资料。回读地址及电话与确认内容一致、服务器确认资料完整后，`PUT /api/v2/transactions/{orderId}/shipment/order`，提交 seller_address_id、printable 和服务器支持的 drop_off_type。Vinted 网关及订单/PDF访问继续走该店铺同一代理租约和共享Token前检，地址生成服务独立直连。
+
+同一店铺的地址准备/写入/面单请求按账号串行；chat_shipping_orders 以会话+订单持久化单次申请预约，不存地址或Token。明确未发送、4xx拒绝或平台210生成失败进入failed，允许再次明确获取；超时/5xx/断流保留unknown，后续只GET。申请后按1/2/4/8/15秒间隔只读核对，仍未完成显示待确认，下次获取续查。关闭聊天窗口也清理对应忙状态。新鲜会话快照绑定原SQLite会话主键，再持久化面单预约，不能用解析器临时生成的ID写外键。`shipping_instructions` 不是 PDF URL 接口。
+
+`legacy_status` 为原客户端 StatusMessage（entity 仅含 title、subtitle、template），无业务实体 ID。使用会话快照中的平台 wrapper ID，完整分页成功后与 legacy_action 一起替换过期快照；正文保留纯文本标题和说明，不将状态显示项作为会话最新普通消息预览。普通回复和出价继续使用其业务实体 ID 对账。
+
+面单下载前刷新会话时，系统显示项的 wrapper ID 可以变化；允许按相同订单、shipment_id 和事件类型核对同一面单，不再仅以 wrapper UUID 判断消息是否已变化。
+
+
+### 法国地址生成服务接口
+
+后台入口为 `rv_business::chat::shipping::address_generator::generate_france()`，复用业务异步执行器，直连 `POST https://www.meiguodizhi.com/api/v1/dz`，固定 JSON 正文为 `{"city":"","path":"/fr-address","method":"refresh"}`。请求按用户成功的 `curl -d` 使用 `application/x-www-form-urlencoded` Content-Type，正文仍是上述原始 JSON。不走店铺或环境代理（显式 `no_proxy`），不传店铺 Token、Cookie 或设备身份，不自动重试或跟随重定向。连接超时5秒，总请求预算20秒，响应上限256 KiB。
+
+按已核实的 `status: ok` / `address` 返回结构解析为 `FranceAddress`：`Full_Name`→姓名、`Address`→第一行地址、`City`→城市、`Zip_Code`→邮编、`State`→地区、`Telephone`→电话，国家固定 `FR`。姓名、地址、城市必须非空，邮编须为5位ASCII数字；地区及电话空值归为空。不保留银行卡、密码等无关字段，不落库、不记录响应正文。格式检查不代表真实地址可投递。
+
+超时、网络错误、HTTP拒绝、超限、无效JSON、非成功业务状态及地址缺失分别返回错误。2026-11-12 使用用户给出的 curl 请求加 `--noproxy '*'` 本机直连实测 HTTP 200、`status: ok`；此前403不代表当前直连仍不可用。本地测试覆盖固定请求、响应字段解析、失败状态、重定向及非法地址。生成服务已接入聊天面单地址表单的随机生成按钮；生成只填草稿，用户确认后才提交 Vinted。
+
+
+## 出价网络失败与结果核对
+
+出价写请求保留传输层分类：构建/本地凭据检查失败、连接未建立（含连接超时）归为未发送，记为 failed 后恢复操作按钮；请求发送后的超时、断流、无效回执仍归 unknown，不自动重发。HTTP 明确拒绝继续使用原失败规则。记录完成写入校验本次 running 状态、动作及开始时间，迟到回执不能覆盖后续操作。
+
+出价结果不明时，在后台按同一数据库／店铺／会话／报价合并为一次自动核对，计划在0、2、10、95秒进行有界只读复查。打开旧会话也会续查，即使普通消息缓存仍在30分钟有效期内。处理中显示普通处理状态，不弹出核对通知、不提供用户核对按钮。
+
+核对使用同店铺代理和最新Thread，按原消息业务ID、offer_request_id、transaction_id检查；平台已接受、拒绝或原报价明确非current时更新卡片。原接受/驳回超过90秒、平台仍同价币/current待处理并允许卖家操作时，CAS解除本地占用，恢复操作按钮；这不会自动重发接受/拒绝。读取失败、身份不符或时间未到不解除；有界核对仍失败时保留待确认，下一次进入/刷新会话可续查，120秒冷却避免反复触发。还价不能仅凭原请求待处理就判断未产生新报价。
+
+## 发送前等待有效访问令牌
+
+请求前检查已存expires_at，缺失时检查JWT exp；未知到期时间不猜测。RV来源已过期/失效的凭据按店铺合并异步更新：已启用的会话保持复用原队列，否则按需直接复用原刷新管线，不创建或启用Tasks。刷新操作独立单飞，普通业务继续串行，允许刷新解除运行中分页任务的凭据等待。更新后重建Authorization及Token绑定的X-Session-Id，再发送尚未提交的业务请求。
+
+凭据更新通过WorkspaceChanged异步通知唤醒；跨进程SQLite更新有只读检查兜底。等待共用45秒预算，更新失败按当前Token对合并：明确连接未建立可短暂冷却后重试；按需刷新结果未知时，同一Token对不再自动重复刷新，须凭据变更后再继续。Phone等非RV来源的过期/失效Token直接返回来源错误，不刷新，也不触发PhoneTokenRequested。无法从本地判断到期的Token仍保留真实401回执判定及共享拒绝状态。
+
+
+上述 Vinted 地址提交和面单申请的写入链路以原App26.40.0静态分析及公开实现对照接入，使用本地规则/请求夹具测试；初始接入未对真实订单写入。后续用户要求直接接口测试，yhzdp 实测地址及电话提交成功，面单申请返回HTTP400：要求先激活Vinted钱包，尚未生成PDF；不能把这次接口拒绝记成下载成功。参考：[Velo shipping.ts](https://github.com/Aidan-Kay/Velo/blob/0d07628345b5d7b7975a576c0d7504932b8ddf14/src/main/vinted/shipping.ts)、[FillSell gateway/label flow](https://github.com/Nelsonchatnoir/fill-sell/blob/main/chrome-extension/messagerie.js)。
+
+
+### 发货字段错误处理
+
+地址、电话与面单接口保留 `errors[].field` 与 `errors[].value` 的服务器验证信息（有界、凭据脱敏），不再只显示通用 `99 · Sorry, there are some errors`。地址生成服务返回的5位数字不保证是有效法国邮编，Vinted仍可能拒绝邮编或姓名。提交失败时保持表单和输入，显示原生 Alert，解除忙状态，可直接修改再提交。平台钱包未激活等前置条件的拒绝也保留具体原因，不自动激活钱包或重发申请。
+
+
+2026-11-12 用户更正：接入范围是订单面单填写，禁止走不带 shipping_order_id 的默认地址设置路径。资料从本单 shipping_profile 读取；该ID取自 label_options，所有地址/电话写请求都必须带上。测试订单已由用户完成提交，此后仅做接口对接及本地测试，不再对该订单重复提交或申请面单。

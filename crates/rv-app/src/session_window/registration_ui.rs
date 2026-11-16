@@ -42,7 +42,6 @@ impl SessionView {
         }
         if self.functions.busy
             || self.functions.panels.values().any(FunctionPanel::resumable)
-            || self.touch_gesture.busy()
             || self.clipboard_transfer.busy()
             || self.buttons != 0
             || self.app_environment_busy()
@@ -179,9 +178,9 @@ impl SessionView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
-                                        .text_color(theme::muted(cx))
-                                        .child(ui.message.clone()),
+                                        .when(!ui.message.is_empty(), |row| row.child(
+                                            gpui_component::alert::Alert::info("registration-status", ui.message.clone())
+                                        )),
                                 )
                                 .when(busy, |row| {
                                     row.child(

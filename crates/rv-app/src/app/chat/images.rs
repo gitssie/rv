@@ -1,7 +1,11 @@
 //! Pick/preview an image, persist outbox intent, then kick the async sender.
 use super::*;
-use gpui_component::{WindowExt, dialog::DialogButtonProps};
 use std::sync::Arc;
+#[derive(Clone)]
+pub(super) struct ImageDraft {
+    pub image: rv_business::chat::images::PreparedImage,
+    pub preview: Arc<Image>,
+}
 impl AddressBookApp {
     fn can_send_chat_image(&self, c: &Conversation) -> bool {
         !self.read_only
@@ -55,7 +59,11 @@ impl AddressBookApp {
                     return;
                 }
                 match result {
-                    Ok(Some(image)) => this.preview_chat_image(c, image, window, cx),
+                    Ok(Some(image)) => {
+                        let preview=Arc::new(Image::from_bytes(ImageFormat::Jpeg,image.bytes().to_vec()));
+                        this.chat.image_drafts.insert(c.id.clone(),ImageDraft{image,preview});
+                        this.chat.composer.update(cx,|input,cx|input.focus(window,cx));
+                    },
                     Ok(None) => {}
                     Err(error) => this.chat_error(error, cx),
                 }
@@ -64,63 +72,27 @@ impl AddressBookApp {
         })
         .detach();
     }
-    fn preview_chat_image(
-        &mut self,
-        c: Conversation,
-        image: rv_business::chat::images::PreparedImage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let source = Arc::new(Image::from_bytes(ImageFormat::Jpeg, image.bytes().to_vec()));
-        let owner = cx.entity();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let owner = owner.clone();
-            let image = image.clone();
-            let c = c.clone();
-            alert
-                .title("发送图片")
-                .description(format!("发送给 {}", c.title))
-                .child(
-                    gpui_component::h_flex().justify_center().child(
-                        img(source.clone())
-                            .w(px(240.))
-                            .h(px(240.))
-                            .object_fit(ObjectFit::Contain),
-                    ),
-                )
-                .confirm()
-                .button_props(
-                    DialogButtonProps::default()
-                        .show_cancel(true)
-                        .ok_text("发送图片")
-                        .cancel_text("取消"),
-                )
-                .on_ok(move |_, window, cx| {
-                    owner.update(cx, |this, cx| {
-                        if !this.is_chat_window(window)
-                            || this.chat.selected.as_ref() != Some(&c.id)
-                            || !this.can_send_chat_image(&c)
-                        {
-                            return true;
-                        }
-                        match rv_business::chat::images::queue(
-                            this.book.paths(),
-                            &c.app_id,
-                            &c.id,
-                            &image,
-                        ) {
-                            Ok(_) => {
-                                this.reload_chat_thread(cx);
-                                this.run_chat_sync(c.app_id.clone(),ChatSync::SendPending(c.id.clone()),false,cx);
-                                true
-                            }
-                            Err(error) => {
-                                this.chat_error(error, cx);
-                                false
-                            }
-                        }
-                    })
-                })
-        });
+    pub(super) fn remove_chat_image(&mut self,conversation:&str,window:&mut Window,cx:&mut Context<Self>) {
+        self.chat.image_drafts.remove(conversation);
+        if self.chat.selected.as_deref()==Some(conversation) && self.is_chat_window(window) {
+            self.chat.composer.update(cx,|input,cx|input.focus(window,cx));
+        }
+        cx.notify();
+    }
+    pub(super) fn send_chat_image(&mut self,c:&Conversation,window:&mut Window,cx:&mut Context<Self>)->bool {
+        let Some(draft)=self.chat.image_drafts.get(&c.id).cloned() else {return false;};
+        if !self.can_send_chat_image(c) || self.chat.image_preparing {return true;}
+        let text=self.chat.composer.read(cx).value().to_string();
+        match rv_business::chat::images::queue_with_text(self.book.paths(),&c.app_id,&c.id,&draft.image,&text) {
+            Ok(_)=>{
+                self.chat.image_drafts.remove(&c.id);
+                self.chat.clear_composer=Some((c.id.clone(),text));
+                self.apply_chat_input_result(window,cx);
+                self.reload_chat_thread(cx);
+                self.run_chat_sync(c.app_id.clone(),ChatSync::SendPending(c.id.clone()),false,cx);
+            },
+            Err(error)=>self.chat_error(error,cx),
+        }
+        cx.notify();true
     }
 }

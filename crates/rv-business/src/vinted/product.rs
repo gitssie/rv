@@ -58,3 +58,22 @@ impl BusinessStrategy for ProductDetails {
         } else {Vinted.persist(db, id, op, result)}
     }
 }
+
+/// A short, complete wardrobe can omit removed items. Verify omissions individually.
+pub(super) fn missing_details(db:&rusqlite::Connection,id:&AppId,response:&Value)
+    ->Result<Vec<Box<dyn BusinessStrategy>>,String> {
+    if response.get("code").is_some_and(|v|v!=0) {return Err("Vinted 商品列表回复未成功".into());}
+    let items=response["items"].as_array().ok_or("商品列表结构无效")?;
+    if items.len()>=10 {return Ok(vec![]);}
+    let listed=items.iter().map(|item|item["id"].as_u64()
+        .or_else(||item["id"].as_str().and_then(|v|v.parse::<u64>().ok()))
+        .filter(|v|*v>0).ok_or("商品列表 ID 无效"))
+        .collect::<Result<std::collections::HashSet<_>,_>>()?;
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vinted_products')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if !exists {return Ok(vec![]);}
+    let mut query=db.prepare("SELECT product_id FROM vinted_products WHERE app_id=?1 AND json_extract(payload,'$._rv_deleted') IS NOT 1 ORDER BY product_id").map_err(|e|e.to_string())?;
+    let ids=query.query_map([id.as_str()],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?
+        .collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())?;
+    ids.into_iter().filter(|v|v.parse::<u64>().ok().is_none_or(|id|!listed.contains(&id)))
+        .map(|id|ProductDetails::new(&id).map(|p|Box::new(p) as Box<dyn BusinessStrategy>)).collect()
+}

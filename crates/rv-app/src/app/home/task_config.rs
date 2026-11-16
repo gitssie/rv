@@ -3,7 +3,7 @@ use super::*;
 use crate::assets::FunctionIcon;
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
-    Disableable, Icon, IconName, Sizable, StyledExt,
+    Disableable, Icon, IconName, Selectable, Sizable, StyledExt,
     button::{Button, ButtonVariants},
     form::{Field, Form},
     h_flex,
@@ -14,16 +14,67 @@ use gpui_component::{
 
 pub(in crate::app) struct TaskConfigView {
     pub rows: Vec<AppTask>,
+    pub sequence: u64,
     pub editing: Option<String>,
     pub cron: Entity<InputState>,
     pub running: std::collections::HashSet<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use rv_core::workspace::WorkspaceStore;
+    #[gpui::test]
+    fn keepalive_presets_fit_and_save_only_the_selected_shop_without_starting(cx: &mut gpui::TestAppContext) {
+        let device = rv_core::Connection::new("fixture", "example.invalid", 5900);
+        let (app, cx, _dir) = crate::app::ui_tests::setup(cx, vec![device.clone()]);
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(720.)));
+        let ids = cx.update(|window, cx| app.update(cx, |app, cx| {
+            app.home.task_worker.take();
+            let ids = crate::app::chat::test_support::seed(app.book.paths(), device.id);
+            app.open_app_detail(ids[0].clone(), window, cx);
+            app.home.business.show_tasks = true;
+            app.reload_shop_tasks(cx);
+            ids
+        }));
+        cx.run_until_parked();
+        for width in [1000., 800.] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(720.)));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            for text in ["1h", "1d", "7d", "14d", "20d"] {
+                let selector = Box::leak(format!("shop-task-preset-{text}").into_boxed_str());
+                let bounds = cx.debug_bounds(selector).expect("preset must be visible");
+                let body = cx.debug_bounds("shop-data-body").unwrap();
+                assert!(bounds.left() >= body.left() && bounds.right() <= body.right(), "{text} must fit at {width}");
+            }
+        }
+        crate::app::ui_tests::click(cx, "shop-task-preset-7d");
+        app.read_with(cx, |app, _| {
+            let store = WorkspaceStore::open(app.book.paths()).unwrap();
+            let tasks = store.configured_tasks(&ids[0]).unwrap();
+            let keepalive = tasks.iter().find(|task| task.kind == "refresh").unwrap();
+            assert_eq!(keepalive.cron_expression, "@every 7d");
+            assert!(tasks.iter().all(|task| !task.enabled && task.next_run_at.is_none()));
+            assert!(store.configured_tasks(&ids[1]).unwrap().iter().all(|task| !task.cron_expression.starts_with("@every")));
+        });
+        crate::app::ui_tests::click(cx, "shop-task-preset-14d");
+        app.read_with(cx, |app, _| {
+            assert_eq!(app.home.task_config.rows.iter().find(|task| task.kind == "refresh").unwrap().cron_expression, "@every 14d");
+        });
+        crate::app::ui_tests::click(cx, "shop-task-preset-20d");
+        app.read_with(cx, |app, _| {
+            let task = app.home.task_config.rows.iter().find(|task| task.kind == "refresh").unwrap();
+            assert_eq!(task.cron_expression, "@every 20d");
+            assert!(!task.enabled && task.next_run_at.is_none());
+        });
+    }
 }
 impl TaskConfigView {
     pub fn new(window: &mut Window, cx: &mut Context<AddressBookApp>) -> Self {
         Self {
             rows: vec![],
+            sequence: 0,
             editing: None,
-            cron: cx.new(|cx| InputState::new(window, cx).placeholder("秒 分 时 日 月 星期 [年]")),
+            cron: cx.new(|cx| InputState::new(window, cx).placeholder("秒 分 时 日 月 星期 [年] / @every 7d")),
             running: Default::default(),
         }
     }
@@ -37,12 +88,16 @@ fn label(kind: &str) -> &'static str {
         "chat_inbox" => "消息同步",
         "chat_threads" => "消息同步",
         "chat_send" => "消息发送",
-        "chat_read" => "已读回执",
         "notification_stats" => "未读统计",
         "notifications" => "通知同步",
         _ => "任务",
     }
 }
+const KEEPALIVE_PRESETS: [(&str, &str); 5] = [
+    ("1h", "@every 1h"), ("1d", "@every 1d"),
+    ("7d", "@every 7d"), ("14d", "@every 14d"),
+    ("20d", "@every 20d"),
+];
 impl AddressBookApp {
     pub(in crate::app) fn task_error_message(
         &self,
@@ -63,23 +118,29 @@ impl AddressBookApp {
         let Some(id) = self.home.editing.as_ref().map(|a| a.id.clone()) else {
             return;
         };
-        match WorkspaceStore::open(self.book.paths()).and_then(|s| s.configured_tasks(&id)) {
-            Ok(mut rows) => {
-                rows.sort_by_key(|task| match task.kind.as_str() {
-                    "refresh" => 0,
-                    "session" => 1,
-                    "products" => 2,
-                    "orders" => 3,
-                    "chat_threads" => 4,
-                    "notification_stats" => 5,
-                    "notifications" => 6,
-                    _ => 6,
-                });
-                self.home.task_config.rows = rows;
-            }
-            Err(e) => self.set_error_status(self.task_error_message("读取任务配置", None, &e), cx),
-        }
-        cx.notify();
+        self.home.task_config.sequence += 1;
+        let sequence = self.home.task_config.sequence;
+        let paths = self.book.paths().clone();
+        cx.spawn(async move |this, cx| {
+            let query_id = id.clone();
+            let result = cx.background_executor().spawn(async move {
+                WorkspaceStore::open(&paths).and_then(|s|s.configured_tasks(&query_id))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.home.task_config.sequence != sequence || this.home.editing.as_ref().is_none_or(|app|app.id != id) { return; }
+                match result {
+                    Ok(mut rows) => {
+                        rows.sort_by_key(|task| match task.kind.as_str() {
+                            "refresh" => 0, "session" => 1, "products" => 2, "orders" => 3,
+                            "chat_threads" => 4, "notification_stats" => 5, _ => 6,
+                        });
+                        this.home.task_config.rows = rows;
+                    }
+                    Err(e) => this.set_error_status(this.task_error_message("读取任务配置", None, &e), cx),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn edit_shop_task(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(task) = self.home.task_config.rows.iter().find(|t| t.id == id) else {
@@ -98,14 +159,37 @@ impl AddressBookApp {
             return;
         }
         let cron = self.home.task_config.cron.read(cx).value().to_string();
-        match WorkspaceStore::open(self.book.paths()).and_then(|mut s| s.reschedule_task(id, &cron))
-        {
-            Ok(_) => self.home.task_config.editing = None,
-            Err(e) => {
-                self.set_error_status(self.task_error_message("保存任务计划", Some(id), &e), cx)
-            }
-        }
-        self.reload_shop_tasks(cx);
+        self.save_shop_task_schedule(id, cron, cx);
+    }
+    fn save_shop_task_schedule(&mut self, id: &str, cron: String, cx: &mut Context<Self>) {
+        if self.read_only || self.home.task_config.running.contains(id) { return; }
+        let Some(app_id) = self.home.editing.as_ref().map(|app| app.id.clone()) else { return; };
+        let id = id.to_owned();
+        let paths = self.book.paths().clone();
+        self.home.task_config.running.insert(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let query_id = id.clone();
+            let result = cx.background_executor().spawn(async move {
+                WorkspaceStore::open(&paths).and_then(|mut store| {
+                    if store.task(&query_id)?.app_id != app_id.as_str() { return Err(rv_core::StoreError::Conflict); }
+                    store.reschedule_task(&query_id, &cron)
+                })
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.home.task_config.running.remove(&id);
+                match result {
+                    Ok(task) => {
+                        if this.home.editing.as_ref().is_some_and(|app| app.id.as_str() == task.app_id) {
+                            if this.home.task_config.editing.as_deref() == Some(&id) { this.home.task_config.editing = None; }
+                            this.reload_shop_tasks(cx);
+                        }
+                    }
+                    Err(error) => this.set_error_status(this.task_error_message("保存任务计划", Some(&id), &error), cx),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
     fn toggle_shop_task(&mut self, id: &str, enabled: bool, cx: &mut Context<Self>) {
         if self.read_only {
@@ -135,7 +219,7 @@ impl AddressBookApp {
                         this.set_error_status(error,cx);
                     },
                 }
-                this.reload_shop_tasks(cx);this.reload_home(cx);
+                this.reload_shop_tasks(cx);
                 if this.home.editing.as_ref().is_some_and(|app|app.id==id) {this.reload_business_data(cx);}
                 cx.notify();
             });
@@ -150,9 +234,8 @@ impl AddressBookApp {
     }
     pub(in crate::app) fn render_shop_task_config(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.home.task_config;
-        let phone_refresh = self.home.editing.as_ref().is_some_and(|app|
-            WorkspaceStore::open(self.book.paths()).and_then(|s|s.token_source(&app.id)).ok()
-                .is_some_and(|source|matches!(source,rv_core::workspace::TokenSource::Phone(_))));
+        let phone_refresh = self.home.editing.as_ref().and_then(|app|self.home.card_context.get(&app.id))
+            .is_some_and(|context|matches!(context.token_source, TokenSource::Phone(_)));
         let mut form = Form::horizontal().small();
         for task in &view.rows {
             let id = task.id.clone();
@@ -201,8 +284,23 @@ impl AddressBookApp {
                             .font_normal()
                             .text_color(crate::theme::muted(cx))
                             .truncate()
-                            .child(task.cron_expression.clone()),
+                            .child(KEEPALIVE_PRESETS.iter().find(|(_, expression)| *expression == task.cron_expression)
+                                .map(|(text, _)| format!("每{text}")).unwrap_or_else(|| task.cron_expression.clone())),
                     )
+                    .when(task.kind == "refresh", |row| row.child(
+                        h_flex().gap_1().flex_shrink_0()
+                            .children(KEEPALIVE_PRESETS.into_iter().map(|(text, expression)| {
+                                Button::new(SharedString::from(format!("shop-task-preset-{id}-{text}")))
+                                    .xsmall().ghost().label(text)
+                                    .selected(task.cron_expression == expression)
+                                    .disabled(self.read_only || view.running.contains(&id))
+                                    .tooltip(format!("每{text}执行一次，保留当前启停状态"))
+                                    .debug_selector(move || format!("shop-task-preset-{text}"))
+                                    .on_click({ let id = id.clone(); cx.listener(move |this, _, _, cx| {
+                                        this.save_shop_task_schedule(&id, expression.into(), cx);
+                                    }) })
+                            }))
+                    ))
                     .child(
                         Button::new(SharedString::from(format!("shop-task-edit-{id}")))
                     .small()
@@ -279,7 +377,7 @@ impl AddressBookApp {
                         let icon = match task.kind.as_str() {
                             "products" => FunctionIcon::Products,
                             "orders" => FunctionIcon::Orders,
-                            "chat_inbox" | "chat_threads" | "chat_send" | "chat_read" => {
+                            "chat_inbox" | "chat_threads" | "chat_send" => {
                                 FunctionIcon::Chat
                             }
                             "notification_stats" | "notifications" => FunctionIcon::Mail,

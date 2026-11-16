@@ -28,13 +28,7 @@ impl AddressBookApp {
         id: &AppId,
         _cx: &mut Context<Self>,
     ) -> AnyElement {
-        let links = match WorkspaceStore::open(self.book.paths()).and_then(|s| s.backups(&id)) {
-            Ok(links) => links,
-            Err(error) => {
-                tracing::error!(app_id=id.as_str(),error=%error,"Backup metadata read failed");
-                return div().text_sm().child("读取备份详情失败").into_any_element();
-            }
-        };
+        let links = self.home.links.get(id).cloned().unwrap_or_default();
         let sources: Vec<_> = links
             .iter()
             .map(|link| {

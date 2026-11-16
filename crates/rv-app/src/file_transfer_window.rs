@@ -500,6 +500,12 @@ impl FileTransferView {
                 (message, IconName::Info, theme::muted(cx), running)
             }
         };
+        match icon {
+            IconName::CircleX => return gpui_component::alert::Alert::error("file-transfer-error", message).into_any_element(),
+            IconName::TriangleAlert => return gpui_component::alert::Alert::warning("file-transfer-warning", message).into_any_element(),
+            IconName::CircleCheck => return gpui_component::alert::Alert::success("file-transfer-success", message).into_any_element(),
+            _ => {}
+        }
         h_flex()
             .py_1()
             .px_2()
@@ -2496,7 +2502,7 @@ impl FileTransferView {
             .child(if self.local_loading {
                 crate::ui::empty_state("Loading local files…", cx).into_any_element()
             } else if let Some(error) = &self.local_error {
-                crate::ui::empty_state(error.clone(), cx).into_any_element()
+                gpui_component::alert::Alert::error("local-file-list-error", error.clone()).into_any_element()
             } else if self.local_entries.is_empty() {
                 crate::ui::empty_state("This folder is empty", cx).into_any_element()
             } else {
@@ -4288,7 +4294,7 @@ mod tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("transfer-dialog-layer").is_none());
         cx.update(|window, cx| {
-            view.read_with(cx, |view, cx| {
+            view.read_with(cx, |view, _cx| {
                 assert!(view.component_dialog.is_none());
                 assert!(view.focus.is_focused(window));
                 assert!(!directory.path().join("before.txt").exists());

@@ -7,24 +7,42 @@ use gpui_component::{
     h_flex,
     input::Input,
     menu::{DropdownMenu, PopupMenuItem},
-    tooltip::Tooltip,
     popover::Popover,
+    scroll::ScrollableElement,
+    tooltip::Tooltip,
     v_flex,
 };
 
 impl AddressBookApp {
     pub(in crate::app) fn render_home(
-        &self,
+        &mut self,
         available: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let width = f32::from(available).max(1.);
+        let compact_list = self.view_mode == super::super::ViewMode::List;
         let columns = ((width + 12.) / 272.).floor().clamp(1., 4.);
         let card_width = if self.view_mode == super::super::ViewMode::List {
             available
         } else {
             px(((width - (columns - 1.) * 12.) / columns).max(1.))
         };
+        let columns = if self.view_mode == super::super::ViewMode::List {
+            1
+        } else {
+            columns as usize
+        };
+        let rows = self.home.apps.len().div_ceil(columns);
+        if self.home.card_columns != columns || self.home.card_list_mode != compact_list {
+            self.home.card_list.reset(rows);
+            self.home.card_columns = columns;
+            self.home.card_list_mode = compact_list;
+        } else {
+            let previous = self.home.card_list.item_count();
+            if rows != previous {
+                self.home.card_list.reset(rows);
+            }
+        }
         v_flex()
             .flex_1()
             .min_h_0()
@@ -57,9 +75,8 @@ impl AddressBookApp {
                 el.child(
                     h_flex()
                         .gap_2()
-                        .text_xs()
-                        .text_color(theme::danger(cx))
-                        .child(error)
+                        .items_center()
+                        .child(gpui_component::alert::Alert::error("home-load-error", error).flex_1())
                         .child(
                             Button::new("home-retry")
                                 .ghost()
@@ -83,30 +100,49 @@ impl AddressBookApp {
                     })
                     .into_any_element()
             } else {
+                // Cache complete row heights once; only visible rows are painted on scroll.
+                // Rows may differ in height (product preview, backup source).
                 div()
                     .id("app-grid")
+                    .role(Role::Group)
+                    .aria_label("账号卡片列表")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .content_start()
-                    .gap_3()
-                    .pb_4()
-                    .overflow_y_scroll()
-                    .children(
-                        self.home
-                            .apps
-                            .iter()
-                            .map(|app| self.render_app_card(app, card_width, cx)),
+                    .mr(-rems(0.75))
+                    .overflow_hidden()
+                    .child(
+                        div().size_full().pr_3().child(
+                            list(
+                                self.home.card_list.clone(),
+                                cx.processor(move |this, row: usize, _, cx| {
+                                    let start = row * columns;
+                                    h_flex()
+                                        .w_full()
+                                        .items_stretch()
+                                        .gap_3()
+                                        .pb_3()
+                                        .when(compact_list, |row| row.pb_1())
+                                        .children(
+                                            this.home.apps.iter().skip(start).take(columns).map(
+                                                |app| this.render_app_card(app, card_width, cx),
+                                            ),
+                                        )
+                                        .into_any_element()
+                                }),
+                            )
+                            .size_full()
+                            .min_h_0(),
+                        ),
                     )
+                    .vertical_scrollbar(&self.home.card_list)
                     .into_any_element()
             })
             .into_any_element()
     }
     fn render_app_filters(&self, cx: &mut Context<Self>) -> AnyElement {
         let tags = self.home.available_tags.clone();
-        let tag_label=self.home.tag.clone().unwrap_or("标签".into());
+        let tag_label = self.home.tag.clone().unwrap_or("标签".into());
         h_flex()
             .flex_wrap()
             .gap_1()
@@ -117,6 +153,8 @@ impl AddressBookApp {
                     ("收藏", AppFilter::Favorites),
                     ("最近使用", AppFilter::Recent),
                     ("归档", AppFilter::Archived),
+                    ("RV 控制", AppFilter::Rv),
+                    ("手机控制", AppFilter::Phone),
                 ]
                 .into_iter()
                 .enumerate()
@@ -129,9 +167,13 @@ impl AddressBookApp {
                             AppFilter::Favorites => FunctionIcon::Favorite,
                             AppFilter::Recent => FunctionIcon::Recent,
                             AppFilter::Archived => FunctionIcon::Archive,
+                            AppFilter::Rv => FunctionIcon::Monitor,
+                            AppFilter::Phone => FunctionIcon::Smartphone,
                         })
                         .accessibility_label(name)
-                        .child(div().text_xs().child(name))
+                        .tooltip(name)
+                        .when(!matches!(filter,AppFilter::Rv | AppFilter::Phone), |button|
+                            button.child(div().text_xs().child(name)))
                         .selected(
                             std::mem::discriminant(&self.home.filter)
                                 == std::mem::discriminant(&filter),
@@ -178,14 +220,17 @@ impl AddressBookApp {
             )
             .child(div().flex_1())
             .child(
-                div()
+                h_flex()
+                    .id("app-result-count")
+                    .debug_selector(||"app-result-count".into())
+                    .gap_1().items_center()
                     .text_xs()
                     .text_color(theme::muted(cx))
+                    .tooltip({let count=self.home.apps.len();move |window,cx|Tooltip::new(format!("共 {count} 项")).build(window,cx)})
                     .child(if self.home.loading {
-                        "正在更新…".into()
-                    } else {
-                        format!("{} 项", self.home.apps.len())
-                    }),
+                        gpui_component::spinner::Spinner::new().small().into_any_element()
+                    } else {Icon::new(FunctionIcon::All).small().into_any_element()})
+                    .child(self.home.apps.len().to_string()),
             )
             .into_any_element()
     }
@@ -195,6 +240,10 @@ impl AddressBookApp {
         width: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        #[cfg(test)]
+        self.home
+            .card_render_count
+            .set(self.home.card_render_count.get() + 1);
         let links = self
             .home
             .links
@@ -204,18 +253,34 @@ impl AddressBookApp {
         let renderer = self.home.plugins.for_bundle(&app.bundle_id);
         let (name, _symbol, _accent, _action) = renderer.identity(app);
         let preview = self.home.previews.get(&app.id);
-        let refresh = preview.and_then(|row| renderer.preview_refresh_id(row)).map(|product_id| {
-            let id = app.id.clone();
-            let busy = self.home.product_syncs.contains(&(id.clone(), product_id.clone()));
-            Button::new(SharedString::from(format!("card-product-refresh-{}", id.as_str())))
-                .ghost().small().icon(FunctionIcon::Refresh)
+        let refresh = preview
+            .and_then(|row| renderer.preview_refresh_id(row))
+            .map(|product_id| {
+                let id = app.id.clone();
+                let busy = self
+                    .home
+                    .product_syncs
+                    .contains(&(id.clone(), product_id.clone()));
+                Button::new(SharedString::from(format!(
+                    "card-product-refresh-{}",
+                    id.as_str()
+                )))
+                .ghost()
+                .small()
+                .icon(FunctionIcon::Refresh)
+                .debug_selector({
+                    let id = app.id.clone();
+                    move || format!("card-product-refresh-{}", id.as_str())
+                })
                 .accessibility_label("刷新此商品")
-                .loading(busy).disabled(self.read_only || busy)
+                .loading(busy)
+                .disabled(self.read_only || busy)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.refresh_card_product(id.clone(), product_id.clone(), cx);
-                })).into_any_element()
-        });
+                }))
+                .into_any_element()
+            });
         let edit = app.id.clone();
         let favorite = app.id.clone();
         let menu_id = app.id.clone();
@@ -278,6 +343,201 @@ impl AddressBookApp {
                     }))
                 }
             });
+        let favorite_control =
+            Button::new(SharedString::from(format!("favorite-{}", app.id.as_str())))
+                .debug_selector({
+                    let id = app.id.clone();
+                    move || format!("favorite-{}", id.as_str())
+                })
+                .ghost()
+                .icon(IconName::Star)
+                .selected(app.favorite)
+                .disabled(self.read_only)
+                .tooltip(if app.favorite {
+                    "取消收藏"
+                } else {
+                    "收藏"
+                })
+                .accessibility_label(if app.favorite {
+                    "取消收藏"
+                } else {
+                    "收藏"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.change_app(favorite.clone(), |a| a.favorite = !a.favorite, cx)
+                }));
+        let menu_control = div()
+            .id(SharedString::from(format!(
+                "menu-container-{}",
+                app.id.as_str()
+            )))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(menu);
+        let source_control = div()
+            .flex_1()
+            .min_w_0()
+            .text_xs()
+            .text_color(theme::muted(cx))
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .id(SharedString::from(format!(
+                "app-backup-source-{}",
+                app.id.as_str()
+            )))
+            .tooltip({
+                let detail = sources.join("\n");
+                move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
+            })
+            .child(sources.first().cloned().unwrap_or_default());
+        let backup_info = if links.is_empty() {
+            None
+        } else {
+            let owner = cx.entity();
+            Some(
+                Popover::new(SharedString::from(format!(
+                    "backup-info-popover-{}",
+                    app.id.as_str()
+                )))
+                .trigger(
+                    Button::new(SharedString::from(format!(
+                        "app-backup-info-{}",
+                        app.id.as_str()
+                    )))
+                    .debug_selector({
+                        let id = app.id.clone();
+                        move || format!("app-backup-info-{}", id.as_str())
+                    })
+                    .ghost()
+                    .small()
+                    .icon(IconName::Info)
+                    .accessibility_label("手机备份详情"),
+                )
+                .content(move |_, window, cx| {
+                    owner.update(cx, |this, cx| {
+                        v_flex()
+                            .id("backup-info-scroll")
+                            .w(px((f32::from(window.viewport_size().width) - 48.).min(440.)))
+                            .max_h(px(
+                                (f32::from(window.viewport_size().height) - 64.).max(100.)
+                            ))
+                            .overflow_y_scroll()
+                            .child(this.render_backup_info(&backup_details, cx))
+                    })
+                })
+                .into_any_element(),
+            )
+        };
+        if self.view_mode == super::super::ViewMode::List {
+            let status = h_flex()
+                .gap_1()
+                .items_center()
+                .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
+                    row.child(self.render_execution_indicator(&app.id, cx))
+                })
+                .child(renderer.details(app, links.len(), expiry, cx));
+            let proxy = self.render_card_proxy(app, proxy_name, cx);
+            let identity = h_flex()
+                .min_w_0()
+                .gap_2()
+                .items_center()
+                .w(px((f32::from(width) * 0.27).clamp(140., 240.)))
+                .flex_shrink_0()
+                .child(self.virtual_app_avatar(app))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(renderer.display_title(app)),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::muted(cx))
+                                .child(div().text_ellipsis().whitespace_nowrap().child(name))
+                                .when_some(app.tags.first(), |row, tag| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(tag.clone()),
+                                    )
+                                }),
+                        )
+                        .child(source_control),
+                );
+            return h_flex()
+                .id(ElementId::from(format!("app-card-{}", app.id.as_str())))
+                .debug_selector({
+                    let id = app.id.clone();
+                    move || format!("app-list-row-{}", id.as_str())
+                })
+                .w(width)
+                .min_w_0()
+                .min_h(px(68.))
+                .gap_3()
+                .px_3()
+                .py_0p5()
+                .items_center()
+                .rounded(theme::radius_large(cx))
+                .bg(theme::card(cx))
+                .border_1()
+                .border_color(theme::line(cx))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_app_detail(detail_id.clone(), window, cx)
+                }))
+                .child(identity)
+                .child(
+                    div()
+                        .id(format!("list-product-{}", app.id.as_str()))
+                        .debug_selector({
+                            let id = app.id.clone();
+                            move || format!("list-product-{}", id.as_str())
+                        })
+                        .flex_1()
+                        .min_w_0()
+                        .child(renderer.list_preview(preview, refresh, cx)),
+                )
+                .child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .gap_0()
+                        .items_end()
+                        .id(format!("list-actions-{}", app.id.as_str()))
+                        .debug_selector({
+                            let id = app.id.clone();
+                            move || format!("list-actions-{}", id.as_str())
+                        })
+                        .child(
+                            h_flex()
+                                .gap_0()
+                                .items_center()
+                                .child(status)
+                                .child(favorite_control)
+                                .child(menu_control)
+                                .children(backup_info.map(|info| {
+                                    div()
+                                        .id(format!("list-backup-info-{}", app.id.as_str()))
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(info)
+                                })),
+                        )
+                        .child(proxy),
+                )
+                .into_any_element();
+        }
         let header = h_flex()
             .gap_3()
             .items_center()
@@ -300,7 +560,13 @@ impl AddressBookApp {
                             .items_center()
                             .text_xs()
                             .text_color(theme::muted(cx))
-                            .child(div().flex_shrink_0().max_w_full().text_ellipsis().child(name))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .max_w_full()
+                                    .text_ellipsis()
+                                    .child(name.clone()),
+                            )
                             .when_some(app.tags.first(), |row, tag| {
                                 row.child(
                                     div()
@@ -315,98 +581,59 @@ impl AddressBookApp {
                                 )
                             }),
                     ),
-            )
-            .child(
-                Button::new(SharedString::from(format!("favorite-{}", app.id.as_str())))
-                    .ghost()
-                    .icon(IconName::Star)
-                    .selected(app.favorite)
-                    .disabled(self.read_only)
-                    .tooltip(if app.favorite {
-                        "取消收藏"
-                    } else {
-                        "收藏"
-                    })
-                    .accessibility_label(if app.favorite {
-                        "取消收藏"
-                    } else {
-                        "收藏"
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.change_app(favorite.clone(), |a| a.favorite = !a.favorite, cx)
-                    })),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!(
-                        "menu-container-{}",
-                        app.id.as_str()
-                    )))
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(menu),
             );
-        let body =
-            v_flex()
-                .id(SharedString::from(format!(
-                    "app-card-body-{}",
-                    app.id.as_str()
-                )))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.open_app_detail(detail_id.clone(), window, cx);
-                }))
-                .flex_1()
-                .p_3()
-                .gap_2()
-                .child(header)
-                .child(renderer.card_preview(preview, refresh, cx))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .min_w_0()
-                        .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
-                            row.child(self.render_execution_indicator(&app.id, cx))
-                        })
-                        .child(renderer.details(app, links.len(), expiry, cx))
-                        .child(div().flex_1())
-                        .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
-                            let tooltip = proxy_name
-                                .as_ref()
-                                .map(|name| format!("关联代理：{name}；在账号配置中修改"))
-                                .unwrap_or_else(|| "未关联代理；请在账号配置中选择".into());
-                            row.child(
-                                h_flex()
-                                    .id(SharedString::from(format!(
-                                        "card-proxy-{}",
-                                        app.id.as_str()
-                                    )))
-                                    .gap_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(theme::muted(cx))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tooltip.clone()).build(window, cx)
-                                    })
-                                    .child(Icon::new(IconName::Network))
-                                    .child(
-                                        div()
-                                            .text_ellipsis()
-                                            .child(proxy_name.unwrap_or_else(|| "—".into())),
-                                    ),
-                            )
-                        }),
-                )
-                .when(!app.note.is_empty(), |body| {
-                    body.child(
-                        div()
-                            .text_xs()
-                            .text_ellipsis()
-                            .text_color(theme::muted(cx))
-                            .child(app.note.clone()),
-                    )
-                });
+        let header = header.child(favorite_control).child(menu_control);
+        let body = v_flex()
+            .id(SharedString::from(format!(
+                "app-card-body-{}",
+                app.id.as_str()
+            )))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_app_detail(detail_id.clone(), window, cx);
+            }))
+            .flex_1()
+            .p_3()
+            .gap_2()
+            .child(header)
+            .child(renderer.card_preview(preview, refresh, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
+                        row.child(self.render_execution_indicator(&app.id, cx))
+                    })
+                    .child(renderer.details(app, links.len(), expiry, cx))
+                    .child(div().flex_1())
+                    .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
+                        let tooltip = proxy_name
+                            .as_ref()
+                            .map(|name| format!("关联代理：{name}；在账号配置中修改"))
+                            .unwrap_or_else(|| "未关联代理；请在账号配置中选择".into());
+                        row.child(
+                            h_flex()
+                                .id(SharedString::from(format!(
+                                    "card-proxy-{}",
+                                    app.id.as_str()
+                                )))
+                                .gap_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme::muted(cx))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip.clone()).build(window, cx)
+                                })
+                                .child(Icon::new(IconName::Network))
+                                .child(
+                                    div()
+                                        .text_ellipsis()
+                                        .child(proxy_name.unwrap_or_else(|| "—".into())),
+                                ),
+                        )
+                    }),
+            );
         let footer = h_flex()
             .px_3()
             .py_0p5()
@@ -414,39 +641,8 @@ impl AddressBookApp {
             .border_t_1()
             .border_color(theme::line(cx))
             .items_center()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(theme::muted(cx))
-                    .text_ellipsis()
-                    .id(SharedString::from(format!(
-                        "app-backup-source-{}",
-                        app.id.as_str()
-                    )))
-                    .tooltip({
-                        let detail = sources.join("\n");
-                        move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
-                    })
-                    .child(sources.first().cloned().unwrap_or_default()),
-            )
-            .when(!links.is_empty(), |footer| {
-                let owner=cx.entity();
-                footer.child(
-                    Popover::new(SharedString::from(format!("backup-info-popover-{}",app.id.as_str())))
-                        .trigger(Button::new(SharedString::from(format!("app-backup-info-{}",app.id.as_str())))
-                            .debug_selector({let id=app.id.clone(); move ||format!("app-backup-info-{}",id.as_str())})
-                            .ghost().small().icon(IconName::Info).accessibility_label("手机备份详情"))
-                        .content(move |_,window,cx| owner.update(cx,|this,cx| {
-                            v_flex().id("backup-info-scroll")
-                                .w(px((f32::from(window.viewport_size().width)-48.).min(440.)))
-                                .max_h(px((f32::from(window.viewport_size().height)-64.).max(100.)))
-                                .overflow_y_scroll()
-                                .child(this.render_backup_info(&backup_details,cx))
-                        })),
-                )
-            });
+            .child(source_control)
+            .children(backup_info);
         v_flex()
             .id(ElementId::from(format!("app-card-{}", app.id.as_str())))
             .w(width)
@@ -458,6 +654,33 @@ impl AddressBookApp {
             .overflow_hidden()
             .child(body)
             .child(footer)
+            .into_any_element()
+    }
+    fn render_card_proxy(&self, app: &AppInstance, name: Option<String>, cx: &App) -> AnyElement {
+        if rv_business::strategy(&app.bundle_id).is_none() {
+            return div().into_any_element();
+        }
+        let tooltip = name
+            .as_ref()
+            .map(|name| format!("关联代理：{name}；在账号配置中修改"))
+            .unwrap_or_else(|| "未关联代理；请在账号配置中选择".into());
+        h_flex()
+            .id(format!("card-proxy-{}", app.id.as_str()))
+            .gap_1()
+            .items_center()
+            .min_w_0()
+            .max_w(px(180.))
+            .text_xs()
+            .text_color(theme::muted(cx))
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .child(Icon::new(IconName::Network))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(name.unwrap_or_else(|| "—".into())),
+            )
             .into_any_element()
     }
 }

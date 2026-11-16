@@ -1,9 +1,15 @@
 //! Unified host chat: account-scoped storage and Bundle protocol strategies.
 mod customers;
 pub mod images;
+mod identity;
+mod offers;
+pub mod offer_rules;
+pub mod shipping;
+pub use offers::{OfferMutation, OfferSubmission, apply_offer, normalize_offer_amount};
 mod models;
 pub(crate) mod notice;
 mod queue;
+mod reads;
 mod repository;
 mod service;
 pub mod sync;
@@ -11,11 +17,12 @@ pub mod sync;
 mod tests;
 pub mod translation;
 mod vinted;
+pub use vinted::{OfferAction, OfferDetails, OfferState, offer_details};
 pub(crate) mod workflow;
 pub use customers::set_customer_language;
 pub use models::*;
 pub use queue::{cancel_queued, queue_message, request_read, request_sync};
-pub use repository::{accounts, conversations, dismiss_pending, draft, save_draft, thread};
+pub use repository::{accounts, accounts_for_apps, conversations, conversations_for_apps, dismiss_pending, draft, save_draft, thread};
 use rv_core::workspace::AppInstance;
 use serde_json::Value;
 pub use service::Action;
@@ -68,6 +75,9 @@ pub trait ChatStrategy: Send + Sync {
     }
     fn reply_image(&self, _id: &str, _reference: &str) -> Result<ChatRequest, String> {
         Err("此 App 不支持发送图片".into())
+    }
+    fn reply_image_with_text(&self, id: &str, reference: &str, text: &str) -> Result<ChatRequest,String> {
+        if text.is_empty() { self.reply_image(id,reference) } else { Err("此 App 不支持图片附带文字".into()) }
     }
     fn sent_message_id(&self, _conversation: &str, _reply: &Value) -> Option<String> {
         None

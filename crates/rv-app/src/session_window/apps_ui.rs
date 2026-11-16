@@ -322,24 +322,23 @@ fn app_action_button(
 
 impl SessionView {
     pub(super) fn apply_app_event(&mut self, event: AppEvent, cx: &mut Context<Self>) {
-        if self.touch_gesture_event(&event) {
-            cx.notify();
-            return;
-        }
         match event {
             AppEvent::Profile(profile) => {
                 let owner = cx.entity().entity_id();
                 if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
-                    let saved = book.update(cx, |book, cx| {
+                    let view = cx.entity().downgrade();
+                    book.update(cx, |book, cx| {
                         book.import_app_profile(
                             &profile.app_id,
                             &profile.state,
                             self.req.connection_id,
                             owner,
+                            move |saved, progress, cx| {
+                                let _ = view.update(cx, |view, cx| view.backup_profile_result(saved, None, progress, cx));
+                            },
                             cx,
                         )
                     });
-                    self.backup_profile_result(saved, None, cx);
                 }
             }
             AppEvent::DeviceInfo(info) => {
@@ -450,21 +449,21 @@ impl SessionView {
                     let owner = cx.entity().entity_id();
                     if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                         book.update(cx, |book, cx| {
-                            book.rv_takeover_finished(app_id, owner, true, cx)
+                            book.rv_takeover_finished(app_id, owner, None, cx)
                         });
                     }
-                    self.rv_takeover_result(true, cx);
+                    self.rv_takeover_result(None, cx);
                     return;
                 }
 
-                if let AppCommand::HandoffBackup { app_id, .. } = &command {
+                if let AppCommand::HandoffBackup { app_id, activate, .. } = &command {
                     let owner = cx.entity().entity_id();
                     if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                         book.update(cx, |book, cx| {
-                            book.phone_handoff_finished(app_id, owner, true, cx)
+                            book.phone_handoff_finished(app_id, owner, *activate, None, cx)
                         });
                     }
-                    self.phone_handoff_result(true, cx);
+                    self.phone_handoff_result(*activate, None, cx);
                     return;
                 }
                 if let AppCommand::WriteClipboard { token, .. } = &command {
@@ -489,31 +488,34 @@ impl SessionView {
                     let owner = cx.entity().entity_id();
                     if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                         book.update(cx, |book, cx| {
-                            book.rv_takeover_finished(app_id, owner, false, cx)
+                            book.rv_takeover_finished(app_id, owner, Some(&message), cx)
                         });
                     }
-                    self.rv_takeover_result(false, cx);
+                    self.rv_takeover_result(Some(&message), cx);
                     return;
                 }
 
-                if let AppCommand::HandoffBackup { app_id, .. } = &command {
+                if let AppCommand::HandoffBackup { app_id, activate, .. } = &command {
                     tracing::error!(app_id=app_id.as_str(),error=%message,"Phone backup handoff failed");
                     let owner = cx.entity().entity_id();
                     if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                         book.update(cx, |book, cx| {
-                            book.phone_handoff_finished(app_id, owner, false, cx)
+                            book.phone_handoff_finished(app_id, owner, *activate, Some(&message), cx)
                         });
                     }
-                    self.phone_handoff_result(false, cx);
+                    self.phone_handoff_result(*activate, Some(&message), cx);
                     return;
                 }
                 if let AppCommand::ReadProfile { app_id, bundle, .. } = &command {
                     tracing::error!(app_id=app_id.as_str(),bundle_id=%bundle,error=%message,"Shadow state import failed");
                     let owner = cx.entity().entity_id();
-                    if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
-                        book.update(cx, |book, cx| book.backup_sync_failed(app_id, owner, &message, cx));
-                    }
-                    self.backup_profile_result(false, Some(&message), cx);
+                    let progress = self.address_book.as_ref().and_then(WeakEntity::upgrade).and_then(|book| {
+                        book.update(cx, |book, cx| {
+                            book.backup_sync_failed(app_id, owner, &message, cx);
+                            None
+                        })
+                    });
+                    self.backup_profile_result(false, Some(&message), progress, cx);
                 }
                 if let AppCommand::Karing(request) = &command {
                     self.karing_failure(request.id, message, cx);
@@ -1031,7 +1033,7 @@ impl SessionView {
                     }),
             )
             .when_some(self.apps.error.clone(), |el, error| {
-                el.child(div().text_xs().text_color(theme::danger(cx)).child(error))
+                el.child(gpui_component::alert::Alert::error("apps-list-error", error))
             })
             .when_some(message, |el, message| {
                 el.child(

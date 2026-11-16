@@ -19,9 +19,7 @@ impl AddressBookApp {
                         .debug_selector(|| "management-feedback".into())
                         .w_full()
                         .mb_2()
-                        .text_xs()
-                        .text_color(theme::danger(cx))
-                        .child(error.clone()),
+                        .child(gpui_component::alert::Alert::error("connection-error", error.clone())),
                 )
             })
             .child(field(
@@ -46,7 +44,7 @@ impl AddressBookApp {
             .child(field("用户名", Input::new(&self.username_input), cx))
             .child(field("密码", Input::new(&self.password_input), cx))
             .when(self.editing.is_some() && self.remember_password, |this| {
-                this.child(div().child(crate::typography::caption("留空则保留已保存的密码。", cx)))
+                this.child(gpui_component::alert::Alert::info("saved-password-info", "留空则保留已保存的密码。"))
             })
             .child(field("标签", Input::new(&self.labels_input), cx))
             .child(connection_options(self, cx))

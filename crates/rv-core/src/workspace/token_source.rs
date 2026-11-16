@@ -58,9 +58,13 @@ impl WorkspaceStore {
     }
     pub fn set_token_source(&mut self, id: &AppId, source: TokenSource) -> Result<(), StoreError> {
         self.load(id)?;
+        let changes=self.changes.clone();
         self.business_transaction(|db| {
             match source {
-                TokenSource::Rv => { db.execute("DELETE FROM app_token_sources WHERE app_id=?1", [id.as_str()])?; }
+                TokenSource::Rv => {
+                    changes.deleting_app_rows(db,"app_token_sources",id.as_str())?;
+                    db.execute("DELETE FROM app_token_sources WHERE app_id=?1", [id.as_str()])?;
+                }
                 TokenSource::Phone(Some(device)) => {
                     db.execute("INSERT INTO app_token_sources VALUES(?1,?2) ON CONFLICT(app_id) DO UPDATE SET device_id=excluded.device_id", params![id.as_str(), device.to_string()])?;
                 }

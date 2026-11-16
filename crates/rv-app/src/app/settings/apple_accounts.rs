@@ -13,6 +13,7 @@ pub(super) struct AppleAccountsView {
     query: Entity<InputState>,
     table: Entity<TableState<AppleAccountsTable>>,
     error: Option<String>,
+    sequence: u64,
 }
 pub(super) struct AppleAccountsTable {
     rows: Vec<AppleAccount>,
@@ -57,6 +58,7 @@ impl AppleAccountsView {
             query,
             table,
             error: None,
+            sequence: 0,
         }
     }
 }
@@ -156,17 +158,27 @@ impl AddressBookApp {
     pub(super) fn load_apple_accounts(&mut self, cx: &mut Context<Self>) {
         let view = &mut self.settings.apple_accounts;
         let query = view.query.read(cx).value().to_string();
-        let result =
-            WorkspaceStore::open(self.book.paths()).and_then(|s| s.query_apple_accounts(&query));
-        view.error = result.as_ref().err().map(|e| e.to_string());
-        view.table.update(cx, |table, cx| {
-            table.delegate_mut().rows = result.unwrap_or_default();
-            table.clear_selection(cx);
-            table.scroll_to_row(0, cx);
-            table.refresh(cx);
-            cx.notify();
-        });
-        cx.notify();
+        view.sequence += 1;
+        let sequence = view.sequence;
+        let paths = self.book.paths().clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                WorkspaceStore::open(&paths).and_then(|s|s.query_apple_accounts(&query))
+            }).await;
+            let _ = this.update(cx, |this,cx| {
+                let view = &mut this.settings.apple_accounts;
+                if view.sequence != sequence { return; }
+                view.error = result.as_ref().err().map(|e|e.to_string());
+                view.table.update(cx, |table,cx| {
+                    table.delegate_mut().rows = result.unwrap_or_default();
+                    table.clear_selection(cx);
+                    table.scroll_to_row(0,cx);
+                    table.refresh(cx);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        }).detach();
     }
     pub(super) fn render_apple_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.settings.apple_accounts;

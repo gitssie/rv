@@ -78,6 +78,35 @@ fn button(text: &str) -> Option<ButtonPoint> {
                 .iter()
                 .filter(|b| b.y + b.h + 2. * left.h.max(right.h) < left.y.min(right.y))
                 .collect();
+            // Anchor the paragraph to the requester, excluding desktop labels
+            // visible behind the translucent dialog. Their rows are not buttons.
+            let anchors: Vec<_> = header
+                .iter()
+                .copied()
+                .filter(|b| {
+                    let normalized: String = b
+                        .text
+                        .to_lowercase()
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '\u{ad}'))
+                        .collect();
+                    normalized.contains("trollvnc")
+                })
+                .collect();
+            if anchors.len() != 1 {
+                continue;
+            }
+            let anchor = anchors[0];
+            let header: Vec<_> = header
+                .into_iter()
+                .filter(|b| {
+                    let center = b.x + b.w / 2.;
+                    center >= anchor.x
+                        && center <= anchor.x + anchor.w
+                        && b.y >= anchor.y - 3. * anchor.h
+                        && b.y <= anchor.y + 6. * anchor.h
+                })
+                .collect();
             let text = header
                 .iter()
                 .map(|b| b.text)
@@ -107,7 +136,7 @@ fn button(text: &str) -> Option<ButtonPoint> {
                 .map(|b| b.x + b.w)
                 .fold(f64::NEG_INFINITY, f64::max);
             let center = (min_x + max_x) / 2.;
-            if lx < center && center < rx {
+            if min_x <= lx && lx < center && center < rx && rx <= max_x {
                 candidates.push(ButtonPoint { x: rx, y: ry });
             }
         }
@@ -323,6 +352,12 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_french_prompt_with_springboard_background() {
+        let text = r#"09:25,,116,,57,,150,,40;;@,,940,,60,,56,,32;;y,,1016,,335,,28,,32;;Météo,,122,,431,,115,,30;;Référence,,353,,431,,188,,31;;Contacts,,640,,432,,157,,29;;Traduire,,912,,431,,149,,30;;Fichiers,,107,,724,,145,,32;;Raccourcis,,347,,724,,216,,27;;Utilitaires,,629,,724,,176,,27;;Sileo,,944,,726,,88,,30;;Autoriser « trollvncser-,,305,,817,,558,,45;;ver.b0abb8ec.unsigned » à,,245,,884,,662,,49;;E,,985,,863,,79,,61;;supprimer cette photo ?,,294,,948,,576,,56;;Troll$,,95,,1018,,93,,32;;HE A5,,984,,1015,,80,,38;;Shal,,108,,1313,,73,,30;;RR=,,985,,1309,,88,,37;;Refuser,,287,,1732,,192,,42;;Supprimer,,655,,1733,,266,,49;;Q Recherche,,473,,2080,,233,,31;;•J,,566,,2260,,531,,172"#;
+        assert_eq!(button(text), Some(ButtonPoint { x: 788., y: 1757.5 }));
+    }
+
+    #[test]
     fn screenshot_geometry_is_relative_and_does_not_depend_on_button_labels() {
         // Vision revision 2 output from the user's French screenshot.
         let text = "Autoriser « trollvncser-,,33,,5,,157,,11;;ver.bOabb8ec.unsigned » à,,17,,23,,185,,13;;supprimer cette photo ?,,29,,41,,163,,15;;Refuser,,29,,260,,51,,14;;Supprimer,,131,,260,,73,,15";
@@ -351,6 +386,19 @@ mod tests {
         assert_eq!(button(&shifted), Some(ButtonPoint { x: 415., y: 655. }));
         assert_eq!(
             button(&text.replace("supprimer cette photo ?", "accéder à cette photo ?")),
+            None
+        );
+    }
+
+    #[test]
+    fn real_prompt_ignores_background_app_labels() {
+        let text = "09:26,,116,,57,,150,,40;;@,,940,,60,,56,,32;;y,,1016,,335,,28,,32;;Météo,,122,,431,,115,,30;;Référence,,353,,431,,188,,31;;Contacts,,640,,432,,157,,29;;Traduire,,912,,431,,149,,30;;Fichiers,,107,,724,,145,,32;;Raccourcis,,347,,724,,216,,27;;Utilitaires,,629,,724,,176,,27;;Sileo,,944,,726,,88,,30;;Autoriser « trollvncser-,,305,,817,,558,,45;;ver.b0abb8ec.unsigned » à,,245,,884,,662,,49;;E,,985,,863,,79,,61;;supprimer cette photo ?,,294,,948,,576,,56;;Troll$,,95,,1018,,93,,32;;HE A5,,984,,1015,,80,,38;;Shal,,108,,1313,,73,,30;;RR=,,985,,1309,,88,,37;;Refuser,,287,,1732,,192,,42;;Supprimer,,655,,1733,,266,,49;;Q Recherche,,473,,2080,,233,,31;;•J,,566,,2260,,531,,172";
+        assert_eq!(button(text), Some(ButtonPoint { x: 788., y: 1757.5 }));
+        assert_eq!(
+            button(&text.replace(
+                "Refuser,,287,,1732,,192,,42;;Supprimer,,655,,1733,,266,,49",
+                ""
+            )),
             None
         );
     }

@@ -1,4 +1,7 @@
 //! Interactive avatar uploads and scheduled compatibility share the shop HTTP pipeline.
+mod dicebear;
+pub use dicebear::{AvatarGender, generate};
+
 use crate::*;
 use image::{GenericImageView, ImageDecoder, codecs::jpeg::JpegEncoder, imageops::FilterType};
 use rusqlite::params;

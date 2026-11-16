@@ -66,6 +66,8 @@ pub enum AppFilter {
     Favorites,
     Recent,
     Archived,
+    Rv,
+    Phone,
 }
 #[derive(Default)]
 pub struct AppQuery<'a> {
@@ -76,6 +78,7 @@ pub struct AppQuery<'a> {
 }
 #[derive(Debug, Default)]
 pub struct SyncResult {
+    pub changed: bool,
     pub created: usize,
     pub linked: usize,
     pub missing_idfv: usize,

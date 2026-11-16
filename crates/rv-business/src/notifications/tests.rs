@@ -176,3 +176,26 @@ fn unknown_notice_types_stay_readable_and_partial_batch_rolls_back() {
         .unwrap();
     assert_eq!(list(&paths).unwrap().len(), 1);
 }
+
+#[test]
+fn detail_does_not_repeat_body_derived_title_or_identical_note() {
+    let app=AppId::from_idfv("C9EB7804-2062-4519-AC8D-6F68972574F3").unwrap();
+    let n=parse(&app,&json!({"id":"notice","body":"✅ Ton annonce n’est plus masquée ","note":"✅ Ton annonce n’est plus masquée"})).unwrap();
+    assert_eq!(n.title,"✅ Ton annonce n’est plus masquée");
+    assert!(n.detail_body().is_none());assert!(n.detail_note().is_none());
+    assert_eq!(n.copy_text(),"✅ Ton annonce n’est plus masquée");
+    let n=parse(&app,&json!({"id":"notice","title":"Title","body":"Different body\nWith another line","note":"Extra details"})).unwrap();
+    assert_eq!(n.detail_body(),Some("Different body\nWith another line"));assert_eq!(n.detail_note(),Some("Extra details"));
+    assert_eq!(n.copy_text(),"Title\nDifferent body\nWith another line\nExtra details");
+}
+
+#[test]
+fn body_only_long_and_multiline_notices_are_shown_and_copied_once() {
+    let app=AppId::from_idfv("C9EB7804-2062-4519-AC8D-6F68972574F3").unwrap();
+    for body in ["First line\nSecond line".to_owned(), "Long notification content ".repeat(8)] {
+        let n=parse(&app,&json!({"id":"body-only","body":body})).unwrap();
+        assert_eq!(n.detail_title(),n.body);
+        assert!(n.detail_body().is_none());
+        assert_eq!(n.copy_text(),n.body);
+    }
+}

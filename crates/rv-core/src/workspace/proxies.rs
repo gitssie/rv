@@ -157,7 +157,8 @@ impl WorkspaceStore {
         proxy: Option<&str>,
         login: Option<&super::AppLoginCredentials>,
     ) -> Result<super::AppInstance, StoreError> {
-        self.db.execute_batch("SAVEPOINT edit_app_proxy")?;
+        let own_transaction = self.db.is_autocommit();
+        self.db.execute_batch(if own_transaction { "BEGIN IMMEDIATE" } else { "SAVEPOINT edit_app_proxy" })?;
         let checkpoint = self.changes.checkpoint();
         let result = (|| {
             let saved = self.save(app)?;
@@ -175,13 +176,13 @@ impl WorkspaceStore {
         })();
         match result {
             Ok(saved) => {
-                self.db.execute_batch("RELEASE edit_app_proxy")?;
+                self.db.execute_batch(if own_transaction { "COMMIT" } else { "RELEASE edit_app_proxy" })?;
                 self.publish_changes();
                 Ok(saved)
             }
             Err(error) => {
                 self.db
-                    .execute_batch("ROLLBACK TO edit_app_proxy; RELEASE edit_app_proxy")?;
+                    .execute_batch(if own_transaction { "ROLLBACK" } else { "ROLLBACK TO edit_app_proxy; RELEASE edit_app_proxy" })?;
                 self.changes.restore(checkpoint);
                 Err(error)
             }
@@ -309,6 +310,10 @@ impl WorkspaceStore {
             )
             .optional()?)
     }
+    /// Presentation only: do not decrypt every saved proxy for a card refresh.
+    pub fn proxy_name_for_app(&self, id: &AppId) -> Result<Option<String>, StoreError> {
+        Ok(self.db.query_row("SELECT p.name FROM app_proxy_bindings b JOIN socks_proxies p ON p.id=b.proxy_id WHERE b.app_id=?1", [id.as_str()], |r| r.get(0)).optional()?)
+    }
     pub fn proxy_for_app(&self, id: &AppId) -> Result<Option<SocksProxy>, StoreError> {
         let Some(binding) = self.proxy_binding(id)? else {
             return Ok(None);
@@ -324,6 +329,7 @@ impl WorkspaceStore {
         if let Some(proxy) = proxy {
             self.db.execute("INSERT INTO app_proxy_bindings VALUES(?1,?2) ON CONFLICT(app_id) DO UPDATE SET proxy_id=excluded.proxy_id",params![id.as_str(),proxy])?;
         } else {
+            self.changes.deleting_app_rows(&self.db,"app_proxy_bindings",id.as_str())?;
             self.db.execute(
                 "DELETE FROM app_proxy_bindings WHERE app_id=?1",
                 [id.as_str()],

@@ -31,6 +31,7 @@ pub struct StorePaths {
     pub database: PathBuf,
     /// Derived preview cache, not configuration or credentials.
     pub thumbs: PathBuf,
+    pub(crate) connections: std::sync::Arc<crate::database::ConnectionPool>,
 }
 impl StorePaths {
     pub fn default_dir() -> Result<Self, StoreError> {
@@ -58,6 +59,7 @@ impl StorePaths {
     }
     pub fn in_dir(root: PathBuf) -> Self {
         Self {
+            connections: crate::database::ConnectionPool::for_path(&root.join("rv.sqlite3")),
             database: root.join("rv.sqlite3"),
             thumbs: root.join("thumbs"),
             root,
@@ -84,7 +86,7 @@ impl AddressBook {
     /// Load strictly: any unreadable file is an error.
     pub fn load(paths: StorePaths) -> Result<Self, StoreError> {
         paths.ensure()?;
-        let db = crate::database::open(&paths.database)?;
+        let db = paths.connections.checkout(&paths.database)?;
         let connections = devices::load(&db)?;
         let prefs = devices::load_prefs(&db)?;
         Ok(Self {
@@ -130,7 +132,7 @@ impl AddressBook {
         if !self.connections.iter().any(|c| c.id == id) {
             return Err(StoreError::UnknownConnection);
         }
-        let mut db = crate::database::open(&self.paths.database)?;
+        let mut db = self.paths.connections.checkout(&self.paths.database)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM credentials WHERE id=?1", [id.to_string()])?;
         tx.execute("DELETE FROM devices WHERE id=?1", [id.to_string()])?;
@@ -188,7 +190,7 @@ impl AddressBook {
 
     pub fn save(&self) -> Result<(), StoreError> {
         self.paths.ensure()?;
-        let mut db = crate::database::open(&self.paths.database)?;
+        let mut db = self.paths.connections.checkout(&self.paths.database)?;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         devices::save(&tx, &self.connections)?;
         devices::save_prefs(&tx, &self.prefs)?;

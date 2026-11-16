@@ -98,12 +98,26 @@ impl WorkspaceStore {
         super::execution::require_rv_execution(&self.db, id.as_str())?;
         self.import_app_state_inner(id, source, state, true)
     }
+    pub fn import_app_state_if_current(
+        &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), StoreError> {
+        self.import_app_state_inner_checked(id, source, state, true, false, &is_current)
+    }
+    pub fn import_missing_app_state_if_current(
+        &mut self,id:&AppId,source:Option<ConnectionId>,state:&ShadowAppState,is_current:impl Fn()->bool,
+    )->Result<(),StoreError> {
+        self.import_app_state_inner_checked(id,source,state,true,true,&is_current)
+    }
     pub(super) fn import_app_state_inner(
-        &mut self,
-        id: &AppId,
-        source: Option<ConnectionId>,
-        state: &ShadowAppState,
+        &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
         preserve_host_credentials: bool,
+    ) -> Result<(), StoreError> {
+        self.import_app_state_inner_checked(id, source, state, preserve_host_credentials, false, &||true)
+    }
+    fn import_app_state_inner_checked(
+        &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
+        preserve_host_credentials: bool, only_missing: bool, is_current: &impl Fn() -> bool,
     ) -> Result<(), StoreError> {
         let mut app = self.load(id)?;
         let manifest = parse(&state.manifest)?;
@@ -119,22 +133,37 @@ impl WorkspaceStore {
         };
         let mut state = state.clone();
         let mut auth = state.request_auth()?;
-        self.db.execute_batch("SAVEPOINT import_app_state")?;
+        let own_transaction = self.db.is_autocommit();
+        self.db.execute_batch(if own_transaction { "BEGIN IMMEDIATE" } else { "SAVEPOINT import_app_state" })?;
         let checkpoint = self.changes.checkpoint();
         let outcome = (|| {
+            if !is_current() { return Err(StoreError::Conflict); }
+            if only_missing && !self.needs_backup_state(id)? {
+                return Err(invalid("本地备份 state 已完整或账号已归档，无需重复导入"));
+            }
+            // Reload under the writer reservation, not from an earlier snapshot.
+            app = self.load(id)?;
+            if preserve_host_credentials && !only_missing { super::execution::require_rv_execution(&self.db, id.as_str())?; }
             let existing_auth = self.auth(id)?;
-            // Phone backup ownership is the source of refresh responsibility.
-            // Local-only imports have no observed phone owner to reconcile.
-            if let Some(device) = source {
+            // Filling a missing state does not reset partial local settings.
+            // A wholly new entry initializes responsibility from the manifest.
+            let keep_local_source = only_missing && (existing_auth.is_some() || self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM app_token_sources WHERE app_id=?1 UNION ALL SELECT 1 FROM app_execution WHERE app_id=?1 UNION ALL SELECT 1 FROM tasks WHERE app_id=?1)",
+                [id.as_str()], |r|r.get::<_,bool>(0))?);
+            if let Some(device) = source.filter(|_|!keep_local_source) {
                 if backup_owner == "rv" {
+                    self.changes.deleting_app_rows(&self.db,"app_token_sources",id.as_str())?;
                     self.db.execute("DELETE FROM app_token_sources WHERE app_id=?1", [id.as_str()])?;
                 } else {
                     self.db.execute("INSERT INTO app_token_sources(app_id,device_id) VALUES(?1,?2) ON CONFLICT(app_id) DO UPDATE SET device_id=excluded.device_id",params![id.as_str(),device.to_string()])?;
                 }
             }
             if let Some(existing) = existing_auth.filter(|_| preserve_host_credentials) {
-                // Downloading a historical snapshot cannot revert host-rotated credentials.
-                if existing.access_token != auth.access_token
+                // Completing missing state preserves existing credentials and headers.
+                if only_missing {
+                    auth=existing;
+                    context::patch_credentials(&mut state,&auth)?;
+                } else if existing.access_token != auth.access_token
                     || existing.refresh_token != auth.refresh_token
                 {
                     auth.access_token = existing.access_token;
@@ -156,16 +185,17 @@ impl WorkspaceStore {
             metadata["profile"] = context::profile_metadata(&auth);
             app.metadata = metadata.to_string();
             self.save(&app)?;
+            if !is_current() { return Err(StoreError::Conflict); }
             Ok(())
         })();
         match outcome {
             Ok(()) => {
-                self.db.execute_batch("RELEASE import_app_state")?;
+                self.db.execute_batch(if own_transaction { "COMMIT" } else { "RELEASE import_app_state" })?;
                 self.publish_changes();
             }
             Err(error) => {
                 self.db
-                    .execute_batch("ROLLBACK TO import_app_state; RELEASE import_app_state")?;
+                    .execute_batch(if own_transaction { "ROLLBACK" } else { "ROLLBACK TO import_app_state; RELEASE import_app_state" })?;
                 self.changes.restore(checkpoint);
                 return Err(error);
             }
@@ -217,17 +247,8 @@ impl WorkspaceStore {
         let mut state = self
             .app_state(id)?
             .ok_or_else(|| invalid("尚未下载此 App 的 state"))?;
-        let manifest = parse(&state.manifest)?;
-        let entries = at(at(&manifest, "stateArchiveInfo")?, "entries")?
-            .as_array()
-            .ok_or_else(|| invalid("state 清单无效"))?;
-        let changed = NAMES.iter().enumerate().any(|(i, name)| {
-            entries
-                .iter()
-                .find(|e| text(e, "path") == Some(*name))
-                .and_then(|e| text(e, "sha256"))
-                != Some(state_sha256(&state.payloads[i]).as_str())
-        });
+        let changed =
+            unpack(&state.manifest, &state.archive, id, &app.bundle_id)? != state.payloads;
         if changed {
             (state.manifest, state.archive) = repack(&state.manifest, &state.payloads)?;
             self.db.execute("UPDATE app_states SET manifest_blob=?2,archive_blob=?3,archive_sha256=?4,archive_size=?5 WHERE app_id=?1",params![id.as_str(),seal(id,&app.bundle_id,"manifest",&state.manifest)?,seal(id,&app.bundle_id,"archive",&state.archive)?,state_sha256(&state.archive),state.archive.len() as i64])?;

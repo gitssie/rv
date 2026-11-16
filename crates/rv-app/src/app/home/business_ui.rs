@@ -3,10 +3,11 @@ use super::*;
 use crate::{assets::FunctionIcon, theme};
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
-    Disableable, Icon,
+    Disableable, Icon, IconName,
     badge::Badge,
     button::{Button, ButtonVariants},
     h_flex,
+    menu::{DropdownMenu, PopupMenuItem},
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -154,28 +155,13 @@ impl AddressBookApp {
                         .is_none_or(|id| editing.as_ref().is_some_and(|app| app.as_str() == id))
             })
         };
-        if has(&[Apps, Credentials, Execution, Products]) {
-            self.reload_home(cx);
-        }
-        // Task changes only update the cached indicator, without reloading the card grid.
-        if has(&[Tasks]) {
-            match WorkspaceStore::open(self.book.paths()) {
-                Ok(store) => {
-                    for (id, context) in &mut self.home.card_context {
-                        if !changes.iter().any(|change| change.domain == Tasks
-                            && change.app_id.as_deref().is_none_or(|app| app == id.as_str())) {
-                            continue;
-                        }
-                        match store.configured_tasks(id) {
-                            Ok(tasks) => context.keepalive_enabled = tasks.iter()
-                                .any(|task| task.kind == "refresh" && task.enabled),
-                            Err(error) => tracing::warn!(%error, "Could not update keepalive indicator"),
-                        }
-                    }
-                    cx.notify();
-                }
-                Err(error) => tracing::warn!(%error, "Could not load keepalive indicators"),
-            }
+        let home_domains = [Apps, Credentials, Execution, Products, Tasks];
+        let home_changes: Vec<_> = changes.iter().filter(|change|home_domains.contains(&change.domain)).collect();
+        if home_changes.iter().any(|change|change.app_id.is_none()) {
+            self.request_home_refresh(cx);
+        } else if !home_changes.is_empty() {
+            let ids = home_changes.iter().filter_map(|change|change.app_id.as_deref().and_then(|id|AppId::from_idfv(id).ok()));
+            self.refresh_home_rows(ids,has(&[Apps]),cx);
         }
         if shop_changed(&[Apps, Credentials, Execution]) {
             if let Some(id) = &editing {
@@ -187,7 +173,7 @@ impl AddressBookApp {
             has(&[Apps, Conversations]),
             has(&[Apps, Notifications]),
         ];
-        if scopes.iter().any(|v| *v) {
+        if self.chat.window.is_some() && scopes.iter().any(|v| *v) {
             self.reload_chat_data(scopes, false, cx);
         }
         if self.chat.window.is_some()
@@ -402,7 +388,7 @@ impl AddressBookApp {
             body.flex()
                 .items_center()
                 .justify_center()
-                .child(crate::typography::caption(error.clone(), cx))
+                .child(gpui_component::alert::Alert::error("shop-data-error", error.clone()))
         } else if view.loading {
             body.flex().items_center().justify_center().child(
                 div()
@@ -418,11 +404,40 @@ impl AddressBookApp {
         } else {
             body.overflow_y_scroll()
                 .children(view.page.rows.iter().map(|row| {
-                    div()
+                    h_flex()
+                        .items_start()
+                        .gap_2()
                         .py_2()
                         .border_b_1()
                         .border_color(theme::line(cx))
-                        .child(plugin.business_row(row, cx))
+                        .child(div().flex_1().min_w_0().child(plugin.business_row(row, cx)))
+                        .when(view.dataset == Some(Dataset::Products), |v| {
+                            v.child(
+                                Button::new(SharedString::from(format!("product-menu-{}", row.id)))
+                                    .ghost()
+                                    .icon(IconName::Ellipsis)
+                                    .accessibility_label("商品更多操作")
+                                    .tooltip("更多操作")
+                                    .disabled(self.read_only)
+                                    .dropdown_menu({
+                                        let owner = cx.entity();
+                                        let product = row.id.clone();
+                                        let target = self.home.editing.as_ref().map(|app| app.id.clone());
+                                        move |menu, _, _| {
+                                            let owner = owner.clone();
+                                            let product = product.clone();
+                                            let target = target.clone();
+                                            menu.item(PopupMenuItem::new("报价规则…").on_click(move |_, window, cx| {
+                                                owner.update(cx, |this, cx| {
+                                                    if this.home.editing.as_ref().map(|app| &app.id) == target.as_ref() {
+                                                        this.edit_offer_rule(Some(product.clone()), window, cx);
+                                                    }
+                                                });
+                                            }))
+                                        }
+                                    }),
+                            )
+                        })
                 }))
         };
         v_flex()

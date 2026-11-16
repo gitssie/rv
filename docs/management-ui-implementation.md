@@ -37,3 +37,16 @@
 - 独立执行 `cargo test -p rv-app --locked export_management_previews -- --ignored --test-threads=1`，通过原生文本排版与 Metal 渲染器导出下列实际 UI 图。棋盘格是测试缩略图，用于检查横竖比例，不是真实设备画面，也不使用用户连接簿。
 
 [深色网格](management-ui-implemented-dark.png) · [浅色网格](management-ui-implemented-light.png) · [800px 列表](management-ui-implemented-compact.png)
+
+
+## 卡片删除确认（2026-11-10）
+
+AlertDialog 保留删除确认，原生 Checkbox「同时删除手机备份」默认勾选。
+说明采用 Alert::warning，错误采用 Alert::error；执行时禁用选项与关闭。
+勾选时预检全部关联来源的已认证可写控制、忙状态与 Bundle/IDFV，再逐个调用
+现有 ZXTouch `/api/app-state/delete`（requester=rv）；不恢复环境、不停止 App。
+仅收到与所选 Bundle/backup_id 一致的原生完成结果后移出待删除队列，全部成功
+才删除本地账号、state、任务等投影。失败或断线保留本地卡片及剩余队列，显示
+原生错误／未知结果，不自动重复请求。断线或控制关闭会解除确认框等待状态。
+取消勾选仅删除本地，且不丢失部分失败后的剩余队列；若本地提交失败后重新勾选，
+仍继续该队列。内部 app-delete 不出现在手机功能菜单。

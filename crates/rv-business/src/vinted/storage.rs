@@ -116,8 +116,9 @@ pub fn read(
     search_text: &str,
     offset: usize,
 ) -> Result<BusinessPage, StoreError> {
-    schema(db)?;
     scoped(db, id)?;
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vinted_schema')", [], |r|r.get(0))?;
+    if !exists { return Ok(BusinessPage::default()); }
     let (table, search) = match dataset {
         Dataset::Products => ("vinted_products", "vinted_product_search"),
         Dataset::Orders => ("vinted_orders", "vinted_order_search"),
@@ -155,6 +156,15 @@ pub fn read(
     let mut output = Vec::new();
     while let Some(row) = rows.next()? {
         let payload: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        output.push(project_row(payload, row.get(1)?, dataset)?);
+    }
+    Ok(BusinessPage {
+        rows: output,
+        total: total as usize,
+    })
+}
+
+fn project_row(payload: Value, fetched_at: i64, dataset: Dataset) -> Result<BusinessRow, StoreError> {
         let record_id = external_id(
             &payload[if dataset == Dataset::Products {
                 "id"
@@ -198,17 +208,26 @@ pub fn read(
         } else {
             ""
         };
-        output.push(BusinessRow {
+        Ok(BusinessRow {
             id: record_id,
             title: text(&payload, "title").unwrap_or("未提供标题").into(),
             summary: format!("{amount} {currency} · {state}{direction}"),
             visual: crate::presentation::vinted(&payload, dataset),
             payload,
-            fetched_at: row.get(1)?,
-        });
+            fetched_at,
+        })
+}
+
+pub(super) fn previews(db: &Connection, ids: &[AppId]) -> Result<std::collections::HashMap<AppId, BusinessRow>, StoreError> {
+    let exists: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='vinted_products')", [], |r|r.get(0))?;
+    if !exists { return Ok(Default::default()); }
+    let mut stmt = db.prepare("SELECT wanted.value,p.payload,p.fetched_at FROM json_each(?1) wanted JOIN vinted_products p ON p.rowid=(SELECT rowid FROM vinted_products WHERE app_id=wanted.value AND json_extract(payload,'$._rv_deleted') IS NOT 1 ORDER BY fetched_at DESC,CAST(json_extract(payload,'$.id') AS INTEGER) DESC,rowid DESC LIMIT 1)")?;
+    let keys: Vec<_> = ids.iter().map(AppId::as_str).collect();
+    let mut rows = stmt.query([serde_json::to_string(&keys)?])?;
+    let mut output = std::collections::HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id = AppId::from_idfv(&row.get::<_,String>(0)?)?;
+        output.insert(id, project_row(serde_json::from_str(&row.get::<_,String>(1)?)?, row.get(2)?, Dataset::Products)?);
     }
-    Ok(BusinessPage {
-        rows: output,
-        total: total as usize,
-    })
+    Ok(output)
 }

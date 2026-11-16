@@ -78,7 +78,6 @@ enum Modal {
     DeleteConfirm { id: ConnectionId, name: String },
     App,
     AppDelete,
-    FirstProxy,
     Shop,
     PhoneControl(ConnectionId),
 }
@@ -293,60 +292,24 @@ impl AddressBookApp {
         if self.read_only {
             return false;
         }
-        match rv_core::workspace::WorkspaceStore::open(self.book.paths())
+        let changed=match rv_core::workspace::WorkspaceStore::open(self.book.paths())
             .and_then(|mut store| store.sync_backups(device, bundle, result))
         {
-            Ok(report) if report.missing_idfv > 0 => {
-                self.status =
-                    format!("{} 份备份未提供 IDFV，未生成卡片", report.missing_idfv).into()
+            Ok(report) => {
+                if report.missing_idfv>0 {
+                    self.status=format!("{} 份备份未提供 IDFV，未生成卡片",report.missing_idfv).into();
+                }
+                report.changed
             }
-            Ok(_) => {}
             Err(error) => {
                 tracing::error!(device_id = %device, bundle_id = bundle, error = %error,
                     "Phone backup sync to virtual Apps failed");
                 self.status = format!("备份同步失败：{error}").into();
                 return false;
             }
-        }
-        self.reload_home(cx);
-        true
-    }
-
-    /// Complete the import with a validated state before provisioning API tasks.
-    pub(crate) fn missing_backup_profiles(
-        &self,
-        bundle: &str,
-        result: &serde_json::Value,
-    ) -> Vec<rv_session::AppCommand> {
-        if self.read_only || bundle != "lt.manodrabuziai.fr" {
-            return vec![];
-        }
-        let Ok(store) = rv_core::workspace::WorkspaceStore::open(self.book.paths()) else {
-            return vec![];
         };
-        result["backups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|row| {
-                if row["kind"] != "snapshot" {
-                    return None;
-                }
-                let id = rv_core::workspace::AppId::from_idfv(row["idfv"].as_str()?).ok()?;
-                if store.load(&id).ok()?.archived || store.app_state_info(&id).ok()?.is_some() {
-                    return None;
-                }
-                let backup = row["backup_id"].as_str()?;
-                if backup != format!("snapshot:{}", id.as_str()) {
-                    return None;
-                }
-                Some(rv_session::AppCommand::ReadProfile {
-                    app_id: id,
-                    bundle: bundle.into(),
-                    backup: backup.into(),
-                })
-            })
-            .collect()
+        if changed { cx.notify(); }
+        true
     }
 
     fn persist(&mut self) {
@@ -709,7 +672,7 @@ impl AddressBookApp {
             Modal::Connection => self.submit_connect(true, window, cx),
             Modal::DeleteConfirm { id, .. } => self.confirm_delete(id, cx),
             Modal::AppDelete => self.confirm_app_delete(cx),
-            Modal::App | Modal::Shop | Modal::FirstProxy | Modal::PhoneControl(_) => {}
+            Modal::App | Modal::Shop | Modal::PhoneControl(_) => {}
             Modal::None => {
                 let Some(id) = self.selected else {
                     self.set_status("Select a connection to connect", cx);
@@ -869,10 +832,6 @@ impl AddressBookApp {
     }
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.modal, Modal::FirstProxy) {
-            self.close_first_proxy(cx);
-            return;
-        }
         if self.credential_busy || self.home.deletion.as_ref().is_some_and(|d| d.busy) {
             return;
         }

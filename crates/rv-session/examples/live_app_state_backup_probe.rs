@@ -136,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("Rust state download/import/direct credential read/export PASS: {} bytes, request context fields={:?}",exported.archive().len(),auth.headers.keys().collect::<Vec<_>>());
                 if args.iter().any(|arg|arg=="--write-back-unchanged") {
                     let handoff=store.begin_phone_handoff(&id,device.id)?;
-                    session.app(AppCommand::HandoffBackup {app_id:id.clone(),bundle:"lt.manodrabuziai.fr".into(),backup:row["backup_id"].as_str().unwrap().into(),store_root:paths.root.clone(),device_id:device.id,operation_id:handoff.operation_id});
+                    session.app(AppCommand::HandoffBackup {activate:false,discard_unbacked_current:false,app_id:id.clone(),bundle:"lt.manodrabuziai.fr".into(),backup:row["backup_id"].as_str().unwrap().into(),store_root:paths.root.clone(),device_id:device.id,operation_id:handoff.operation_id});
                     let deadline=Instant::now()+Duration::from_secs(120);
                     loop {
                         if Instant::now()>=deadline{return Err("backup writeback timed out".into());}
@@ -150,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Same-content phone backup state -> manifest -> readback verification -> persisted phone ownership PASS (isolated RV database)");
                     if args.iter().any(|arg|arg=="--return-to-rv") {
                         let execution=store.execution(&id)?;
-                        session.app(AppCommand::TakeoverBackup {app_id:id.clone(),bundle:"lt.manodrabuziai.fr".into(),backup:row["backup_id"].as_str().unwrap().into(),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id});
+                        session.app(AppCommand::TakeoverBackup {backup_and_reset_active:false,app_id:id.clone(),bundle:"lt.manodrabuziai.fr".into(),backup:row["backup_id"].as_str().unwrap().into(),store_root:paths.root.clone(),device_id:device.id,operation_id:execution.operation_id});
                         let deadline=Instant::now()+Duration::from_secs(60);
                         loop {
                             if Instant::now()>=deadline{return Err("RV takeover timed out".into());}

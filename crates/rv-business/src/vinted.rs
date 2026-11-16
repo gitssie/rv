@@ -3,6 +3,11 @@ use super::*;
 mod storage;
 pub struct Vinted;
 impl BusinessStrategy for Vinted {
+    fn detail_checks(&self, db:&rusqlite::Connection, id:&AppId, op:Operation, result:&Value)
+        ->Result<Vec<Box<dyn BusinessStrategy>>,String> {
+        if op!=Operation::Products || result["http_status"]!=200 {return Ok(vec![]);}
+        product::missing_details(db,id,&result["response"])
+    }
     fn product_refresh(&self, id: &str) -> Result<Box<dyn BusinessStrategy>, String> {
         Ok(Box::new(product::ProductDetails::new(id)?))
     }
@@ -211,6 +216,9 @@ impl BusinessStrategy for Vinted {
             return crate::notifications::persist(db, id, result);
         }
         storage::persist(db, id, operation, result)
+    }
+    fn read_previews(&self, db: &rusqlite::Connection, ids: &[AppId]) -> Result<std::collections::HashMap<AppId, data::BusinessRow>, rv_core::StoreError> {
+        storage::previews(db, ids)
     }
     fn read_data(
         &self,

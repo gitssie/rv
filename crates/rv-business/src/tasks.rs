@@ -7,6 +7,7 @@ enum Action {
     ChatWorkflow(chat::workflow::Workflow),
 }
 fn action(kind: &str, payload: &Value) -> Result<Action, String> {
+    if kind=="chat_read" {return Err("已读回执由会话操作直接提交，不使用定时任务".into());}
     let fields = payload.as_object().ok_or("任务参数必须为 JSON 对象")?;
     if kind == "set_avatar" {
         return fields
@@ -31,10 +32,9 @@ fn action(kind: &str, payload: &Value) -> Result<Action, String> {
         }
         return Ok(Action::Business(operation));
     }
-    if matches!(kind, "chat_send" | "chat_threads" | "chat_read" | "chat_inbox" | "inbox") && fields.is_empty() {
+    if matches!(kind, "chat_send" | "chat_threads" | "chat_inbox" | "inbox") && fields.is_empty() {
         return Ok(Action::ChatWorkflow(match kind {
             "chat_send" => chat::workflow::Workflow::Send,
-            "chat_read" => chat::workflow::Workflow::Read,
             _ => chat::workflow::Workflow::Sync,
         }));
     }
@@ -96,7 +96,6 @@ pub fn enqueue(paths: &StorePaths, id: &AppId, spec: &TaskSpec) -> Result<AppTas
         "inbox" | "chat_inbox" => Some("chat_threads"),
         "chat_threads" => Some("chat_threads"),
         "chat_send" => Some("chat_send"),
-        "chat_read" => Some("chat_read"),
         _ => None,
     };
     if let Some(key) = fixed {
@@ -138,15 +137,17 @@ pub fn due(paths: &StorePaths, timestamp: i64) -> Result<Vec<AppTask>, String> {
     let mut ready = Vec::new();
     for task in tasks {
         let id = AppId::from_idfv(&task.app_id).map_err(|e| e.to_string())?;
-        let token_rejected = task.kind != "refresh" && store.auth(&id).map_err(|e|e.to_string())?.is_some_and(|auth|auth.access_token_rejected());
+        let token_rejected = task.kind != "refresh" && store.auth(&id).map_err(|e|e.to_string())?.is_some_and(|auth|auth.access_token_rejected() || auth.access_token_expired_at(timestamp));
         let source = store.token_source(&id).map_err(|e|e.to_string())?;
-        if token_rejected || store.auth(&id).map_err(|e|e.to_string())?.is_none() {
+        if token_rejected && task.error_code.as_deref()!=Some("access_token") && matches!(source,rv_core::workspace::TokenSource::Rv) {
+            crate::auth_gate::kick(paths,&id)?;
+        } else if store.auth(&id).map_err(|e|e.to_string())?.is_none() {
             store.request_phone_token(&id, false).map_err(|e|e.to_string())?;
         }
         let blocker = if task.kind == "refresh" && matches!(source, rv_core::workspace::TokenSource::Phone(_)) {
             Some(("token_source", "Token 由手机提供，RV 不刷新令牌"))
         } else if token_rejected {
-            Some(("access_token", "访问令牌已失效，等待更新凭据"))
+            Some(("access_token", if matches!(source,rv_core::workspace::TokenSource::Rv) {"访问令牌已过期或失效，等待更新凭据"} else {"来源 Token 已过期或失效，RV 不自动刷新"}))
         } else if store.auth(&id).map_err(|e| e.to_string())?.is_none() {
             if matches!(source, rv_core::workspace::TokenSource::Phone(_)) {
                 Some(("access_token", "等待手机 Token"))
@@ -204,6 +205,7 @@ impl OfflineRunner {
                     let store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
                     let app = store.load(&id).map_err(|e| e.to_string())?;
                     let plugin = strategy(&app.bundle_id).ok_or("未注册此 App 的业务处理器")?;
+                    drop(store);
                     self.run_admitted(paths, &id, operation, plugin.as_ref(), Some(task))
                         .await
                 }
@@ -275,21 +277,20 @@ pub fn initialize(paths: &StorePaths, id: &AppId) -> Result<(), String> {
     }
     chat::recover_queue(&mut store)?;
     let result = (|| {
-        let keepalive_cron = "0 0 * * * *";
-        // Automatic refresh has its own schedule; reads can use imported credentials.
-        let first = rv_core::workspace::next_task_time(keepalive_cron, timestamp)
-            .map_err(|e| e.to_string())?.ok_or("会话保持计划没有下次执行时间")?;
+        store.business_transaction(|db| {db.execute("DELETE FROM tasks WHERE app_id=?1 AND kind='chat_read'",[id.as_str()])?;Ok(())}).map_err(|e|e.to_string())?;
+        // Pick a minute for new tasks; ensure_task preserves existing schedules.
+        let minute = uuid::Uuid::new_v4().as_u128() % 60;
+        let keepalive_cron = format!("0 {minute} * * * *");
         let mut keepalive_spec = TaskSpec::new("refresh", keepalive_cron);
         keepalive_spec.max_attempts = 3;
         store
-            .ensure_task(id, KEEPALIVE_KEY, &keepalive_spec, None, first)
+            .ensure_stopped_task(id, KEEPALIVE_KEY, &keepalive_spec)
             .map_err(|e| e.to_string())?;
         for (key, kind, cron) in [
             ("products", "products", "0 */15 * * * *"),
             ("orders", "orders", "0 */15 * * * *"),
             ("chat_threads", "chat_threads", "0 */5 * * * *"),
             ("chat_send", "chat_send", "*/2 * * * * *"),
-            ("chat_read", "chat_read", "*/5 * * * * *"),
             ("notifications", "notification_stats", "0 */10 * * * *"),
             ("notification_list", "notifications", "0 */5 * * * *"),
         ] {
@@ -300,7 +301,7 @@ pub fn initialize(paths: &StorePaths, id: &AppId) -> Result<(), String> {
                 3
             };
             let task = store
-                .ensure_task(id, key, &spec, None, timestamp + 10)
+                .ensure_stopped_task(id, key, &spec)
                 .map_err(|e| e.to_string())?;
             let _ = task;
         }
@@ -343,8 +344,9 @@ impl TaskWorker {
                     Ok(bus)=>bus.subscribe::<rv_core::events::WorkspaceChanged>(),
                     Err(error)=>{tracing::error!(%error,"任务事件订阅失败");return;}
                 };
-                let mut running = std::collections::HashSet::new();
+                let mut running = std::collections::HashSet::<(String,bool)>::new();
                 let mut jobs = tokio::task::JoinSet::new();
+                let _=crate::chat::offer_rules::resume(&paths);
                 loop {
                     if stopped.load(Ordering::Relaxed) {
                         jobs.abort_all();
@@ -358,28 +360,37 @@ impl TaskWorker {
                             Err(error) => tracing::error!(error=%error,"Task worker interrupted"),
                         }
                     }
-                    let tasks = (|| {
-                        let store = WorkspaceStore::open(&paths).map_err(|e| e.to_string())?;
-                        let apps = store
-                            .list(&rv_core::workspace::AppQuery::default())
-                            .map_err(|e| e.to_string())?;
-                        drop(store);
+                    // Durable message triggers use the existing per-shop business lane.
+                    if let Ok(apps)=crate::chat::offer_rules::pending_apps(&paths) {
                         for app in apps {
-                            initialize(&paths, &app.id)?;
+                            let key=(app.as_str().to_string(),false);
+                            if running.iter().any(|(id,_)|id==app.as_str()) {continue;}
+                            if running.insert(key.clone()) {
+                                let paths=paths.clone();
+                                jobs.spawn(async move {
+                                    let result=crate::chat::offer_rules::dispatch(&paths,&app).await;
+                                    if let Err(error)=&result {tracing::warn!(app_id=%app.as_str(),%error,"Automatic offer decision failed");}
+                                    (key,result)
+                                });
+                            }
                         }
-                        due(&paths, timestamp())
-                    })();
+                    }
+                    let tasks = due(&paths, timestamp());
                     match tasks {
-                        Ok(tasks) => {
+                        Ok(mut tasks) => {
+                            // Give refresh priority; it may unblock a running business request.
+                            tasks.sort_by_key(|task|task.kind!="refresh");
                             for task in tasks {
-                                if running.insert(task.app_id.clone()) {
+                                let key=(task.app_id.clone(),task.kind=="refresh");
+                                if task.kind!="refresh" && running.iter().any(|(id,_)|id==&task.app_id) {continue;}
+                                if running.insert(key.clone()) {
                                     let paths = paths.clone();
                                     jobs.spawn(async move {
                                         let result = match OfflineRunner::new(None) {
                                             Ok(runner) => runner.run_task(&paths, &task).await,
                                             Err(e) => Err(e),
                                         };
-                                        (task.app_id, result)
+                                        (key, result)
                                     });
                                 }
                             }
