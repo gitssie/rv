@@ -25,7 +25,7 @@ impl ConnectionPool {
     pub(crate) fn checkout(self: &std::sync::Arc<Self>, path: &Path) -> Result<PooledConnection, StoreError> {
         let cached = self.idle.lock().unwrap().pop();
         let connection = match cached {
-            Some(db) if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok() == Some(18) => db,
+            Some(db) if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok() == Some(19) => db,
             _ => open(path)?,
         };
         Ok(PooledConnection { connection: Some(connection), pool: self.clone() })
@@ -99,7 +99,7 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 18 {
+    if version > 19 {
         return Err(StoreError::Invalid("数据库版本高于当前程序支持版本".into()));
     }
     if version == 0 {
@@ -165,6 +165,11 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
                 native_operation_id TEXT
             ); PRAGMA user_version=18; COMMIT;")?;
     }
+    if version < 19 {
+        db.execute_batch("BEGIN IMMEDIATE; DROP INDEX IF EXISTS tasks_active;
+            CREATE UNIQUE INDEX tasks_active ON tasks(app_id,(kind='refresh')) WHERE status='running';
+            PRAGMA user_version=19; COMMIT;")?;
+    }
     Ok(db)
 }
 
@@ -213,6 +218,17 @@ fn initialize_tasks(db: &Connection) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schema19_upgrades_the_existing_single_running_task_index() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("rv.sqlite3");let pool=ConnectionPool::for_path(&path);
+        let db=pool.checkout(&path).unwrap();
+        db.execute_batch("DROP INDEX tasks_active; CREATE UNIQUE INDEX tasks_active ON tasks(app_id) WHERE status='running'; PRAGMA user_version=18;").unwrap();
+        drop(db);
+        let db=pool.checkout(&path).unwrap();
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+        let sql:String=db.query_row("SELECT sql FROM sqlite_master WHERE name='tasks_active'",[],|r|r.get(0)).unwrap();
+        assert!(sql.contains("kind='refresh'"));
+    }
     #[test]
     fn pooled_connections_reuse_the_cache_and_clear_borrower_state() {
         let dir = tempfile::tempdir().unwrap();

@@ -54,6 +54,7 @@ impl crate::OfflineRunner {
         action: Action,
         queued: Option<&AppTask>,
     ) -> Result<(), String> {
+        let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
         let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
         let app = store.load(id).map_err(|e| e.to_string())?;
         if app.archived {
@@ -92,6 +93,7 @@ impl crate::OfflineRunner {
             .await
     }
     pub(super) async fn chat_interactive_with(&self,paths:&StorePaths,id:&AppId,action:Action,plugin:&dyn ChatStrategy)->Result<(),String> {
+        let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
         let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
         let app=store.load(id).map_err(|e|e.to_string())?;
         if app.archived{return Err("账号已归档".into())}

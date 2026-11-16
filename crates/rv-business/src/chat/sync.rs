@@ -52,13 +52,23 @@ fn fresh_thread(fetched_at:Option<i64>,now:i64)->bool {
     fetched_at.is_some_and(|at|at>0 && now>=at && now-at<THREAD_CACHE_SECONDS)
 }
 pub(super) async fn refresh_thread_with(runner:&OfflineRunner,paths:&StorePaths,id:&AppId,key:&str,force:bool,plugin:&dyn ChatStrategy)->Result<(),String> {
+    refresh_thread_scoped(runner,paths,id,key,force,plugin,true).await
+}
+pub(crate) async fn refresh_thread_tool(paths:&StorePaths,id:&AppId,key:&str)->Result<(),String> {
+    let runner=OfflineRunner::new(None)?;
+    let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
+    let app=store.load(id).map_err(|e|e.to_string())?;
+    let plugin=strategy(&app.bundle_id).ok_or("此 App 尚未接入聊天")?;
+    refresh_thread_scoped(&runner,paths,id,key,true,plugin.as_ref(),false).await
+}
+async fn refresh_thread_scoped(runner:&OfflineRunner,paths:&StorePaths,id:&AppId,key:&str,force:bool,plugin:&dyn ChatStrategy,remember_selection:bool)->Result<(),String> {
     // Check freshness after waiting: another window may have just refreshed it.
     let gate=conversation_gate(paths,key)?;let _guard=gate.lock().await;
     let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
     let (remote,fetched_at)=store.business_read(|db| {
         db.query_row("SELECT c.remote_id,s.fetched_at FROM chat_conversations c LEFT JOIN chat_detail_sync s ON s.conversation_id=c.id WHERE c.app_id=?1 AND c.id=?2",rusqlite::params![id.as_str(),key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<i64>>(1)?))).map_err(Into::into)
     }).map_err(|e|format!("读取当前店铺会话失败：{e}"))?;
-    remember(paths,id,key)?;
+    if remember_selection {remember(paths,id,key)?;}
     // Old uncertain offers resume even when the ordinary thread cache is fresh.
     let _=super::offers::start_auto_recovery(paths,id,key);
     if !force && fresh_thread(fetched_at,super::service::now()) {return Ok(());}
@@ -124,6 +134,16 @@ mod freshness_tests {
         let (mock,http)=server(vec![]).await;
         refresh_thread_with(&OfflineRunner::new(None).unwrap(),&paths,&ids[0],&key,false,&mock).await.unwrap();
         assert_eq!(http.await.unwrap().len(),0);assert_eq!(thread(&paths,&key).unwrap().messages.len(),1);
+    }
+    #[tokio::test]
+    async fn tool_refresh_does_not_change_gui_selection_or_create_read_intent() {
+        let (_dir,paths,mut store,ids)=fixture();let key=seed(&paths,&mut store,&ids[0],None);
+        store.business_transaction(|db| {db.execute("DELETE FROM chat_view_state",[])?;Ok(())}).unwrap();
+        let (mock,http)=server(vec![(200,detail().to_string())]).await;
+        refresh_thread_scoped(&OfflineRunner::new(None).unwrap(),&paths,&ids[0],&key,true,&mock,false).await.unwrap();
+        assert_eq!(http.await.unwrap().len(),1);
+        let (selected,read):(i64,i64)=store.business_read(|db|db.query_row("SELECT (SELECT count(*) FROM chat_view_state),(SELECT count(*) FROM chat_read_requests)",[],|r|Ok((r.get(0)?,r.get(1)?))).map_err(Into::into)).unwrap();
+        assert_eq!((selected,read),(0,0));
     }
     #[tokio::test]
     async fn expired_cache_and_explicit_refresh_fetch_but_subsequent_entry_does_not() {

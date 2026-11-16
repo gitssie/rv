@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     CHECK(status!='running' OR deadline IS NOT NULL)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tasks_key ON tasks(app_id,task_key) WHERE task_key IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS tasks_active ON tasks(app_id) WHERE status='running';
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_active ON tasks(app_id,(kind='refresh')) WHERE status='running';
 CREATE INDEX IF NOT EXISTS tasks_due ON tasks(next_run_at) WHERE status='pending';
 CREATE INDEX IF NOT EXISTS tasks_app_time ON tasks(app_id,created_at DESC);
 PRAGMA user_version=8;

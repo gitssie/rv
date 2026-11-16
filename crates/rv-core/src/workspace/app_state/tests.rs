@@ -964,7 +964,7 @@ fn legacy_session_initialization_is_concurrent_and_does_not_rewrite_credentials_
     let a=workers.remove(0).join().unwrap();let b=workers.remove(0).join().unwrap();assert_eq!(a,b);
     let after:Vec<u8>=store.db.query_row("SELECT encrypted FROM app_auth WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(after,blob);
     let state_after:String=store.db.query_row("SELECT archive_sha256 FROM app_states WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(state_before,state_after);
-    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),18);
+    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),19);
 }
 
 #[test]

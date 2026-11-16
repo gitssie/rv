@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use rv_core::{StoreError, StorePaths, workspace::*};
 use uuid::Uuid;
-pub(super) fn schema(db: &Connection) -> Result<(), StoreError> {
+pub(crate) fn schema(db: &Connection) -> Result<(), StoreError> {
     let old: Option<String> = db
         .query_row(
             "SELECT sql FROM sqlite_master WHERE name='chat_outbox'",
@@ -44,7 +44,11 @@ pub(super) fn schema(db: &Connection) -> Result<(), StoreError> {
         db.execute("UPDATE chat_schema SET version=7 WHERE singleton=1",[])?;
     }
     if (2..=7).contains(&version) {
-        db.execute_batch("ALTER TABLE chat_offer_actions ADD COLUMN decision_id TEXT; ALTER TABLE chat_offer_actions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'; UPDATE chat_schema SET version=8 WHERE singleton=1;")?;
+        for (name,sql) in [("decision_id","ALTER TABLE chat_offer_actions ADD COLUMN decision_id TEXT"),("origin","ALTER TABLE chat_offer_actions ADD COLUMN origin TEXT NOT NULL DEFAULT 'manual'")] {
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('chat_offer_actions') WHERE name=?1)",[name],|r|r.get(0))?;
+            if !exists {db.execute_batch(sql)?;}
+        }
+        db.execute("UPDATE chat_schema SET version=8 WHERE singleton=1",[])?;
     }
     if (2..=8).contains(&version) {
         super::offer_rules::migrate_global(db)?;
@@ -53,6 +57,7 @@ pub(super) fn schema(db: &Connection) -> Result<(), StoreError> {
     if !(2..=9).contains(&version) {
         return Err(StoreError::Invalid("聊天数据版本不受支持".into()));
     }
+    crate::agent::initialize(db)?;
     Ok(())
 }
 fn migrate_legacy_display(db:&Connection)->Result<(),StoreError> {
@@ -217,7 +222,7 @@ fn read_conversations(db:&Connection,ids:Option<&str>)->Result<Vec<Conversation>
         }
         Ok(output)
 }
-pub(super) fn persist_conversations(
+pub(crate) fn persist_conversations(
     db: &Connection,
     app: &AppId,
     rows: &[Conversation],
@@ -271,6 +276,7 @@ pub(super) fn persist_conversations(
         let locally_read=super::reads::covered(db,&data.id,&data.payload,own.as_deref())?;
         if locally_read {data.unread=false;}
         db.execute("INSERT INTO chat_conversations(id,app_id,remote_id,title,preview,updated_at,unread,allow_reply,detail_loaded,data) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10) ON CONFLICT(app_id,remote_id) DO UPDATE SET title=excluded.title,preview=excluded.preview,updated_at=excluded.updated_at,unread=excluded.unread,allow_reply=excluded.allow_reply,detail_loaded=MAX(chat_conversations.detail_loaded,excluded.detail_loaded),data=excluded.data",params![data.id,app.as_str(),data.remote_id,data.title,data.preview,data.updated_at,data.unread,data.allow_reply.unwrap_or(false),detail,data.to_string()])?;
+        if !detail {crate::agent::record_conversation(db,&data.id)?;}
     }
     Ok(())
 }
@@ -289,7 +295,7 @@ pub(super) fn key(db: &Connection, app: &AppId, remote: &str) -> Result<String, 
         |r| r.get(0),
     )?)
 }
-pub(super) fn persist_detail(
+pub(crate) fn persist_detail(
     db: &Connection,
     app: &AppId,
     batch: &DetailBatch,
@@ -337,6 +343,7 @@ pub(super) fn persist_detail(
         }
         preserve_outbox_translation(db,&conversation,remote,&mut m)?;
         db.execute("INSERT INTO chat_messages VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(conversation_id,remote_id) DO UPDATE SET created_at=excluded.created_at,body=excluded.body,data=excluded.data",params![m.id,conversation,remote,m.created_at,m.body,serde_json::to_string(&m)?])?;
+        crate::agent::confirm_send(db,&conversation,remote)?;
         db.execute(
             "DELETE FROM chat_outbox WHERE conversation_id=?1 AND remote_id=?2",
             params![conversation, remote],
@@ -344,6 +351,7 @@ pub(super) fn persist_detail(
     }
     super::offer_rules::observe(db, app, &conversation, batch)?;
     super::customers::persist(db, app, &conversation, &batch.participants)?;
+    crate::agent::record_conversation(db,&conversation)?;
     db.execute("INSERT INTO chat_detail_sync(conversation_id,inbox_updated_at,fetched_at) VALUES(?1,?2,?3) ON CONFLICT(conversation_id) DO UPDATE SET inbox_updated_at=excluded.inbox_updated_at,fetched_at=excluded.fetched_at",params![conversation,batch.conversation.updated_at,super::service::now()])?;
     Ok(())
 }
@@ -442,7 +450,7 @@ pub(super) fn begin_send(
     )?;
     Ok(id)
 }
-pub(super) fn finish_send(
+pub(crate) fn finish_send(
     db: &Connection,
     id: &str,
     status: &str,
@@ -465,6 +473,8 @@ pub(super) fn finish_send(
                 message.id=id.to_owned();
                 preserve_outbox_translation(db,&conversation,remote,&mut message)?;
                 db.execute("UPDATE chat_messages SET id=?2,data=?3 WHERE id=?1",params![previous,id,serde_json::to_string(&message)?])?;
+                crate::agent::record_conversation(db,&conversation)?;
+                crate::agent::confirm_send(db,&conversation,remote)?;
                 db.execute("DELETE FROM chat_outbox WHERE id=?1",[id])?;
             }
         }

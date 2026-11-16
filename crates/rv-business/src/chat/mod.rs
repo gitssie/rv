@@ -23,6 +23,13 @@ pub use customers::set_customer_language;
 pub use models::*;
 pub use queue::{cancel_queued, queue_message, request_read, request_sync};
 pub use repository::{accounts, accounts_for_apps, conversations, conversations_for_apps, dismiss_pending, draft, save_draft, thread};
+pub(crate) use repository::schema as tool_schema;
+pub(crate) use queue::queue_message_in;
+pub(crate) use offers::apply_tool;
+#[cfg(test)]
+pub(crate) use repository::persist_detail as tool_persist;
+#[cfg(test)]
+pub(crate) use repository::{persist_conversations as tool_persist_conversations,finish_send as tool_finish_send};
 use rv_core::workspace::AppInstance;
 use serde_json::Value;
 pub use service::Action;

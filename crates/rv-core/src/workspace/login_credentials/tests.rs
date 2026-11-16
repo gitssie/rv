@@ -171,7 +171,7 @@ fn login_credentials_migration_backfills_names_without_guessing_passwords() {
             .db
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        18
+        19
     );
     drop(store);
     let store = WorkspaceStore::open(&paths).unwrap();

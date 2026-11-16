@@ -169,21 +169,24 @@ pub enum OfferSubmission {Submitted,Recovering}
 pub async fn apply_offer(
     paths:StorePaths, app:AppId, conversation:String, message:String, mutation:OfferMutation,
 )->Result<OfferSubmission,String> {
-    apply_context(paths,app,conversation,message,mutation,None).await
+    apply_context(paths,app,conversation,message,mutation,None,None).await
 }
 pub(in crate::chat) async fn apply_rule(
     paths:StorePaths, app:AppId, conversation:String, message:String, mutation:OfferMutation, decision:String,
 )->Result<OfferSubmission,String> {
-    apply_context(paths,app,conversation,message,mutation,Some(decision)).await
+    apply_context(paths,app,conversation,message,mutation,Some(decision),None).await
+}
+pub(crate) async fn apply_tool(paths:StorePaths,app:AppId,conversation:String,message:String,mutation:OfferMutation,operation:String)->Result<OfferSubmission,String> {
+    apply_context(paths,app,conversation,message,mutation,None,Some(operation)).await
 }
 async fn apply_context(
-    paths:StorePaths, app:AppId, conversation:String, message:String, mutation:OfferMutation, decision:Option<String>,
+    paths:StorePaths, app:AppId, conversation:String, message:String, mutation:OfferMutation, decision:Option<String>, tool_operation:Option<String>,
 )->Result<OfferSubmission,String> {
     crate::executor::runtime()?.spawn(async move {
         let runner=OfflineRunner::new(None)?;
         let record=WorkspaceStore::open(&paths).map_err(|e|e.to_string())?.load(&app).map_err(|e|e.to_string())?;
         let plugin=strategy(&record.bundle_id).ok_or("此 App 不支持出价操作")?;
-        match perform_context(&runner,&paths,&app,&conversation,&message,&mutation,plugin.as_ref(),"https://www.vinted.com/api/v2",decision.as_deref()).await {
+        match perform_context(&runner,&paths,&app,&conversation,&message,&mutation,plugin.as_ref(),"https://www.vinted.com/api/v2",decision.as_deref(),tool_operation.as_deref()).await {
             Ok(())=>Ok(OfferSubmission::Submitted),
             Err(error)=>if start_auto_recovery(&paths,&app,&conversation).unwrap_or(false) {Ok(OfferSubmission::Recovering)} else {Err(error)},
         }
@@ -200,13 +203,14 @@ async fn perform(
     plugin: &dyn ChatStrategy,
     base: &str,
 ) -> Result<(), String> {
-    perform_context(runner,paths,id,key,message,mutation,plugin,base,None).await
+    perform_context(runner,paths,id,key,message,mutation,plugin,base,None,None).await
 }
 async fn perform_context(
     runner:&OfflineRunner, paths:&StorePaths, id:&AppId, key:&str, message:&str,
-    mutation:&OfferMutation, plugin:&dyn ChatStrategy, base:&str, decision:Option<&str>,
+    mutation:&OfferMutation, plugin:&dyn ChatStrategy, base:&str, decision:Option<&str>, tool_operation:Option<&str>,
 )->Result<(),String> {
     crate::auth_gate::ready(paths,id).await?;
+    let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
     if let OfferMutation::Counter(amount) = mutation {
         normalize_offer_amount(amount)?;
     }
@@ -293,8 +297,10 @@ async fn perform_context(
         if let Some(decision)=decision {super::offer_rules::admit(db,decision)?;}
         let old:Option<String>=db.query_row("SELECT status FROM chat_offer_actions WHERE conversation_id=?1 AND remote_message_id=?2",params![key,remote_message],|r|r.get(0)).optional()?;
         if old.as_deref().is_some_and(|s|s!="failed") {return Err(rv_core::StoreError::Invalid("该出价已有提交记录，请刷新核对结果，不能重复提交".into()));}
-        db.execute("INSERT INTO chat_offer_actions(conversation_id,remote_message_id,action,status,updated_at) VALUES(?1,?2,?3,'running',?4) ON CONFLICT(conversation_id,remote_message_id) DO UPDATE SET action=excluded.action,status='running',updated_at=excluded.updated_at",params![key,remote_message,mutation.label(),attempt_at])?;
+        db.execute("INSERT INTO chat_offer_actions(conversation_id,remote_message_id,action,status,updated_at) VALUES(?1,?2,?3,'running',?4) ON CONFLICT(conversation_id,remote_message_id) DO UPDATE SET action=excluded.action,status='running',updated_at=excluded.updated_at,agent_operation_id=NULL",params![key,remote_message,mutation.label(),attempt_at])?;
         db.execute("UPDATE chat_offer_actions SET decision_id=?3,origin=?4 WHERE conversation_id=?1 AND remote_message_id=?2",params![key,remote_message,decision,if decision.is_some(){"rule"}else{"manual"}])?;
+        db.execute("UPDATE chat_offer_actions SET agent_operation_id=?3 WHERE conversation_id=?1 AND remote_message_id=?2",params![key,remote_message,tool_operation])?;
+        crate::agent::record_conversation(db,key)?;
         if let Some(decision)=decision {
             db.execute("INSERT INTO offer_action_attempts VALUES(?1,?2,'提交','running','',?3)",params![uuid::Uuid::new_v4().to_string(),decision,attempt_at])?;
         }
@@ -306,7 +312,7 @@ async fn perform_context(
         .map_err(|e| e.to_string())
         .and_then(|_| route.validate_binding(paths, id))
     {
-        store.business_transaction(|db| {db.execute("UPDATE chat_offer_actions SET status='failed' WHERE conversation_id=?1 AND remote_message_id=?2 AND status='running' AND updated_at=?3 AND action=?4",params![key,remote_message,attempt_at,mutation.label()])?;Ok(())}).map_err(|e|e.to_string())?;
+        store.business_transaction(|db| {db.execute("UPDATE chat_offer_actions SET status='failed' WHERE conversation_id=?1 AND remote_message_id=?2 AND status='running' AND updated_at=?3 AND action=?4",params![key,remote_message,attempt_at,mutation.label()])?;crate::agent::record_conversation(db,key)?;Ok(())}).map_err(|e|e.to_string())?;
         return Err(error);
     }
     let (result, not_sent) = match tokio::time::timeout(
@@ -325,7 +331,8 @@ async fn perform_context(
         Err(error) => failure_status(error),
     };
     store.business_transaction(|db| {
-        if db.execute("UPDATE chat_offer_actions SET status=?3,updated_at=?4 WHERE conversation_id=?1 AND remote_message_id=?2 AND status='running' AND updated_at=?5 AND action=?6",params![key,remote_message,status,super::service::now(),attempt_at,mutation.label()])?!=1 {return Err(rv_core::StoreError::Conflict);}Ok(())
+        if db.execute("UPDATE chat_offer_actions SET status=?3,updated_at=?4 WHERE conversation_id=?1 AND remote_message_id=?2 AND status='running' AND updated_at=?5 AND action=?6",params![key,remote_message,status,super::service::now(),attempt_at,mutation.label()])?!=1 {return Err(rv_core::StoreError::Conflict);}
+        crate::agent::record_conversation(db,key)?;Ok(())
     }).map_err(|_|"出价操作结果保存失败，请刷新核对，勿重复提交")?;
     result?;
     let after = tokio::time::timeout(Duration::from_secs(75), fetch())
@@ -375,6 +382,7 @@ async fn perform_context(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferRecovery { Resolved, Retryable }
 async fn recover_perform(runner:&OfflineRunner,paths:&StorePaths,id:&AppId,key:&str,message:&str,plugin:&dyn ChatStrategy)->Result<OfferRecovery,String> {
+    let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
     let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
     let (cached,remote,status,action,updated)=store.business_read(|db| {
         writable_in(db,id)?;
@@ -428,6 +436,7 @@ async fn recover_perform(runner:&OfflineRunner,paths:&StorePaths,id:&AppId,key:&
             }
             db.execute("INSERT INTO offer_action_attempts(id,decision_id,kind,outcome,detail,created_at) SELECT ?3,decision_id,'核对',?4,'',?5 FROM chat_offer_actions WHERE conversation_id=?1 AND remote_message_id=?2 AND decision_id IS NOT NULL",params![key,remote,uuid::Uuid::new_v4().to_string(),if *recovery==OfferRecovery::Retryable{"未确认提交，可人工处理"}else{"已核对平台状态"},super::service::now()])?;
         }
+        crate::agent::record_conversation(db,key)?;
         Ok(())
     }).map_err(|e|e.to_string())?;
     decision

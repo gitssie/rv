@@ -6,6 +6,14 @@ A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). D
 
 Design proposal: [RV Agent CLI](docs/agent-cli-design.md), exposing shop operations as tools for AI agents.
 
+The `rv-cli` binary provides JSON shop tools, local message summaries and incremental
+queries, explicit sync, and idempotent reply/offer commands. Build it independently
+with `cargo build -p rv-cli --locked`; `rv-cli schema` lists the commands and
+`rv-cli schema messages.send` describes one tool. It uses the existing RV data
+directory (`RV_DATA_DIR` or per-command `--data-dir PATH`) and never starts a second
+TaskWorker. See the [Agent skill](skills/rv-cli/SKILL.md) for bounded reads, cursors,
+and write-result handling.
+
 ## Features
 
 - Address book with search, labels, list/grid views, desktop previews, and recents

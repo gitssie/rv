@@ -879,7 +879,7 @@ fn backup_date_upgrade_backfills_local_metadata_without_reimport() {
     let paths=StorePaths::in_dir(dir.path().into());let mut store=WorkspaceStore::open(&paths).unwrap();
     assert_eq!(store.load(&id).unwrap().created_at,1577836800);assert_eq!(store.load(&id).unwrap().updated_at,updated);
     assert!(!store.sync_backups(device.id,"lt.manodrabuziai.fr",&data).unwrap().changed);
-    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),18);
+    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),19);
 }
 
 

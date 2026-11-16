@@ -1,5 +1,6 @@
 //! Offline tasks execute on the host. This crate has no phone/session dependency.
 mod auth_gate;
+pub mod agent;
 pub mod photo_processing;
 pub mod assets;
 pub mod avatar;
@@ -233,8 +234,12 @@ impl OfflineRunner {
         plugin:&dyn BusinessStrategy,queued:Option<&AppTask>,
     )->Result<Value,String> {
         let record_task=queued.is_some();
+        let refresh_expected=if operation==Operation::Refresh {
+            WorkspaceStore::open(paths).map_err(|e|e.to_string())?.auth(id).map_err(|e|e.to_string())?
+        }else{None};
         let _refresh_guard=if operation==Operation::Refresh {Some(auth_gate::refresh_lock(paths,id).await?)} else {None};
         if operation!=Operation::Refresh {auth_gate::ready(paths,id).await?;}
+        let _process_guard=executor::process_lock(paths,id,if operation==Operation::Refresh {"refresh"}else{"business"}).await?;
         let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
         if operation==Operation::Refresh && store.token_source(id).map_err(|e|e.to_string())?!=rv_core::workspace::TokenSource::Rv {
             return Err("Token 由手机提供，RV 不刷新令牌".into());
@@ -243,6 +248,11 @@ impl OfflineRunner {
             .request_auth(id)
             .map_err(|e| e.to_string())?
             .ok_or("缺少访问令牌，请先获取当前 Token")?;
+        if let Some(expected)=refresh_expected {
+            if expected.access_token!=auth.access_token || expected.refresh_token!=auth.refresh_token {
+                return Err("账号凭据已更新，本次不重复刷新，请重新查询".into());
+            }
+        }
         let app = store.load(id).map_err(|e| e.to_string())?;
         // Validate prerequisites before creating a running task.
         let direction = plugin
@@ -414,6 +424,7 @@ impl OfflineRunner {
                         Some(task)=>store.complete_refresh_task(id,task,&task_result,&auth,updated,&projection),
                         None=>store.complete_refresh_request(id,&auth,updated),
                     }.map_err(|e|e.to_string())?;
+                    if adopted {auth_gate::finish_refresh(paths,id,&auth)?;}
                     return if adopted {Ok(task_result)} else {Err("Token 来源或凭据已改变，本次刷新结果未采用".into())};
                 }
                 let committed=if let Some(task)=&task {
@@ -559,11 +570,16 @@ impl OfflineRunner {
             let (paths,id)=self.credentials.as_ref().ok_or_else(||HttpRequestFailure::NotSent("自动决策缺少店铺上下文".into()))?;
             chat::offer_rules::admit_wire(paths,id,decision).map_err(HttpRequestFailure::NotSent)?;
         }
+        if refresh {if let Some((paths,id))=&self.credentials {auth_gate::reserve_refresh(paths,id,auth).map_err(HttpRequestFailure::NotSent)?;}}
         let response=client.execute(request).await.map_err(|error| {
             let not_sent=error.is_connect() || error.is_builder();
+            if refresh && not_sent {if let Some((paths,id))=&self.credentials {let _=auth_gate::finish_refresh(paths,id,auth);}}
             let message=self.http_error(&method,&endpoint,"send",auth,error);
             if not_sent {HttpRequestFailure::NotSent(message)} else {HttpRequestFailure::Unknown(message)}
         })?;
+        if refresh && response.status().is_client_error() && response.status()!=reqwest::StatusCode::REQUEST_TIMEOUT {
+            if let Some((paths,id))=&self.credentials {auth_gate::finish_refresh(paths,id,auth).map_err(HttpRequestFailure::Unknown)?;}
+        }
         if !refresh && response.status()==reqwest::StatusCode::UNAUTHORIZED {
             let record_rejection=|| -> Result<(),String> {
                 if let Some((paths,id))=&self.credentials {

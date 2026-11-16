@@ -6463,6 +6463,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rv-cli"
+version = "0.2.0"
+dependencies = [
+ "rv-business",
+ "rv-core",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rv-core"
 version = "0.2.0"
 dependencies = [

@@ -21,18 +21,25 @@ pub fn queue_message(
     }
     let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
     writable(&mut store, app).map_err(|e| e.to_string())?;
-    store.business_transaction(|db|{
-  super::repository::schema(db)?;
-  let allowed:Option<bool>=db.query_row("SELECT allow_reply FROM chat_conversations WHERE id=?1 AND app_id=?2",params![conversation,app.as_str()],|r|r.get(0)).optional()?;
-  if allowed!=Some(true){return Err(StoreError::Invalid("此会话不允许回复".into()));}
-  crate::tasks::admit_access_token(db,app.as_str(),None)?;
-  let timestamp=super::service::now();let id=uuid::Uuid::new_v4().to_string();
-  let language=super::customers::for_conversation(db,conversation)?.and_then(|c|c.language);
-  db.execute("INSERT INTO chat_outbox(id,conversation_id,body,created_at,status,target_language,available_at,updated_at) VALUES(?1,?2,?3,?4,'pending',?5,?4,?4)",params![id,conversation,text,timestamp,language])?;
-  db.execute("DELETE FROM chat_drafts WHERE conversation_id=?1",[conversation])?;
-  Ok(id)
- }).map_err(|e|e.to_string())
+    store.business_transaction(|db| {
+        let id=uuid::Uuid::new_v4().to_string();
+        queue_message_in(db,app,conversation,text,&id,false)?;
+        Ok(id)
+    }).map_err(|e|e.to_string())
 }
+pub(crate) fn queue_message_in(db:&Connection,app:&AppId,conversation:&str,text:&str,id:&str,preserve_draft:bool)->Result<(),StoreError> {
+    if text.trim().is_empty() || text.len()>16384 {return Err(StoreError::Invalid("消息为空或过长".into()));}
+    super::repository::schema(db)?;
+    let allowed:Option<bool>=db.query_row("SELECT allow_reply FROM chat_conversations WHERE id=?1 AND app_id=?2",params![conversation,app.as_str()],|r|r.get(0)).optional()?;
+    if allowed!=Some(true) {return Err(StoreError::Invalid("此会话不允许回复".into()));}
+    crate::tasks::admit_access_token(db,app.as_str(),None)?;
+    let timestamp=super::service::now();
+    let language=super::customers::for_conversation(db,conversation)?.and_then(|c|c.language);
+    db.execute("INSERT INTO chat_outbox(id,conversation_id,body,created_at,status,target_language,available_at,updated_at) VALUES(?1,?2,?3,?4,'pending',?5,?4,?4)",params![id,conversation,text,timestamp,language])?;
+    if !preserve_draft {db.execute("DELETE FROM chat_drafts WHERE conversation_id=?1",[conversation])?;}
+    Ok(())
+}
+
 pub fn request_sync(
     paths: &StorePaths,
     app: &AppId,

@@ -57,6 +57,7 @@ impl crate::OfflineRunner {
         &self,paths:&StorePaths,id:&AppId,task:Option<&AppTask>,workflow:Workflow,
         plugin:&dyn ChatStrategy,conversation:Option<&str>,
     )->Result<usize,String> {
+        let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
         let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
         let app = store.load(id).map_err(|e| e.to_string())?;
         if app.archived {

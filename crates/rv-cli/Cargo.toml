@@ -1,0 +1,20 @@
+[package]
+name = "rv-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bounded RV shop tools for AI agents"
+
+[lints]
+workspace = true
+
+[dependencies]
+rv-core.workspace = true
+rv-business.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+

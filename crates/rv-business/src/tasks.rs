@@ -328,6 +328,10 @@ impl TaskWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
+            let _worker_marker=match crate::executor::worker_marker(&paths) {
+                Ok(marker)=>marker,
+                Err(error)=>{tracing::error!(%error,"Unable to register task worker");return;}
+            };
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
