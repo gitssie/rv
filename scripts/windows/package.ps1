@@ -18,6 +18,9 @@ $stem = "rv-$label-windows-$Architecture"
 $stage = Join-Path $PWD "dist/$stem"
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 Copy-Item -Force -Path 'target/release/rv.exe', 'LICENSE', 'README.md' -Destination $stage
+$registration = Join-Path $PWD 'python/registration'
+if (-not (Test-Path (Join-Path $registration 'vinted/vinted/rv_bridge.py'))) { throw 'Registration runtime snapshot is missing' }
+Copy-Item -Force -Recurse -Path $registration -Destination (Join-Path $stage 'registration')
 
 # Ship app-local MSVC runtime DLLs so the user needs no separate runtime download.
 $runtimeArch = if ($Architecture -eq 'aarch64') { 'arm64' } else { 'x64' }

@@ -1,5 +1,10 @@
 # RV
 
+顶部「注册」提供 Python StateChart 流程图、邮箱文本导入及执行记录。
+设置 → Python 环境可选择已有 uv 或安装 uv，并准备注册依赖。
+恢复沿用原检查点，是否能继续由引擎检查。
+详见 [注册模块与运行环境](docs/registration-workflow.md)。
+
 <img src="assets/app-icon.png" width="128" height="128" alt="RV app icon" align="right">
 
 A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). Direct RFB (RFC 6143) connections, address-book chrome, and a session toolbar inspired by RealVNC Classic Viewer / Connect Viewer — original branding, not a RealVNC product.

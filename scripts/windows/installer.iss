@@ -52,6 +52,7 @@ Source: "{#StageDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\app-icon.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\registration\*"; DestDir: "{app}\registration"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\RV"; Filename: "{app}\rv.exe"; WorkingDir: "{app}"; IconFilename: "{app}\app-icon.ico"

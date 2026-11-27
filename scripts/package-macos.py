@@ -31,6 +31,11 @@ def main():
         shutil.copy2(args.binary, contents / "MacOS/rv")
         assets = Path(__file__).resolve().parent.parent / "assets"
         shutil.copy2(assets / "app-icon.icns", contents / "Resources/app-icon.icns")
+        runtime = assets.parent / "python/registration"
+        if not (runtime / "vinted/vinted/rv_bridge.py").is_file():
+            parser.error("registration runtime snapshot is missing")
+        shutil.copytree(runtime, contents / "Resources/registration",
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", ".env"))
         info = {
             "CFBundleName": "RV", "CFBundleDisplayName": "RV",
             "CFBundleIdentifier": bundle_id, "CFBundleExecutable": "rv",
