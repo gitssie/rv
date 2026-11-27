@@ -263,11 +263,10 @@ fn vinted_product(
     row: &rv_business::data::BusinessRow,
     size: f32,
     compact: bool,
-    mut refresh: Option<AnyElement>,
+    refresh: Option<AnyElement>,
     list: bool,
     cx: &App,
 ) -> AnyElement {
-    let title_refresh = if list { None } else { refresh.take() };
     let metrics = h_flex()
         .flex_wrap()
         .items_center()
@@ -314,17 +313,6 @@ fn vinted_product(
                 })
             }),
         );
-    let statistics = if list {
-        h_flex()
-            .items_center()
-            .gap_1()
-            .min_w_0()
-            .child(metrics.flex_1().min_w_0())
-            .children(refresh)
-            .into_any_element()
-    } else {
-        metrics.into_any_element()
-    };
     let photo: AnyElement = if let Some(path) = &row.visual.image_path {
         img(path.clone())
             .size(px(size))
@@ -358,6 +346,9 @@ fn vinted_product(
                 .when(list, |column| column.gap_0())
                 .child(
                     h_flex()
+                        .id(SharedString::from(format!("product-title-{}",row.id)))
+                        .debug_selector({let id=row.id.clone();move ||format!("product-title-{id}")})
+                        .when(list, |title| title.items_center())
                         .min_w_0()
                         .gap_1()
                         .child(
@@ -370,9 +361,9 @@ fn vinted_product(
                                 .when(list, |title| title.whitespace_nowrap())
                                 .child(row.title.clone()),
                         )
-                        .children(title_refresh),
+                        .children(refresh),
                 )
-                .child(statistics),
+                .child(metrics),
         )
         .into_any_element()
 }

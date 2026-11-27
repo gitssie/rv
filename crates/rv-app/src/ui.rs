@@ -152,7 +152,6 @@ pub(crate) struct ExecutionHandoffPrompt {
     pub device: String,
     pub backup: String,
     pub activate_on_phone: bool,
-    pub reset_active_on_rv: bool,
     pub activation_submitted: bool,
 }
 
@@ -161,7 +160,7 @@ pub(crate) fn confirm_execution_handoff(
     prompt: ExecutionHandoffPrompt,
     window: &mut Window,
     cx: &mut App,
-    on_confirm: impl Fn(bool, bool, bool, &mut Window, &mut App) + 'static,
+    on_confirm: impl Fn(bool, bool, &mut Window, &mut App) + 'static,
 ) {
     use gpui_component::{
         Icon, IconName,
@@ -169,7 +168,6 @@ pub(crate) fn confirm_execution_handoff(
     };
     let activate = std::rc::Rc::new(std::cell::Cell::new(prompt.activate_on_phone));
     let discard = std::rc::Rc::new(std::cell::Cell::new(true));
-    let reset = std::rc::Rc::new(std::cell::Cell::new(prompt.reset_active_on_rv));
     let on_confirm = std::rc::Rc::new(on_confirm);
     window.open_alert_dialog(cx, move |alert, _, cx| {
         let confirm = on_confirm.clone();
@@ -177,8 +175,6 @@ pub(crate) fn confirm_execution_handoff(
         let checkbox = activate.clone();
         let discarded = discard.clone();
         let discard_checkbox = discard.clone();
-        let reset_selected = reset.clone();
-        let reset_checkbox = reset.clone();
         let content = v_flex()
             .gap_3()
             .text_sm()
@@ -201,17 +197,6 @@ pub(crate) fn confirm_execution_handoff(
                     .child(typography::caption(prompt.backup.clone(), cx)),
             )
             .child(gpui_component::alert::Alert::info("handoff-description", prompt.description))
-            .when(prompt.reset_active_on_rv, |content| content
-                .child(gpui_component::checkbox::Checkbox::new("handoff-backup-reset")
-                    .debug_selector(|| "handoff-backup-reset".into())
-                    .label("当前环境先备份并重置")
-                    .text_sm()
-                    .font_normal()
-                    .checked(reset.get())
-                    .on_click(move |checked, window, _| {
-                        reset_checkbox.set(*checked);
-                        window.refresh();
-                    })))
             .when(prompt.activate_on_phone, |content| content
                 .child(gpui_component::checkbox::Checkbox::new("handoff-activate")
                     .debug_selector(|| "handoff-activate".into())
@@ -242,7 +227,7 @@ pub(crate) fn confirm_execution_handoff(
             .icon(Icon::new(prompt.icon.clone()).text_color(theme::accent(cx)))
             .child(content)
             .on_ok(move |_, window, cx| {
-                confirm(selected.get(), selected.get() && discarded.get(), reset_selected.get(), window, cx);
+                confirm(selected.get(), selected.get() && discarded.get(), window, cx);
                 true
             })
             .footer(

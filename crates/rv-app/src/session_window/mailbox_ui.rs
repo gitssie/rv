@@ -1,17 +1,15 @@
-use super::mailbox_service::{self, MailboxDraft, Request, parse_mailbox_text};
+use super::mailbox_service::{self, MailboxSummary, Request};
 use super::*;
+use crate::assets::FunctionIcon;
 use gpui_component::{
     WindowExt,
     alert::Alert,
-    button::Button,
-    checkbox::Checkbox,
     form::{Field, Form},
     input::{Input, Textarea, TextareaState},
-    radio::{Radio, RadioGroup},
     select::{Select, SelectEvent, SelectItem, SelectState},
     tab::{Tab, TabBar},
 };
-use rv_core::workspace::MailboxAccount;
+use rv_session::mailbox::MailMessage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MailboxTab {
@@ -19,33 +17,11 @@ enum MailboxTab {
     Accounts,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MailboxSource {
-    Saved,
-    Pasted,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MailboxActivity {
-    Load,
-    Save,
-    Delete,
-    Fetch,
-}
-
-#[derive(Clone)]
-struct MailboxChoice {
-    id: String,
-    email: String,
-}
-
-impl SelectItem for MailboxChoice {
+impl SelectItem for MailboxSummary {
     type Value = String;
-
     fn title(&self) -> SharedString {
         self.email.clone().into()
     }
-
     fn value(&self) -> &String {
         &self.id
     }
@@ -54,67 +30,51 @@ impl SelectItem for MailboxChoice {
 pub(super) struct MailboxUI {
     pub(super) open: bool,
     tab: MailboxTab,
-    source: MailboxSource,
-    accounts: Vec<MailboxAccount>,
-    select: Entity<SelectState<Vec<MailboxChoice>>>,
+    accounts: Vec<MailboxSummary>,
+    select: Entity<SelectState<Vec<MailboxSummary>>>,
     credentials_text: Entity<TextareaState>,
-    save_on_fetch: bool,
-    busy: bool,
-    activity: Option<MailboxActivity>,
-    failed: bool,
+    body: Entity<TextareaState>,
     code_input: Entity<InputState>,
-    code: Option<(String, String)>,
+    mail: Option<MailMessage>,
+    busy: bool,
+    failed: bool,
+    message: String,
     _select_subscription: Subscription,
-    message: Option<String>,
-    email: Entity<InputState>,
-    password: Entity<InputState>,
-    client_id: Entity<InputState>,
-    refresh_token: Entity<InputState>,
+    _import_subscription: Subscription,
 }
 
 impl MailboxUI {
     pub fn new(window: &mut Window, cx: &mut Context<SessionView>) -> Self {
-        let select = cx.new(|cx| SelectState::new(Vec::<MailboxChoice>::new(), None, window, cx));
+        let select = cx.new(|cx| SelectState::new(Vec::<MailboxSummary>::new(), None, window, cx));
         let subscription = cx.subscribe(
             &select,
-            |this, _, _: &SelectEvent<Vec<MailboxChoice>>, cx| {
-                this.mailbox.code = None;
-                this.mailbox.message = None;
+            |this, _, _: &SelectEvent<Vec<MailboxSummary>>, cx| {
+                this.mailbox.mail = None;
+                this.mailbox.message.clear();
                 this.mailbox.failed = false;
                 cx.notify();
             },
         );
+        let credentials_text = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(4)
+                .placeholder("粘贴邮箱资料，每行一个邮箱")
+        });
+        let import_subscription = cx.observe(&credentials_text, |_, _, cx| cx.notify());
         Self {
-            _select_subscription: subscription,
             open: false,
             tab: MailboxTab::Fetch,
-            source: MailboxSource::Saved,
             accounts: Vec::new(),
             select,
-            credentials_text: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(4)
-                    .placeholder("粘贴邮箱资料")
-            }),
-            save_on_fetch: true,
-            busy: false,
-            activity: None,
-            failed: false,
+            credentials_text,
+            body: cx.new(|cx| TextareaState::new(window, cx).rows(8)),
             code_input: cx.new(|cx| InputState::new(window, cx)),
-            code: None,
-            message: None,
-            email: cx.new(|cx| InputState::new(window, cx).placeholder("name@outlook.com")),
-            password: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("邮箱密码")
-            }),
-            client_id: cx.new(|cx| InputState::new(window, cx).placeholder("填写客户端 ID")),
-            refresh_token: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder("填写刷新令牌")
-            }),
+            mail: None,
+            busy: false,
+            failed: false,
+            message: String::new(),
+            _select_subscription: subscription,
+            _import_subscription: import_subscription,
         }
     }
 }
@@ -125,38 +85,25 @@ impl SessionView {
             self.close_mailbox_panel(window, cx);
             return;
         }
-        self.mailbox.open = !self.mailbox.open;
-        if self.mailbox.open {
-            let released = self.keys.release_all();
-            self.send_keys(released);
-            self.command_paste_pressed = false;
-            self.functions.open = false;
-            self.apps.picker_open = false;
-            self.show_menu = false;
-            self.session_menu = None;
-            self.info_open = false;
-            self.notifications.open = false;
-            self.run_mailbox_request(Request::Load, cx);
-            self.focus_mailbox_input(window, cx);
-        }
+        self.mailbox.open = true;
+        let released = self.keys.release_all();
+        self.send_keys(released);
+        self.command_paste_pressed = false;
+        self.functions.open = false;
+        self.apps.picker_open = false;
+        self.show_menu = false;
+        self.session_menu = None;
+        self.info_open = false;
+        self.notifications.open = false;
+        self.run_mailbox_request(Request::Load, cx);
+        self.focus_mailbox_input(window, cx);
         cx.notify();
     }
-
     fn focus_mailbox_input(&self, window: &mut Window, cx: &mut Context<Self>) {
-        match (self.mailbox.tab, self.mailbox.source) {
-            (MailboxTab::Accounts, _) => self
-                .mailbox
-                .email
-                .update(cx, |input, cx| input.focus(window, cx)),
-            (MailboxTab::Fetch, MailboxSource::Saved) => {
-                self.mailbox
-                    .select
-                    .update(cx, |select, cx| select.focus(window, cx));
-            }
-            _ => self
-                .mailbox
-                .credentials_text
-                .update(cx, |input, cx| input.focus(window, cx)),
+        if self.mailbox.tab == MailboxTab::Accounts || self.mailbox.accounts.is_empty() {
+            self.mailbox.credentials_text.update(cx, |input, cx| input.focus(window, cx));
+        } else {
+            self.mailbox.select.update(cx, |select, cx| select.focus(window, cx));
         }
     }
     fn close_mailbox_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,33 +111,20 @@ impl SessionView {
         self.focus.focus(window, cx);
         cx.notify();
     }
-
     fn run_mailbox_request(&mut self, request: Request, cx: &mut Context<Self>) {
         if self.mailbox.busy {
             return;
         }
-        let clear_form = matches!(request, Request::Save(_));
-        let loading_accounts = matches!(request, Request::Load);
-        self.mailbox.failed = false;
-        self.mailbox.activity = Some(match &request {
-            Request::Load => MailboxActivity::Load,
-            Request::Save(_) => MailboxActivity::Save,
-            Request::Delete(_) => MailboxActivity::Delete,
-            Request::Fetch { .. } => MailboxActivity::Fetch,
-        });
-        if matches!(request, Request::Fetch { .. }) {
-            self.mailbox.code = None;
-        }
+        self.mailbox.mail = None;
         self.mailbox.busy = true;
-        self.mailbox.message = Some(
-            match &request {
-                Request::Fetch { .. } => "正在获取邮件验证码…",
-                Request::Load => "正在加载邮箱…",
-                Request::Save(_) => "正在保存邮箱…",
-                Request::Delete(_) => "正在删除邮箱…",
-            }
-            .into(),
-        );
+        self.mailbox.failed = false;
+        self.mailbox.message = match &request {
+            Request::Load => "正在加载邮箱…",
+            Request::Import(_) => "正在保存邮箱…",
+            Request::Delete(_) => "正在删除邮箱…",
+            Request::Fetch(_) => "正在读取最新邮件…",
+        }
+        .into();
         let paths = self.store_paths.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -199,61 +133,51 @@ impl SessionView {
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.mailbox.busy = false;
-                this.mailbox.activity = None;
                 match result {
                     Ok(outcome) => {
                         if let Some(accounts) = outcome.accounts {
                             let selected = outcome
                                 .selected
                                 .or_else(|| this.mailbox.select.read(cx).selected_value().cloned())
-                                .filter(|id| accounts.iter().any(|account| &account.id == id))
-                                .or_else(|| accounts.first().map(|account| account.id.clone()));
-                            let choices = accounts
-                                .iter()
-                                .map(|account| MailboxChoice {
-                                    id: account.id.clone(),
-                                    email: account.email.clone(),
-                                })
-                                .collect();
+                                .filter(|id| accounts.iter().any(|a| &a.id == id))
+                                .or_else(|| accounts.first().map(|a| a.id.clone()));
                             this.mailbox.select.update(cx, |select, cx| {
-                                select.set_items(choices, window, cx);
-                                if let Some(selected) = &selected {
-                                    select.set_selected_value(selected, window, cx);
-                                } else {
-                                    select.set_selected_index(None, window, cx);
+                                select.set_items(accounts.clone(), window, cx);
+                                select.set_selected_index(None, window, cx);
+                                if let Some(id) = selected {
+                                    select.set_selected_value(&id, window, cx);
                                 }
                             });
-                            if accounts.is_empty() {
-                                this.mailbox.source = MailboxSource::Pasted;
-                            }
                             this.mailbox.accounts = accounts;
+                            if this.mailbox.accounts.is_empty() {
+                                this.mailbox.tab = MailboxTab::Accounts;
+                            }
+                        }
+                        if outcome.imported > 0 {
+                            this.mailbox
+                                .credentials_text
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.mailbox.tab = MailboxTab::Fetch;
+                        }
+                        if let Some(mail) = outcome.mail {
+                            this.mailbox.body.update(cx, |input, cx| {
+                                input.set_value(mail.body.clone(), window, cx)
+                            });
+                            this.mailbox.code_input.update(cx, |input, cx| {
+                                input.set_value(mail.code.clone().unwrap_or_default(), window, cx)
+                            });
+                            this.mailbox.mail = Some(mail);
                         }
                         this.mailbox.message = outcome.message;
-                        this.mailbox.failed = outcome.failed;
-                        if let Some(code) = outcome.code {
-                            this.mailbox.code_input.update(cx, |input, cx| {
-                                input.set_value(code.1.clone(), window, cx)
-                            });
-                            this.mailbox.code = Some(code);
-                        }
-                        if clear_form {
-                            for input in [
-                                &this.mailbox.email,
-                                &this.mailbox.password,
-                                &this.mailbox.client_id,
-                                &this.mailbox.refresh_token,
-                            ] {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                            }
+                        this.mailbox.failed = false;
+                        if this.mailbox.open {
+                            this.focus_mailbox_input(window, cx);
                         }
                     }
-                    Err(message) => {
+                    Err(error) => {
+                        this.mailbox.message = error;
                         this.mailbox.failed = true;
-                        this.mailbox.message = Some(message.into());
                     }
-                }
-                if loading_accounts && this.mailbox.open {
-                    this.focus_mailbox_input(window, cx);
                 }
                 cx.notify();
             });
@@ -261,27 +185,12 @@ impl SessionView {
         .detach();
         cx.notify();
     }
-
-    fn save_mailbox(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let mailbox = MailboxDraft {
-            email: self.mailbox.email.read(cx).value().trim().to_owned(),
-            password: self.mailbox.password.read(cx).value().to_string(),
-            client_id: self.mailbox.client_id.read(cx).value().trim().to_owned(),
-            refresh_token: self
-                .mailbox
-                .refresh_token
-                .read(cx)
-                .value()
-                .trim()
-                .to_owned(),
+    fn fetch_mail_code(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.mailbox.select.read(cx).selected_value().cloned() else {
+            return;
         };
-        self.run_mailbox_request(Request::Save(mailbox), cx);
+        self.run_mailbox_request(Request::Fetch(id), cx);
     }
-
-    fn delete_mailbox(&mut self, id: &str, _window: &mut Window, cx: &mut Context<Self>) {
-        self.run_mailbox_request(Request::Delete(id.to_owned()), cx);
-    }
-
     fn confirm_delete_mailbox(
         &mut self,
         id: String,
@@ -289,77 +198,32 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entity = cx.entity();
+        let owner = cx.entity();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
+            let owner = owner.clone();
             let id = id.clone();
             alert
-                .title("删除邮箱？")
-                .description(format!("删除 {email} 后，它会从邮箱列表中移除。"))
+                .title("删除邮箱")
+                .description(format!("删除 {email} 的本地记录？"))
                 .confirm()
-                .on_ok(move |_, window, cx| {
-                    entity.update(cx, |this, cx| this.delete_mailbox(&id, window, cx));
+                .on_ok(move |_, _, cx| {
+                    owner.update(cx, |this, cx| {
+                        this.run_mailbox_request(Request::Delete(id.clone()), cx)
+                    });
                     true
                 })
         });
     }
-
-    fn fetch_mail_code(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.mailbox.busy {
-            return;
-        }
-        let mailbox = match self.mailbox.source {
-            MailboxSource::Saved => {
-                let selected = self.mailbox.select.read(cx).selected_value();
-                let Some(account) = self
-                    .mailbox
-                    .accounts
-                    .iter()
-                    .find(|account| Some(&account.id) == selected)
-                else {
-                    self.mailbox.failed = true;
-                    self.mailbox.message = Some("请选择邮箱".into());
-                    cx.notify();
-                    return;
-                };
-                MailboxDraft {
-                    email: account.email.clone(),
-                    password: account.password.clone(),
-                    client_id: account.client_id.clone(),
-                    refresh_token: account.refresh_token.clone(),
-                }
-            }
-            MailboxSource::Pasted => {
-                let text = self.mailbox.credentials_text.read(cx).value();
-                let Ok((email, password, client_id, refresh_token)) = parse_mailbox_text(&text)
-                else {
-                    self.mailbox.failed = true;
-                    self.mailbox.message = Some("邮箱资料格式不正确，请按示例填写".into());
-                    cx.notify();
-                    return;
-                };
-                MailboxDraft {
-                    email,
-                    password,
-                    client_id,
-                    refresh_token,
-                }
-            }
-        };
-        self.run_mailbox_request(
-            Request::Fetch {
-                mailbox,
-                save: self.mailbox.source == MailboxSource::Pasted && self.mailbox.save_on_fetch,
-            },
-            cx,
-        );
-    }
-
     pub(super) fn render_mailbox_launcher(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::ui::toggle_icon_button("mailbox-open", IconName::Inbox, "邮箱", self.mailbox.open, cx)
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_mailbox_panel(window, cx)))
+        crate::ui::toggle_icon_button(
+            "mailbox-open",
+            IconName::Inbox,
+            "邮箱",
+            self.mailbox.open,
+            cx,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_mailbox_panel(window, cx)))
     }
-
     pub(super) fn render_mailbox_panel(
         &self,
         width: f32,
@@ -381,11 +245,9 @@ impl SessionView {
             .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
             .child(
                 crate::ui::tool_actions()
-                    .gap_1()
                     .child(
                         TabBar::new("mailbox-tabs")
                             .underline()
-                            .flex_shrink_0()
                             .selected_index(if self.mailbox.tab == MailboxTab::Fetch {
                                 0
                             } else {
@@ -394,16 +256,12 @@ impl SessionView {
                             .children(
                                 [
                                     ("获取邮件", IconName::Inbox),
-                                    ("邮箱列表", IconName::Folder),
+                                    ("邮箱管理", IconName::Folder),
                                 ]
                                 .map(|(label, icon)| {
-                                    Tab::new().aria_label(label).child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(Icon::new(icon))
-                                            .child(label),
-                                    )
+                                    Tab::new()
+                                        .aria_label(label)
+                                        .child(h_flex().gap_2().child(Icon::new(icon)).child(label))
                                 }),
                             )
                             .on_click(cx.listener(|this, index: &usize, window, cx| {
@@ -417,6 +275,19 @@ impl SessionView {
                             })),
                     )
                     .child(div().flex_1())
+                    .child(
+                        crate::ui::icon_button(
+                            "mailbox-refresh",
+                            FunctionIcon::Refresh,
+                            "刷新邮箱列表",
+                        )
+                        .disabled(self.mailbox.busy)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.run_mailbox_request(Request::Load, cx)
+                            }),
+                        ),
+                    )
                     .child(
                         crate::ui::icon_button("mailbox-close", IconName::Close, "关闭邮箱")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -432,220 +303,122 @@ impl SessionView {
                 panel.child(crate::ui::loading(
                     "mailbox-loading",
                     "正在处理…",
-                    self.mailbox.message.clone().unwrap_or_default().into(),
+                    self.mailbox.message.clone().into(),
                     cx,
                 ))
             })
-            .when(!self.mailbox.busy, |panel| {
-                panel.when_some(self.mailbox.message.clone(), |panel, message| {
+            .when(
+                !self.mailbox.busy && !self.mailbox.message.is_empty(),
+                |panel| {
                     panel.child(if self.mailbox.failed {
-                        Alert::error("mailbox-status", message)
+                        Alert::error("mailbox-status", self.mailbox.message.clone())
                     } else {
-                        Alert::success("mailbox-status", message)
+                        Alert::info("mailbox-status", self.mailbox.message.clone())
                     })
-                })
-            })
+                },
+            )
     }
-
     fn render_mail_fetch(&self, cx: &mut Context<Self>) -> AnyElement {
         crate::ui::tool_section()
             .child(
-                RadioGroup::horizontal("mailbox-source")
-                    .disabled(self.mailbox.busy)
-                    .selected_index(Some(if self.mailbox.source == MailboxSource::Saved {
-                        0
-                    } else {
-                        1
-                    }))
-                    .children(
-                        [
-                            ("mailbox-source-saved", "选择邮箱"),
-                            ("mailbox-source-pasted", "粘贴资料"),
-                        ]
-                        .map(|(id, label)| Radio::new(id).label(label)),
-                    )
-                    .on_click(cx.listener(|this, index: &usize, window, cx| {
-                        if this.mailbox.busy {
-                            return;
-                        }
-                        this.mailbox.source = if *index == 0 {
-                            MailboxSource::Saved
-                        } else {
-                            MailboxSource::Pasted
-                        };
-                        this.mailbox.code = None;
-                        this.mailbox.message = None;
-                        this.mailbox.failed = false;
-                        this.focus_mailbox_input(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .when(self.mailbox.source == MailboxSource::Saved, |panel| {
-                panel
-                    .child(
-                        Form::vertical().child(
-                            Field::new().label("邮箱").child(
-                                Select::new(&self.mailbox.select)
-                                    .accessibility_label("选择邮箱")
-                                    .placeholder("请选择邮箱")
-                                    .disabled(
-                                        self.mailbox.accounts.is_empty() || self.mailbox.busy,
-                                    ),
-                            ),
-                        ),
-                    )
-                    .when(
-                        self.mailbox.accounts.is_empty() && !self.mailbox.busy,
-                        |panel| {
-                            panel.child(crate::ui::empty_state(
-                                "暂无邮箱，可切换到粘贴资料获取邮件。",
-                                cx,
-                            ))
-                        },
-                    )
-            })
-            .when(self.mailbox.source == MailboxSource::Pasted, |panel| {
-                panel.child(
-                    Form::vertical().child(
-                        Field::new()
-                            .label("邮箱资料")
-                            .description("格式：邮箱----密码----客户端ID----刷新令牌")
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .debug_selector(|| "mailbox-input-area".into())
-                                    .child(
-                                        Textarea::new(&self.mailbox.credentials_text)
-                                            .aria_label("邮箱资料")
-                                            .readonly(self.mailbox.busy)
-                                            .h(px(100.)),
-                                    ),
-                            ),
+                Form::vertical().child(
+                    Field::new().label("邮箱").child(
+                        Select::new(&self.mailbox.select)
+                            .accessibility_label("选择已保存邮箱")
+                            .placeholder("请选择邮箱")
+                            .disabled(self.mailbox.busy || self.mailbox.accounts.is_empty()),
                     ),
-                )
-            })
+                ),
+            )
             .child(
-                crate::ui::tool_actions()
-                    .when(self.mailbox.source == MailboxSource::Pasted, |row| {
-                        row.child(
-                            Checkbox::new("mailbox-save-on-fetch")
-                                .checked(self.mailbox.save_on_fetch)
-                                .disabled(self.mailbox.busy)
-                                .label("保存邮箱")
-                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                    this.mailbox.save_on_fetch = *checked;
-                                    cx.notify();
-                                })),
+                crate::ui::tool_actions().justify_end().child(
+                    Button::new("mailbox-fetch-code")
+                        .primary()
+                        .label("获取最新邮件")
+                        .disabled(
+                            self.mailbox.busy
+                                || self.mailbox.select.read(cx).selected_value().is_none(),
                         )
-                    })
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("mailbox-fetch-code")
-                            .primary()
-                            .loading(self.mailbox.activity == Some(MailboxActivity::Fetch))
-                            .label("获取邮件")
-                            .disabled(
-                                self.mailbox.busy
-                                    || (self.mailbox.source == MailboxSource::Saved
-                                        && self.mailbox.accounts.is_empty()),
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.fetch_mail_code(window, cx)),
-                            ),
-                    ),
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch_mail_code(cx))),
+                ),
             )
-            .when_some(self.mailbox.code.clone(), |panel, (email, code)| {
+            .when(self.mailbox.accounts.is_empty(), |panel| {
+                panel.child(crate::ui::empty_state(
+                    "请先在邮箱管理中粘贴并保存邮箱资料。",
+                    cx,
+                ))
+            })
+            .when_some(self.mailbox.mail.as_ref(), |panel, mail| {
+                let code = mail.code.clone();
+                let date = chrono::DateTime::parse_from_rfc3339(&mail.received_at)
+                    .or_else(|_| chrono::DateTime::parse_from_rfc2822(&mail.received_at))
+                    .map(|date| {
+                        date.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|_| mail.received_at.clone());
                 panel.child(
                     crate::ui::tool_section()
-                        .child(crate::typography::caption(email, cx).text_ellipsis())
-                        .child(
-                            crate::ui::tool_actions()
-                                .child(crate::typography::label("验证码", cx))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(&self.mailbox.code_input).readonly(true)),
-                                )
-                                .child(
-                                    Button::new("mailbox-copy-code")
-                                        .ghost()
-                                        .icon(IconName::Copy)
-                                        .accessibility_label("复制验证码")
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                code.clone(),
-                                            ))
-                                        }),
-                                ),
-                        ),
+                        .child(crate::typography::label(
+                            if mail.subject.is_empty() {
+                                "无标题".to_owned()
+                            } else {
+                                mail.subject.clone()
+                            },
+                            cx,
+                        ))
+                        .child(crate::typography::caption(mail.sender.clone(), cx).text_ellipsis())
+                        .child(crate::typography::caption(date, cx))
+                        .when_some(code, |panel, code| {
+                            panel.child(
+                                crate::ui::tool_actions()
+                                    .child(crate::typography::label("验证码", cx))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.mailbox.code_input).readonly(true),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new("mailbox-copy-code")
+                                            .ghost()
+                                            .icon(IconName::Copy)
+                                            .accessibility_label("复制完整验证码")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    code.clone(),
+                                                ))
+                                            }),
+                                    ),
+                            )
+                        })
+                        .child(Textarea::new(&self.mailbox.body).readonly(true)),
                 )
             })
             .into_any_element()
     }
-
     fn render_mail_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
         crate::ui::tool_section()
-            .child(div().text_sm().font_semibold().child("添加邮箱"))
-            .child(
-                Form::vertical()
-                    .child(
-                        Field::new()
-                            .label("邮箱")
-                            .child(Input::new(&self.mailbox.email).readonly(self.mailbox.busy)),
-                    )
-                    .child(
-                        Field::new()
-                            .label("邮箱密码")
-                            .child(Input::new(&self.mailbox.password).readonly(self.mailbox.busy)),
-                    )
-                    .child(
-                        Field::new()
-                            .label("客户端 ID")
-                            .child(Input::new(&self.mailbox.client_id).readonly(self.mailbox.busy)),
-                    )
-                    .child(Field::new().label("刷新令牌").child(
-                        Input::new(&self.mailbox.refresh_token).readonly(self.mailbox.busy),
-                    )),
-            )
-            .child(
-                crate::ui::tool_actions().justify_end().child(
-                    Button::new("mailbox-save-account")
-                        .primary()
-                        .label("保存邮箱")
-                        .loading(self.mailbox.activity == Some(MailboxActivity::Save))
-                        .disabled(self.mailbox.busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.save_mailbox(window, cx))),
-                ),
-            )
-            .child(div().text_sm().font_semibold().child("已保存邮箱"))
+            .child(Form::vertical().child(Field::new().label("导入邮箱")
+                .description("每行一条：邮箱----密码----客户端ID----刷新令牌；可追加----备用邮箱----备用邮箱密码。保存后无需重复填写。")
+                .child(Textarea::new(&self.mailbox.credentials_text).readonly(self.mailbox.busy))))
+            .child(crate::ui::tool_actions().justify_end().child(Button::new("mailbox-save-account").primary().label("导入并保存")
+                .disabled(self.mailbox.busy||self.mailbox.credentials_text.read(cx).value().trim().is_empty())
+                .on_click(cx.listener(|this,_,_,cx| {let text=this.mailbox.credentials_text.read(cx).value().to_string();this.run_mailbox_request(Request::Import(text),cx);}))))
+            .child(crate::typography::label(format!("已保存邮箱（{}）",self.mailbox.accounts.len()),cx))
             .children(self.mailbox.accounts.iter().map(|account| {
-                let id = account.id.clone();
-                let email = account.email.clone();
+                let id=account.id.clone();let fetch_id=id.clone();let email=account.email.clone();
                 crate::ui::tool_actions()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .text_ellipsis()
-                            .child(email.clone()),
-                    )
-                    .child(
-                        Button::new(format!("mailbox-delete-{id}"))
-                            .ghost()
-                            .icon(IconName::Delete)
-                            .accessibility_label(format!("删除 {email}"))
-                            .disabled(self.mailbox.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.confirm_delete_mailbox(id.clone(), email.clone(), window, cx)
-                            })),
-                    )
+                    .child(div().flex_1().min_w_0().text_sm().text_ellipsis().child(email.clone()))
+                    .child(Button::new(format!("mailbox-read-{id}")).ghost().icon(IconName::Inbox).accessibility_label("获取邮件")
+                        .disabled(self.mailbox.busy).on_click(cx.listener(move |this,_,window,cx| {
+                            this.mailbox.select.update(cx,|select,cx|select.set_selected_value(&fetch_id,window,cx));
+                            this.mailbox.tab=MailboxTab::Fetch;this.run_mailbox_request(Request::Fetch(fetch_id.clone()),cx);
+                        })))
+                    .child(Button::new(format!("mailbox-delete-{id}")).ghost().icon(IconName::Delete).accessibility_label("删除邮箱")
+                        .disabled(self.mailbox.busy).on_click(cx.listener(move |this,_,window,cx|this.confirm_delete_mailbox(id.clone(),email.clone(),window,cx))))
             }))
-            .when(self.mailbox.accounts.is_empty(), |panel| {
-                panel.child(crate::ui::empty_state("暂无邮箱", cx))
-            })
+            .when(self.mailbox.accounts.is_empty(),|panel|panel.child(crate::ui::empty_state("暂无邮箱",cx)))
             .into_any_element()
     }
 }

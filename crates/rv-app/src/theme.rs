@@ -66,6 +66,8 @@ pub fn hover(cx: &App) -> Hsla {
 pub fn accent(cx: &App) -> Hsla {
     cx.theme().primary
 }
+pub fn backup_phone_chart(cx: &App) -> Hsla { cx.theme().muted_foreground }
+pub fn backup_rv_chart(cx: &App) -> Hsla { cx.theme().primary }
 pub fn success(cx: &App) -> Hsla {
     cx.theme().success
 }

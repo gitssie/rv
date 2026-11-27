@@ -473,8 +473,18 @@ impl SessionView {
         self.local_cursor.set_hidden(hidden);
     }
 
+    pub(crate) fn external_registration_busy(&self) -> bool {
+        self.req.connection_id.is_some_and(rv_registration::device_busy)
+    }
+    pub(crate) fn registration_can_start(&self) -> bool {
+        !self.functions.registration_busy() && !self.functions.busy_for_external_registration()
+            && !self.app_environment_busy() && !self.apps.mutations_pending()
+            && !self.clipboard_transfer.busy() && !self.unlock.blocks_input()
+            && self.buttons == 0
+    }
+
     fn view_only(&self) -> bool {
-        self.req.view_only || self.functions.registration_busy()
+        self.req.view_only || self.functions.registration_busy() || self.external_registration_busy()
     }
 
     fn host(&self) -> String {

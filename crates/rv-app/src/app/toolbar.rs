@@ -77,6 +77,10 @@ impl AddressBookApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_chat(window,cx))),
                 ),
             )
+            .child(Button::new("registration-open")
+                .occlude().ghost().icon(IconName::Network).tooltip("Vinted 注册")
+                .accessibility_label("Vinted 注册").selected(self.registration.open)
+                .on_click(cx.listener(|this,_,window,cx|this.open_registration(window,cx))))
             .child(div().flex_1())
             .child(
                 h_flex()

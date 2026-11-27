@@ -1,3 +1,6 @@
+#[path = "backup_overview.rs"]
+mod backup_overview;
+pub(super) use backup_overview::{BackupStatistics, BackupSyncProgress};
 use super::*;
 use crate::assets::AppActionIcon;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
@@ -91,6 +94,7 @@ pub(super) struct AppToolbar {
     fallback_icons: HashMap<String, Arc<AppIconImage>>,
     requested: HashSet<String>,
     home_icon_ids: Vec<String>,
+    pub(super) backup_sync: Option<BackupSyncProgress>,
     pub(super) cache_paths: Option<rv_core::StorePaths>,
     busy: HashSet<String>,
     foreground: Option<String>,
@@ -129,6 +133,7 @@ impl AppToolbar {
             fallback_icons: bundled_app_icons(),
             requested: HashSet::new(),
             home_icon_ids: vec![],
+            backup_sync: None,
             cache_paths: None,
             busy: HashSet::new(),
             foreground: None,
@@ -325,6 +330,7 @@ impl SessionView {
         match event {
             AppEvent::Profile(profile) => {
                 let owner = cx.entity().entity_id();
+                let app_id = profile.app_id.clone();
                 if let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) {
                     let view = cx.entity().downgrade();
                     book.update(cx, |book, cx| {
@@ -334,11 +340,13 @@ impl SessionView {
                             self.req.connection_id,
                             owner,
                             move |saved, progress, cx| {
-                                let _ = view.update(cx, |view, cx| view.backup_profile_result(saved, None, progress, cx));
+                                let _ = view.update(cx, |view, cx| view.backup_profile_result(&app_id, saved, None, progress, cx));
                             },
                             cx,
                         )
                     });
+                } else {
+                    self.backup_profile_result(&profile.app_id, false, None, None, cx);
                 }
             }
             AppEvent::DeviceInfo(info) => {
@@ -515,7 +523,7 @@ impl SessionView {
                             None
                         })
                     });
-                    self.backup_profile_result(false, Some(&message), progress, cx);
+                    self.backup_profile_result(app_id, false, Some(&message), progress, cx);
                 }
                 if let AppCommand::Karing(request) = &command {
                     self.karing_failure(request.id, message, cx);

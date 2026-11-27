@@ -2,9 +2,9 @@
 use super::*;
 use crate::{assets::FunctionIcon, theme};
 use chrono::{DateTime, Local};
-use gpui_component::{Icon, Sizable, StyledExt, h_flex, tooltip::Tooltip};
+use gpui_component::{Icon, Sizable, StyledExt, h_flex, tooltip::Tooltip, v_flex};
 
-fn expiry_text(name: &str, time: Option<i64>, now: i64) -> (String, String, bool) {
+fn expiry_text(time: Option<i64>, now: i64) -> (String, String, bool) {
     let date = time
         .and_then(|v| DateTime::from_timestamp(v, 0))
         .map(|v| v.with_timezone(&Local));
@@ -15,12 +15,12 @@ fn expiry_text(name: &str, time: Option<i64>, now: i64) -> (String, String, bool
     let detail = date
         .map(|v| {
             format!(
-                "{name} · {}{}",
+                "{}{}",
                 v.format("%Y-%m-%d %H:%M:%S %Z"),
                 if expired { " · 已过期" } else { "" }
             )
         })
-        .unwrap_or_else(|| format!("{name} · 未提供过期时间"));
+        .unwrap_or_else(|| "未提供过期时间".into());
     (label, detail, expired)
 }
 pub(super) fn token_indicator(
@@ -30,10 +30,8 @@ pub(super) fn token_indicator(
     cx: &App,
 ) -> AnyElement {
     let now = super::super::unix_now();
-    let (access, access_detail, access_expired) = expiry_text("Access Token", expiry.access, now);
-    let (refresh, refresh_detail, refresh_expired) =
-        expiry_text("Refresh Token", expiry.refresh, now);
-    let tooltip = format!("{access_detail}\n{refresh_detail}");
+    let (access, access_detail, access_expired) = expiry_text(expiry.access, now);
+    let (refresh, refresh_detail, refresh_expired) = expiry_text(expiry.refresh, now);
     let icon_color = match expiry.access {
         Some(time) if time > now => theme::success(cx),
         Some(_) => theme::danger(cx),
@@ -46,7 +44,25 @@ pub(super) fn token_indicator(
         .flex_shrink_0()
         .text_xs()
         .font_normal()
-        .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        .tooltip(move |window, cx| {
+            let access_detail = access_detail.clone();
+            let refresh_detail = refresh_detail.clone();
+            Tooltip::element(move |_, _| {
+                v_flex().gap_1().children([
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(FunctionIcon::Key).small())
+                        .child(access_detail.clone()),
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(FunctionIcon::Refresh).small())
+                        .child(refresh_detail.clone()),
+                ])
+            })
+            .build(window, cx)
+        })
         .child(
             Icon::new(FunctionIcon::Shield)
                 .small()

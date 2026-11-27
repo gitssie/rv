@@ -470,11 +470,11 @@ fn backup_cards_deduplicate_and_edit_persisted_notes(cx: &mut TestAppContext) {
     let id = "C9EB7804-2062-4519-AC8D-6F68972574F3";
     let reply = serde_json::json!({"bundle_id":"lt.manodrabuziai.fr","backups":[{"kind":"snapshot","backup_id":"snapshot:1","idfv":id,"display_name":"店铺","note":"来自手机"}]});
     app.update(cx, |app, cx| {
-        app.sync_phone_backups(device_id, "lt.manodrabuziai.fr", &reply, cx)
+        app.sync_phone_backups(device_id, "lt.manodrabuziai.fr", &reply, cx.entity().entity_id(), |_, _| {}, cx)
     });
     cx.run_until_parked();
     app.update(cx, |app, cx| {
-        app.sync_phone_backups(device_id, "lt.manodrabuziai.fr", &reply, cx)
+        app.sync_phone_backups(device_id, "lt.manodrabuziai.fr", &reply, cx.entity().entity_id(), |_, _| {}, cx)
     });
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.home.apps.len(), 1));
@@ -1188,13 +1188,12 @@ fn rv_takeover_confirmation_is_direct_and_cancel_has_no_effect(
                 icon: crate::assets::FunctionIcon::Monitor,
                 device: "iPhone7Plus".into(),
                 activate_on_phone: false,
-                reset_active_on_rv: true,
                 activation_submitted: false,
                 backup: "fixture backup".into(),
             },
             window,
             cx,
-            move |_, _, _, _, _| receiver.set(receiver.get() + 1),
+            move |_, _, _, _| receiver.set(receiver.get() + 1),
         )
     });
     cx.update(|window,cx|window.draw(cx).clear(cx));
@@ -1211,13 +1210,12 @@ fn rv_takeover_confirmation_is_direct_and_cancel_has_no_effect(
                 icon: crate::assets::FunctionIcon::Monitor,
                 device: "iPhone7Plus".into(),
                 activate_on_phone: false,
-                reset_active_on_rv: true,
                 activation_submitted: false,
                 backup: "fixture backup".into(),
             },
             window,
             cx,
-            move |_, _, _, _, _| receiver.set(receiver.get() + 1),
+            move |_, _, _, _| receiver.set(receiver.get() + 1),
         )
     });
     cx.simulate_keystrokes("escape");
@@ -1492,6 +1490,8 @@ fn compact_shop_list_keeps_product_refresh_in_preview_and_actions_aligned(cx: &m
         assert!(row.size.height<=px(72.),"compact row was {:?}, empty {:?}, product {:?}, actions {:?}",row.size.height,empty.size.height,product.size,actions.size);
         assert_eq!(row.size.height,empty.size.height,"product presence must not add a second section");
         assert!(refresh.left()>=product.left() && refresh.right()<=product.right(),"refresh stays inside product");
+        let title=cx.debug_bounds("product-title-fixture-product").unwrap();
+        assert!((refresh.center().y-title.center().y).abs()<=px(1.),"refresh must align with the product title");
         assert!(refresh.right()<actions.left());
         assert!(actions.right()<=row.right());
         assert_eq!(actions.right(),empty_actions.right());
@@ -1703,8 +1703,8 @@ fn phone_handoff_activation_checkbox_defaults_on_and_can_be_unchecked(cx: &mut T
         cx.update(|window,cx| crate::ui::confirm_execution_handoff(
             crate::ui::ExecutionHandoffPrompt {
                 title:"交给手机",description:crate::ui::PHONE_HANDOFF_DESCRIPTION,
-                icon:crate::assets::FunctionIcon::Smartphone,device:"fixture".into(),backup:"backup".into(),activate_on_phone:true,reset_active_on_rv:false,activation_submitted:false,
-            },window,cx,move|activate,discard,_,_,_| result.set(Some((activate,discard))),
+                icon:crate::assets::FunctionIcon::Smartphone,device:"fixture".into(),backup:"backup".into(),activate_on_phone:true,activation_submitted:false,
+            },window,cx,move|activate,discard,_,_| result.set(Some((activate,discard))),
         ));
         cx.update(|window,cx|window.draw(cx).clear(cx));
         assert!(cx.debug_bounds("handoff-activate").is_some());
@@ -1716,25 +1716,22 @@ fn phone_handoff_activation_checkbox_defaults_on_and_can_be_unchecked(cx: &mut T
 }
 
 #[gpui::test]
-fn rv_takeover_backup_reset_checkbox_defaults_on_and_can_be_unchecked(cx: &mut TestAppContext) {
+fn rv_takeover_confirmation_has_no_backup_reset_checkbox(cx: &mut TestAppContext) {
     use std::{cell::Cell, rc::Rc};
     let (_app,cx,_dir)=setup(cx,vec![]);
-    for unchecked in [false,true] {
-        let selected=Rc::new(Cell::new(None));let receiver=selected.clone();
-        cx.update(|window,cx| crate::ui::confirm_execution_handoff(
-            crate::ui::ExecutionHandoffPrompt {
-                title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,
-                icon:crate::assets::FunctionIcon::Monitor,device:"fixture".into(),backup:"backup".into(),
-                activate_on_phone:false,reset_active_on_rv:true,activation_submitted:false,
-            },window,cx,move|activate,discard,reset,_,_| {
-                assert!(!activate && !discard);receiver.set(Some(reset));
-            },
-        ));
-        cx.update(|window,cx|window.draw(cx).clear(cx));
-        assert!(cx.debug_bounds("handoff-backup-reset").is_some());
-        assert!(cx.debug_bounds("handoff-activate").is_none());
-        if unchecked {click(cx,"handoff-backup-reset");}
-        click(cx,"handoff-confirm");
-        assert_eq!(selected.get(),Some(!unchecked));
-    }
+    let confirmed=Rc::new(Cell::new(false));let receiver=confirmed.clone();
+    cx.update(|window,cx| crate::ui::confirm_execution_handoff(
+        crate::ui::ExecutionHandoffPrompt {
+            title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,
+            icon:crate::assets::FunctionIcon::Monitor,device:"fixture".into(),backup:"backup".into(),
+            activate_on_phone:false,activation_submitted:false,
+        },window,cx,move|activate,discard,_,_| {
+            assert!(!activate && !discard);receiver.set(true);
+        },
+    ));
+    cx.update(|window,cx|window.draw(cx).clear(cx));
+    assert!(cx.debug_bounds("handoff-backup-reset").is_none());
+    assert!(cx.debug_bounds("handoff-activate").is_none());
+    click(cx,"handoff-confirm");
+    assert!(confirmed.get());
 }

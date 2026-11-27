@@ -117,11 +117,11 @@ impl AddressBookApp {
         crate::ui::confirm_execution_handoff(
             crate::ui::ExecutionHandoffPrompt {
                 title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,icon:FunctionIcon::Monitor,
-                activate_on_phone:false,reset_active_on_rv:true,activation_submitted:false,device:self.takeover_phone_name(link.device_id),backup:link.title.clone(),
-            },window,cx,move|_,_,reset,_,cx|owner.update(cx,|this,cx|this.start_shop_rv_takeover(id.clone(),link.clone(),reset,cx)),
+                activate_on_phone:false,activation_submitted:false,device:self.takeover_phone_name(link.device_id),backup:link.title.clone(),
+            },window,cx,move|_,_,_,cx|owner.update(cx,|this,cx|this.start_shop_rv_takeover(id.clone(),link.clone(),cx)),
         );
     }
-    fn start_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,reset:bool,cx:&mut Context<Self>) {
+    fn start_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,cx:&mut Context<Self>) {
         let Some(view)=self.home.controls.get(&link.device_id).map(|control|control.view.clone()) else {
             self.set_error_status("请先连接关联手机",cx);return;
         };
@@ -133,7 +133,7 @@ impl AddressBookApp {
             Err(error)=>{self.set_error_status(error.to_string(),cx);return;},
         };
         let owner=view.entity_id();
-        match self.prepare_rv_takeover(&id,&bundle,&link.backup_id,link.device_id,owner,reset,cx) {
+        match self.prepare_rv_takeover(&id,&bundle,&link.backup_id,link.device_id,owner,cx) {
             Ok(command)=>{
                 if !view.update(cx,|view,cx|view.handoff_backup(command,cx)) {
                     self.rv_takeover_finished(&id,owner,Some("手机控制未就绪，请重新连接后重试"),cx);
@@ -173,13 +173,12 @@ impl AddressBookApp {
                 icon: FunctionIcon::Smartphone,
                 device,
                 activate_on_phone: true,
-                reset_active_on_rv: false,
                 activation_submitted,
                 backup: link.title.clone(),
             },
             window,
             cx,
-            move |activate, discard, _, _, cx| {
+            move |activate, discard, _, cx| {
                 owner.update(cx, |this, cx| {
                     this.start_phone_handoff(id.clone(), link.clone(), activate, discard, cx)
                 });
@@ -276,7 +275,6 @@ impl AddressBookApp {
         backup: &str,
         device: ConnectionId,
         owner: EntityId,
-        reset: bool,
         cx: &mut Context<Self>,
     ) -> Result<rv_session::AppCommand, String> {
         if self.read_only || rv_business::strategy(bundle).is_none()
@@ -292,7 +290,9 @@ impl AddressBookApp {
                 let execution = store.execution(id)?;
                 store.validate_rv_takeover(id, device, &execution.operation_id)?;
                 Ok(rv_session::AppCommand::TakeoverBackup {
-                    backup_and_reset_active: reset,
+                    // The phone rechecks active IDFV: save/reset only this target
+                    // when active; otherwise adopt the existing saved backup.
+                    backup_and_reset_active: true,
                     app_id: id.clone(),
                     bundle: bundle.into(),
                     backup: backup.into(),

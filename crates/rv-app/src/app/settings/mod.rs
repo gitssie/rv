@@ -22,6 +22,7 @@ pub(super) enum SettingsPage {
     AppleAccounts,
     Tasks,
     OfferRules,
+    Python,
 }
 pub(super) struct SettingsState {
     pub page: Option<SettingsPage>,
@@ -221,6 +222,7 @@ impl AddressBookApp {
         }
         self.load_proxy_manager(window, cx);
         self.load_apple_accounts(cx);
+        self.load_registration(window,cx);
         self.settings.page = Some(SettingsPage::General);
         self.settings.revision = self.settings.revision.wrapping_add(1);
         self.focus.focus(window, cx);
@@ -269,6 +271,7 @@ impl AddressBookApp {
         }
         match page {
             SettingsPage::General => self.render_general_settings(cx),
+            SettingsPage::Python => self.render_registration_environment(cx),
             SettingsPage::Proxies => self.render_proxy_manager(window, cx),
             SettingsPage::AppleAccounts => self.render_apple_accounts(cx),
             SettingsPage::Tasks => self.render_task_list(cx),
@@ -327,6 +330,13 @@ impl AddressBookApp {
                 let owner=owner.clone();
                 move|_,window,cx|owner.update(cx,|this,cx|this.render_settings_content(SettingsPage::OfferRules,window,cx))
             })));
+        let python=SettingPage::new("Python 环境")
+            .icon(IconName::SquareTerminal).resettable(false)
+            .header_style(&StyleRefinement::default().hidden())
+            .group(SettingGroup::new().item(SettingItem::render({
+                let owner=owner.clone();
+                move|_,window,cx|owner.update(cx,|this,cx|this.render_settings_content(SettingsPage::Python,window,cx))
+            })));
         let accounts = SettingPage::new("Apple ID")
             .icon(IconName::User)
             .resettable(false)
@@ -356,6 +366,7 @@ impl AddressBookApp {
                             SettingsPage::AppleAccounts => 2,
                             SettingsPage::Tasks => 3,
                             SettingsPage::OfferRules => 4,
+                            SettingsPage::Python => 5,
                         },
                         group_ix: None,
                     })
@@ -363,7 +374,8 @@ impl AddressBookApp {
                     .page(proxies)
                     .page(accounts)
                     .page(tasks)
-                    .page(offer_rules),
+                    .page(offer_rules)
+                    .page(python),
             )
             .into_any_element()
     }

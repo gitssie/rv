@@ -9,7 +9,7 @@ fn account_id<'a>(state: Option<&'a serde_json::Value>, domain: &str) -> Option<
         .filter(|id| !id.is_empty())
 }
 
-fn operation_account<'a>(
+pub(super) fn operation_account<'a>(
     spec: &OperationSpec,
     state: Option<&'a serde_json::Value>,
 ) -> Option<&'a str> {
@@ -356,6 +356,26 @@ impl SessionView {
         }
         match spec.id {
             "apple-query" => {
+                let storage = self.functions.result.as_ref()
+                    .and_then(|record| record["local_storage"]["apple_profile"].as_str());
+                match storage {
+                    Some("saved") => {
+                        content = content.child(crate::typography::caption("已读取的资料已保存到 Apple ID 记录", cx));
+                    }
+                    Some("failed") => {
+                        content = content.child(gpui_component::alert::Alert::warning(
+                            "apple-profile-save-failed",
+                            "资料读取成功，但保存到本地记录失败，请刷新查询重试。",
+                        ));
+                    }
+                    Some("account_not_registered") => {
+                        content = content.child(gpui_component::alert::Alert::warning(
+                            "apple-profile-account-missing",
+                            "资料读取成功，此 Apple ID 尚未保存在本地；请先保存登录资料，再刷新查询。",
+                        ));
+                    }
+                    _ => (),
+                }
                 for (domain, label) in [
                     ("identity", "Apple 账户"),
                     ("app_store", "App Store"),

@@ -33,7 +33,7 @@ impl FunctionUi {
 }
 impl SessionView {
     fn execute_registration(&mut self, cx: &mut Context<Self>) {
-        if self.functions.registration.busy
+        if self.external_registration_busy() || self.functions.registration.busy
             || !self.functions.available
             || self.req.view_only
             || self.phase != Phase::Connected

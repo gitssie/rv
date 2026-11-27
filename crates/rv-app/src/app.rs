@@ -22,6 +22,7 @@ mod home;
 mod layout;
 mod notifications;
 mod settings;
+mod registration;
 mod sidebar;
 mod toolbar;
 
@@ -89,6 +90,7 @@ pub struct AddressBookApp {
     home: home::HomeState,
     chat: chat::ChatState,
     settings: settings::SettingsState,
+    registration: registration::RegistrationState,
     window_controls: crate::window_controls::WindowControls,
     read_only: bool,
     search: Entity<InputState>,
@@ -204,11 +206,13 @@ impl AddressBookApp {
         let home = home::HomeState::new(book.paths(), window, cx);
         let chat = chat::ChatState::new(window, cx);
         let settings = settings::SettingsState::new(window, cx);
+        let registration = registration::RegistrationState::new(window, cx);
         let mut app = Self {
             book,
             home,
             chat,
             settings,
+            registration,
             window_controls: Default::default(),
             read_only,
             search,
@@ -287,29 +291,47 @@ impl AddressBookApp {
         device: ConnectionId,
         bundle: &str,
         result: &serde_json::Value,
+        owner: EntityId,
+        completion: impl FnOnce(Result<Vec<rv_core::workspace::AppId>, String>, &mut App) + 'static,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) {
         if self.read_only {
-            return false;
+            cx.defer(move |cx| completion(Err("Read-only workspace".into()), cx));
+            return;
         }
-        let changed=match rv_core::workspace::WorkspaceStore::open(self.book.paths())
-            .and_then(|mut store| store.sync_backups(device, bundle, result))
-        {
-            Ok(report) => {
-                if report.missing_idfv>0 {
-                    self.status=format!("{} 份备份未提供 IDFV，未生成卡片",report.missing_idfv).into();
+        let paths = self.book.paths().clone();
+        let bundle = bundle.to_owned();
+        let result = result.clone();
+        cx.spawn(async move |this, cx| {
+            let synced = cx.background_executor().spawn(async move {
+                let mut store = rv_core::workspace::WorkspaceStore::open(&paths)?;
+                let report = store.sync_backups(device, &bundle, &result)?;
+                let missing = store.missing_backup_states(device, &bundle)?;
+                Ok::<_, StoreError>((report, missing))
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                match synced {
+                    Ok((report, missing)) => {
+                        if report.missing_idfv > 0 {
+                            this.status = format!("{} 份备份未提供 IDFV，未生成卡片", report.missing_idfv).into();
+                        }
+                        // Reserve through the save callback, including across phone windows.
+                        let missing = missing.into_iter().filter(|id| {
+                            !this.home.backup_syncing.contains_key(id)
+                                && !this.home.handoff_running.contains_key(id)
+                        }).collect::<Vec<_>>();
+                        for id in &missing { this.home.backup_syncing.insert(id.clone(), (device, owner)); }
+                        cx.notify();
+                        cx.defer(move |cx| completion(Ok(missing), cx));
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Phone backup sync failed");
+                        this.set_error_status(format!("备份同步失败：{error}"), cx);
+                        cx.defer(move |cx| completion(Err(error.to_string()), cx));
+                    }
                 }
-                report.changed
-            }
-            Err(error) => {
-                tracing::error!(device_id = %device, bundle_id = bundle, error = %error,
-                    "Phone backup sync to virtual Apps failed");
-                self.status = format!("备份同步失败：{error}").into();
-                return false;
-            }
-        };
-        if changed { cx.notify(); }
-        true
+            });
+        }).detach();
     }
 
     fn persist(&mut self) {
@@ -903,7 +925,9 @@ impl AddressBookApp {
     }
 
     fn select(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.registration.execution.is_some() && self.registration.active_device != Some(id) { return; }
         self.selected = Some(id);
+        if self.registration.open&&self.registration.execution.is_none(){self.load_registration(window,cx);}
         self.focus.focus(window, cx);
         cx.notify();
     }

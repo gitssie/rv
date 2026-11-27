@@ -4,6 +4,7 @@ use chrono::{DateTime, Local};
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::{
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenuItem},
     switch::Switch,
     table::{Column, DataTable, TableDelegate, TableState},
 };
@@ -53,6 +54,9 @@ impl AppleAccountsView {
                 window,
                 cx,
             )
+            .cell_selectable(true)
+            .row_selectable(false)
+            .row_header(false)
         });
         Self {
             query,
@@ -72,36 +76,14 @@ fn timestamp(value: Option<i64>) -> String {
         })
         .unwrap_or_default()
 }
-impl TableDelegate for AppleAccountsTable {
-    fn columns_count(&self, _: &App) -> usize {
-        self.columns.len()
-    }
-    fn rows_count(&self, _: &App) -> usize {
-        self.rows.len()
-    }
-    fn column(&self, index: usize, _: &App) -> Column {
-        self.columns[index].clone()
-    }
-    fn render_td(
-        &mut self,
-        row: usize,
-        col: usize,
-        _: &mut Window,
-        _: &mut Context<TableState<Self>>,
-    ) -> impl IntoElement {
-        let account = &self.rows[row];
-        let secret = |value: &str| {
-            if value.is_empty() || self.show_passwords {
-                value.to_owned()
-            } else {
-                "••••••••".into()
-            }
-        };
-        let value = match col {
+impl AppleAccountsTable {
+    fn cell_value(&self, row: usize, col: usize) -> Option<String> {
+        let account = self.rows.get(row)?;
+        Some(match col {
             0 => account.apple_id.clone(),
-            1 => secret(&account.password),
-            2 => secret(&account.original_password),
-            3 => secret(account.pending_password.as_deref().unwrap_or_default()),
+            1 => account.password.clone(),
+            2 => account.original_password.clone(),
+            3 => account.pending_password.clone().unwrap_or_default(),
             4 => account.verification_code_url.clone().unwrap_or_default(),
             5 => account.device_id.clone().unwrap_or_default(),
             6 => match account.account_status {
@@ -131,9 +113,66 @@ impl TableDelegate for AppleAccountsTable {
             }
             13 => account.note.clone(),
             14 => account.last_error_message.clone().unwrap_or_default(),
-            _ => String::new(),
+            _ => return None,
+        })
+    }
+}
+impl TableDelegate for AppleAccountsTable {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+    fn column(&self, index: usize, _: &App) -> Column {
+        self.columns[index].clone()
+    }
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let value = self.cell_value(row, col).unwrap_or_default();
+        let display = if (1..=3).contains(&col) && !self.show_passwords && !value.is_empty() {
+            "••••••••".to_owned()
+        } else {
+            value.clone()
         };
-        div().text_sm().truncate().child(SharedString::from(value))
+        let apple_id = self
+            .rows
+            .get(row)
+            .map(|account| account.apple_id.as_str())
+            .unwrap_or("");
+        div()
+            .id(SharedString::from(format!(
+                "apple-account-cell-{apple_id}-{col}"
+            )))
+            .debug_selector(move || format!("apple-account-cell-{row}-{col}"))
+            .w_full()
+            .h_full()
+            .text_sm()
+            .truncate()
+            .child(SharedString::from(display))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|table, _, window, cx| table.focus_handle(cx).focus(window, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |table, _, window, cx| {
+                    table.focus_handle(cx).focus(window, cx);
+                    table.set_selected_cell(row, col, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .context_menu(move |menu, _, _| {
+                let value = value.clone();
+                menu.item(PopupMenuItem::new("复制").icon(IconName::Copy).on_click(
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(value.clone())),
+                ))
+            })
     }
     fn render_empty(
         &mut self,
@@ -144,6 +183,14 @@ impl TableDelegate for AppleAccountsTable {
     }
 }
 impl AddressBookApp {
+    fn copy_apple_account_cell(&self, cx: &mut Context<Self>) {
+        let table = self.settings.apple_accounts.table.read(cx);
+        if let Some((row, col)) = table.selected_cell()
+            && let Some(value) = table.delegate().cell_value(row, col)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(value));
+        }
+    }
     pub(super) fn subscribe_apple_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._subscriptions.push(cx.subscribe_in(
             &self.settings.apple_accounts.query,
@@ -162,23 +209,29 @@ impl AddressBookApp {
         let sequence = view.sequence;
         let paths = self.book.paths().clone();
         cx.spawn(async move |this, cx| {
-            let result = cx.background_executor().spawn(async move {
-                WorkspaceStore::open(&paths).and_then(|s|s.query_apple_accounts(&query))
-            }).await;
-            let _ = this.update(cx, |this,cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    WorkspaceStore::open(&paths).and_then(|s| s.query_apple_accounts(&query))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
                 let view = &mut this.settings.apple_accounts;
-                if view.sequence != sequence { return; }
-                view.error = result.as_ref().err().map(|e|e.to_string());
-                view.table.update(cx, |table,cx| {
+                if view.sequence != sequence {
+                    return;
+                }
+                view.error = result.as_ref().err().map(|e| e.to_string());
+                view.table.update(cx, |table, cx| {
                     table.delegate_mut().rows = result.unwrap_or_default();
                     table.clear_selection(cx);
-                    table.scroll_to_row(0,cx);
+                    table.scroll_to_row(0, cx);
                     table.refresh(cx);
                     cx.notify();
                 });
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
     pub(super) fn render_apple_accounts(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.settings.apple_accounts;
@@ -231,6 +284,13 @@ impl AddressBookApp {
                 div()
                     .w_full()
                     .h(px(480.))
+                    .key_context("AppleAccounts")
+                    .on_action(cx.listener(
+                        |this, _: &crate::actions::AppleAccountCopyCell, _, cx| {
+                            this.copy_apple_account_cell(cx);
+                            cx.stop_propagation();
+                        },
+                    ))
                     .child(DataTable::new(&view.table).bordered(true).stripe(true)),
             )
             .child(crate::typography::caption(format!("共 {count} 条记录"), cx))

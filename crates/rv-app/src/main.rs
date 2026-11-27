@@ -56,10 +56,14 @@ fn main() {
         #[cfg(target_os = "macos")]
         macos_dock_icon::set();
 
-        cx.on_app_quit(|_| async {
+        cx.on_app_quit(|_| {
+            // GPUI awaits async quit hooks for only 200ms. Host workers do not
+            // depend on UI dispatch, so reap them before returning this future.
+            rv_registration::environment::shutdown();
+            rv_registration::runner::shutdown();
             rv_business::proxy::engine::shutdown();
-        })
-        .detach();
+            async {}
+        }).detach();
         gpui_component::init(cx);
         bind_keys(cx);
 
@@ -130,6 +134,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", ChatClose, Some("ChatWindow")),
         KeyBinding::new("cmd-shift-f", SessionFullscreen, Some("Session")),
         KeyBinding::new("cmd-shift-f", FileTransferFullscreen, Some("FileTransfer")),
+        KeyBinding::new("cmd-c", AppleAccountCopyCell, Some("AppleAccounts")),
+        KeyBinding::new("ctrl-c", AppleAccountCopyCell, Some("AppleAccounts")),
         KeyBinding::new("cmd-a", FileTransferSelectAll, Some("FileTransfer")),
         KeyBinding::new("ctrl-a", FileTransferSelectAll, Some("FileTransfer")),
         KeyBinding::new("cmd-v", FileTransferPaste, Some("FileTransfer")),

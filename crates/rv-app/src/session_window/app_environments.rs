@@ -1,8 +1,7 @@
 use super::super::apps_ui::app_icon;
 use super::*;
-use gpui_component::{Sizable as _, menu::{DropdownMenu, PopupMenuItem}};
+use gpui_component::Sizable as _;
 use rv_session::AppCommand;
-use gpui_component::scroll::ScrollableElement as _;
 
 // Same system exclusions as native AppState; native entitlement checks still apply.
 fn backup_candidate(id: &str) -> bool {
@@ -14,40 +13,17 @@ fn backup_candidate(id: &str) -> bool {
 #[derive(Clone)]
 pub(super) struct Backup {
     pub id: String,
-    app: String,
     name: String,
-    note: String,
-    date: String,
     snapshot: bool,
-    owner: Option<&'static str>,
-}
-#[derive(Clone, Copy, PartialEq)]
-enum EnvironmentRunStatus {
-    Running,
-    Succeeded,
-    Failed,
-    Unknown,
-}
-#[derive(Clone)]
-pub(super) struct EnvironmentRun {
-    action: &'static str,
-    title: &'static str,
-    status: EnvironmentRunStatus,
-    operation: Option<String>,
-    progress: serde_json::Value,
-    result: Option<serde_json::Value>,
-    message: String,
 }
 #[derive(Clone)]
 pub(super) struct EnvironmentUi {
     pub open: bool,
-    run: Option<EnvironmentRun>,
     apps: Vec<rv_core::AppShortcut>,
     catalog_open: bool,
     records: Vec<Backup>,
-    list: ListState,
-    #[cfg(test)]
-    rendered: std::cell::Cell<usize>,
+    statistics: super::super::apps_ui::BackupStatistics,
+    sync_accounts: bool,
     baselines: Vec<Backup>,
     current: Option<String>,
     loaded: bool,
@@ -57,14 +33,6 @@ pub(super) struct EnvironmentUi {
     pub backup: Option<Backup>,
 }
 impl EnvironmentUi {
-    pub(super) fn mark_disconnected(&mut self) {
-        if let Some(run) = &mut self.run {
-            if run.status == EnvironmentRunStatus::Running {
-                run.status = EnvironmentRunStatus::Unknown;
-                run.message = "连接已中断，结果未确认".into();
-            }
-        }
-    }
     pub(super) fn mark_status_failed(&mut self) {
         self.running = None;
         self.status_failed = true;
@@ -72,16 +40,14 @@ impl EnvironmentUi {
     pub fn new(apps: Vec<rv_core::AppShortcut>) -> Self {
         Self {
             open: false,
-            run: None,
             apps: apps
                 .into_iter()
                 .filter(|app| backup_candidate(&app.bundle_id))
                 .collect(),
             catalog_open: false,
             records: vec![],
-            list: ListState::new(0, ListAlignment::Top, px(200.)).measure_all(),
-            #[cfg(test)]
-            rendered: Default::default(),
+            statistics: Default::default(),
+            sync_accounts: true,
             baselines: vec![],
             current: None,
             loaded: false,
@@ -93,7 +59,8 @@ impl EnvironmentUi {
     }
     pub fn clear_records(&mut self) {
         self.records.clear();
-        self.list.reset(0);
+        self.statistics = Default::default();
+        self.sync_accounts = true;
         self.baselines.clear();
         self.current = None;
         self.loaded = false;
@@ -131,13 +98,15 @@ impl SessionView {
     }
     pub(crate) fn backup_profile_result(
         &mut self,
+        id: &rv_core::workspace::AppId,
         saved: bool,
         failure: Option<&str>,
         progress: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(batch) = &mut self.apps.backup_sync { batch.finish(id.as_str(), saved); }
         self.functions.message = progress.unwrap_or_else(|| if saved {
-            "本批账号备份同步完成".into()
+            "账号备份已保存".into()
         } else {
             failure.unwrap_or("账号备份保存失败，请查看日志").into()
         }).into();
@@ -146,7 +115,8 @@ impl SessionView {
     pub(crate) fn home_connected(&self) -> bool {
         self.phase == Phase::Connected
     }
-    pub(crate) fn notify_home(&self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_home(&mut self, cx: &mut Context<Self>) {
+        if self.phase != Phase::Connected && let Some(batch) = &mut self.apps.backup_sync { batch.interrupt(); }
         if let Some(id) = self.req.connection_id
             && let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade)
         {
@@ -332,7 +302,7 @@ impl SessionView {
         {
             self.functions.target_app = Some((app.bundle_id, app.name));
             self.functions.environment.clear_records();
-            if !self.show_cached_environment(cx) { self.refresh_environment(cx); }
+            if !self.show_cached_environment(cx) { self.refresh_environment_statistics(cx); }
         } else {
             self.functions.message = "此 App 未安装在选中设备上".into();
             cx.notify();
@@ -417,14 +387,15 @@ impl SessionView {
     pub(in crate::session_window) fn function_editor_visible(&self) -> bool {
         !self.functions.editor_hidden
             && self.functions.selected.is_some_and(|spec| {
-                !(self.functions.environment.open && matches!(spec.id, "app-list" | "app-status"))
+                !(self.functions.environment.open && matches!(spec.id, "app-list" | "app-backup-overview" | "app-status"))
             })
     }
     pub(in crate::session_window) fn app_environment_busy(&self) -> bool {
         self.environment_locked()
     }
     pub(super) fn environment_locked(&self) -> bool {
-        self.pending_home_delete.is_some()
+        self.external_registration_busy() || self.pending_home_delete.is_some()
+            || self.apps.backup_sync.as_ref().is_some_and(|batch| batch.running())
             || (self.functions.selected.is_some_and(|spec| spec.task == 32) && self.functions.busy)
     }
     pub(in crate::session_window) fn open_app_environment(
@@ -486,12 +457,10 @@ impl SessionView {
         }
         self.requested_environment = None;
         self.functions.target_app = Some((id.into(), name.into()));
-        self.functions.environment.run = None;
         self.functions.environment.clear_records();
-        if !self.show_cached_environment(cx) { self.refresh_environment(cx); }
+        if !self.show_cached_environment(cx) { self.refresh_environment_statistics(cx); }
     }
-    fn present_environment_catalogue(&mut self,app_id:&str,result:&serde_json::Value) {
-        let app_id=app_id.to_owned();
+    fn present_environment_catalogue(&mut self,_app_id:&str,result:&serde_json::Value) {
             let archives: Vec<Backup> = result["backups"]
                 .as_array()
                 .unwrap()
@@ -500,27 +469,24 @@ impl SessionView {
                 .filter_map(|row| {
                     let id = row["backup_id"].as_str()?.to_string();
                     Some(Backup {
-                        app: app_id.clone(),
                         snapshot: row["kind"] == "snapshot",
-                        owner: match row.get("owner") {
-                            None => Some("phone"),
-                            Some(value) if value == "phone" => Some("phone"),
-                            Some(value) if value == "rv" => Some("rv"),
-                            _ => None,
-                        },
                         name: row["display_name"]
                             .as_str()
                             .filter(|name| !name.is_empty())
                             .unwrap_or(&id)
                             .to_string(),
-                        note: row["note"].as_str().unwrap_or("").into(),
-                        date: row["date"].as_str().unwrap_or("").into(),
                         id,
                     })
                 })
                 .collect();
             let (snapshots, baselines): (Vec<Backup>, Vec<Backup>) = archives.into_iter().partition(|backup| backup.snapshot);
-            self.functions.environment.list.reset(snapshots.len());
+            let mut statistics = super::super::apps_ui::BackupStatistics::default();
+            for row in result["backups"].as_array().into_iter().flatten().filter(|row| row["kind"] == "snapshot") {
+                let date = row["date"].as_str().and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok()).map(|date| date.timestamp());
+                let owner = row.get("owner").map(|owner| owner.as_str().unwrap_or("unknown"));
+                statistics.add(owner, row["size"].as_u64(), date);
+            }
+            self.functions.environment.statistics = statistics;
             self.functions.environment.records = snapshots;
             self.functions.environment.baselines = baselines;
             self.functions.environment.current =
@@ -544,6 +510,12 @@ impl SessionView {
         true
     }
     fn refresh_environment(&mut self, cx: &mut Context<Self>) {
+        self.request_environment_catalogue(true, cx);
+    }
+    fn refresh_environment_statistics(&mut self, cx: &mut Context<Self>) {
+        self.request_environment_catalogue(false, cx);
+    }
+    fn request_environment_catalogue(&mut self, sync_accounts: bool, cx: &mut Context<Self>) {
         if self.environment_locked()
             || !self.functions.available
             || self.phase != Phase::Connected
@@ -557,12 +529,17 @@ impl SessionView {
         if !backup_candidate(id) {
             return;
         }
+        self.functions.environment.sync_accounts = sync_accounts;
+        let spec = if sync_accounts { OPERATIONS.iter().find(|spec| spec.id == "app-list").unwrap() }
+            else { &rv_session::functions::BACKUP_OVERVIEW };
         self.send_function_command(FunctionCommand::Invoke {
-            id: "app-list".into(),
-            text: format!("App={id}"),
+            id: spec.id.into(), text: format!("App={id}"),
         });
-        self.functions.selected = OPERATIONS.iter().find(|spec| spec.id == "app-list");
+        self.functions.selected = Some(spec);
         self.functions.busy = true;
+        let mut progress = super::super::apps_ui::BackupSyncProgress::new(id.clone());
+        progress.statistics_only = !sync_accounts;
+        self.apps.backup_sync = Some(progress);
         self.functions.message = "正在读取备份…".into();
         cx.notify();
     }
@@ -574,6 +551,27 @@ impl SessionView {
         let Some(spec) = self.functions.selected else {
             return;
         };
+        if spec.id == rv_session::functions::BACKUP_OVERVIEW.id {
+            let bundle = self.functions.target_app.as_ref().map(|(bundle,_)| bundle.as_str()).unwrap_or("");
+            let parsed = if self.functions.uncertain || record.get("error").is_some() { None }
+                else { Some(rv_session::parse_backup_overview(bundle, &record["result"])) };
+            match parsed {
+                Some(Ok(overview)) => {
+                    self.functions.environment.statistics = super::super::apps_ui::BackupStatistics {
+                        total:overview.backup_count, phone:overview.phone_count, rv:overview.rv_count,
+                        bytes:overview.total_size_bytes, latest:overview.latest_backup_at,
+                    };
+                    self.functions.environment.loaded = true;
+                    if let Some(batch) = self.apps.backup_sync.as_mut().filter(|batch| batch.statistics_only && batch.bundle == bundle) { batch.start([]); }
+                }
+                other => {
+                    if let Some(batch) = self.apps.backup_sync.as_mut().filter(|batch| batch.statistics_only && batch.bundle == bundle) { batch.interrupt(); }
+                    if let Some(Err(error)) = other { self.functions.message = error.into(); }
+                }
+            }
+            self.functions.selected = None;
+            return;
+        }
         if spec.id == "app-status" {
             let result = &record["result"];
             let matches_app = self
@@ -595,13 +593,14 @@ impl SessionView {
             return;
         }
         if self.functions.uncertain || record.get("error").is_some() {
+            if spec.id == "app-list" && let Some(batch) = &mut self.apps.backup_sync { batch.interrupt(); }
             if matches!(
                 spec.id,
                 "app-save" | "app-switch" | "app-edit" | "app-delete" | "app-baseline"
             ) {
                 self.functions.selected = None;
                 self.functions.environment.backup = None;
-                self.refresh_environment(cx);
+                self.refresh_environment_statistics(cx);
             }
             return;
         }
@@ -611,18 +610,57 @@ impl SessionView {
                 return;
             };
             if result["bundle_id"].as_str() != Some(id) || !result["backups"].is_array() {
+                if let Some(batch) = &mut self.apps.backup_sync { batch.interrupt(); }
                 self.functions.message = "备份列表回复与所选 App 不匹配，请刷新".into();
                 self.functions.selected = None;
                 return;
             }
             let app_id = id.clone();
+            let sync_accounts = self.functions.environment.sync_accounts;
+            let mut progress = super::super::apps_ui::BackupSyncProgress::new(app_id.clone());
+            progress.statistics_only = !sync_accounts;
+            self.apps.backup_sync = Some(progress);
             self.present_environment_catalogue(&app_id,result);
-            if let Some(device) = self.req.connection_id
+            if !sync_accounts {
+                if let Some(batch) = &mut self.apps.backup_sync { batch.start([]); }
+            } else if let Some(device) = self.req.connection_id
                 && let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade)
             {
+                let view = cx.entity().downgrade();
+                let owner = cx.entity().entity_id();
+                let bundle = app_id.clone();
+                let book_weak = book.downgrade();
                 book.update(cx, |book, cx| {
-                    book.sync_phone_backups(device, &app_id, result, cx);
+                    book.sync_phone_backups(device, &app_id, result, owner, move |missing, cx| {
+                        let queued = view.update(cx, |view, cx| {
+                            if view.phase != Phase::Connected { return false; }
+                            let missing = match missing {
+                                Ok(missing) => missing,
+                                Err(_) => {
+                                    if let Some(batch) = &mut view.apps.backup_sync { batch.interrupt(); }
+                                    cx.notify();
+                                    return false;
+                                }
+                            };
+                            if let Some(batch) = &mut view.apps.backup_sync {
+                                batch.start(missing.iter().map(|id| id.as_str().to_owned()));
+                            }
+                            for app_id in missing {
+                                view.handle.app(AppCommand::ReadProfile {
+                                    backup: format!("snapshot:{}", app_id.as_str()),
+                                    app_id, bundle: bundle.clone(),
+                                });
+                            }
+                            cx.notify();
+                            true
+                        }).unwrap_or(false);
+                        if !queued && let Some(book) = book_weak.upgrade() {
+                            book.update(cx, |book, cx| book.backup_sync_disconnected(owner, cx));
+                        }
+                    }, cx);
                 });
+            } else if let Some(batch) = &mut self.apps.backup_sync {
+                batch.interrupt();
             }
             self.functions.environment.loaded = true;
             self.functions.selected = None;
@@ -633,441 +671,14 @@ impl SessionView {
         ) {
             self.functions.selected = None;
             self.functions.environment.backup = None;
-            self.refresh_environment(cx);
+            self.refresh_environment_statistics(cx);
         }
     }
-    pub(super) fn update_environment_run(&mut self, record: &serde_json::Value) {
-        let Some(run) = &mut self.functions.environment.run else {
-            return;
-        };
-        if run.operation.is_none()
-            && !self
-                .functions
-                .selected
-                .is_some_and(|spec| spec.id == run.action)
-        {
-            return;
+    pub(super) fn backup_directory_error(&mut self) {
+        if let Some(spec) = self.functions.selected.filter(|spec| matches!(spec.id,"app-list"|"app-backup-overview"))
+            && let Some(batch) = self.apps.backup_sync.as_mut().filter(|batch| batch.statistics_only == (spec.id == "app-backup-overview")) {
+            batch.interrupt();
         }
-        let Some(id) = record["operation_id"].as_str() else {
-            return;
-        };
-        if run
-            .operation
-            .as_deref()
-            .is_some_and(|current| current != id)
-        {
-            return;
-        }
-        if run.status == EnvironmentRunStatus::Succeeded {
-            return;
-        }
-        run.operation = Some(id.into());
-        run.progress = record["progress"].clone();
-        if record["status"] == "completed" {
-            run.result = Some(record.clone());
-            run.status = if rv_session::functions::uncertain_result(32, record) {
-                EnvironmentRunStatus::Unknown
-            } else if record.get("error").is_some() {
-                EnvironmentRunStatus::Failed
-            } else {
-                EnvironmentRunStatus::Succeeded
-            };
-            run.message = match run.status {
-                EnvironmentRunStatus::Succeeded => if run.action == "app-delete" {
-                    "删除完成"
-                } else {
-                    "切换完成"
-                }
-                .into(),
-                EnvironmentRunStatus::Unknown => "执行结果未确认".into(),
-                _ => super::function_error_message(record).into(),
-            };
-        }
-    }
-    pub(super) fn environment_run_error(&mut self, message: &str, uncertain: bool) {
-        if self
-            .functions
-            .selected
-            .is_some_and(|spec| matches!(spec.id, "app-switch" | "app-delete"))
-        {
-            if let Some(run) = &mut self.functions.environment.run {
-                if run.status == EnvironmentRunStatus::Succeeded {
-                    return;
-                }
-                // A read/transport error cannot decide the original mutation's outcome.
-                run.status = if uncertain || run.operation.is_some() {
-                    EnvironmentRunStatus::Unknown
-                } else {
-                    EnvironmentRunStatus::Failed
-                };
-                run.message = message.into();
-            }
-        }
-    }
-    fn configure_environment_run_dialog(
-        dialog: gpui_component::dialog::Dialog,
-        run: EnvironmentRun,
-        owner: WeakEntity<Self>,
-        window: &mut Window,
-        cx: &App,
-    ) -> gpui_component::dialog::Dialog {
-        let running = run.status == EnvironmentRunStatus::Running;
-        let success = run.status == EnvironmentRunStatus::Succeeded;
-        let stage = environment_progress_label(&run.progress);
-        let files = run.progress["files"].as_u64();
-        let bytes = run.progress["bytes"].as_u64();
-        let can_query = owner.upgrade().is_some_and(|owner| {
-            let view = owner.read(cx);
-            view.phase == Phase::Connected && view.functions.available && !view.functions.busy
-        });
-        let mut footer = gpui_component::dialog::DialogFooter::new();
-        if !running && !success {
-            if let Some(record) = run.result.clone() {
-                footer = footer.child(
-                    crate::ui::icon_button(
-                        "environment-error-copy",
-                        IconName::Copy,
-                        "复制错误详情",
-                    )
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(record.to_string()))
-                    }),
-                );
-            }
-        }
-        if run.status == EnvironmentRunStatus::Unknown && run.operation.is_some() {
-            let operation = run.operation.clone().unwrap();
-            footer = footer.child(
-                Button::new("environment-operation-query")
-                    .label("查询结果")
-                    .disabled(!can_query)
-                    .on_click(move |_, window, cx| {
-                        let _ = owner.update(cx, |this, cx| {
-                            if let Some(run) = &mut this.functions.environment.run {
-                                run.status = EnvironmentRunStatus::Running;
-                                run.message = "正在查询".into();
-                            }
-                            if let Some(run) = &this.functions.environment.run {
-                                this.functions.selected =
-                                    OPERATIONS.iter().find(|spec| spec.id == run.action);
-                            }
-                            this.functions.busy = true;
-                            this.send_function_command(FunctionCommand::Resume {
-                                task: 32,
-                                operation_id: operation.clone(),
-                            });
-                            cx.notify();
-                        });
-                        window.refresh();
-                    }),
-            );
-        }
-        footer = footer.child(
-            Button::new("environment-operation-close")
-                .label("关闭")
-                .disabled(running)
-                .on_click(|_, window, cx| window.close_dialog(cx)),
-        );
-        crate::ui::compact_dialog(dialog, window, 190.)
-            .close_button(false)
-            .keyboard(!running)
-            .overlay_closable(false)
-            .on_ok(move |_, _, _| !running)
-            .on_cancel(move |_, _, _| !running)
-            .title(run.title)
-            .child(
-                crate::ui::tool_section()
-                    .child(if running {
-                        crate::ui::loading(
-                            "environment-operation-loading",
-                            run.title,
-                            if !stage.is_empty() {
-                                stage.into()
-                            } else {
-                                run.message.clone().into()
-                            },
-                            cx,
-                        )
-                        .into_any_element()
-                    } else {
-                        use gpui_component::alert::Alert;
-                        let alert = if success {
-                            Alert::success("environment-operation-status", run.message.clone())
-                        } else if run.status == EnvironmentRunStatus::Unknown {
-                            Alert::warning("environment-operation-status", run.message.clone())
-                        } else {
-                            Alert::error("environment-operation-status", run.message.clone())
-                        };
-                        alert.into_any_element()
-                    })
-                    .when(running && (files.is_some() || bytes.is_some()), |body| {
-                        body.child(div().text_xs().text_color(theme::muted(cx)).child(format!(
-                            "{} 个文件 · {:.1} MB",
-                            files.unwrap_or(0),
-                            bytes.unwrap_or(0) as f64 / 1_048_576.
-                        )))
-                    })
-                    .when(!running && !success && !run.progress.is_null(), |body| {
-                        body.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted(cx))
-                                .child(environment_progress_label(&run.progress)),
-                        )
-                    }),
-            )
-            .footer(footer)
-    }
-    fn confirm_environment_operation(
-        &mut self,
-        action: &'static str,
-        backup: Backup,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.phase != Phase::Connected
-            || self.view_only()
-            || !self.functions.available
-            || self.functions.app_state_unsettled()
-            || window.has_active_dialog(cx)
-        {
-            return;
-        }
-        let switching = action == "app-switch";
-        let can_save = !self.functions.environment.restore_pending;
-        let owner = cx.entity().downgrade();
-        let save_current = Rc::new(Cell::new(switching && can_save));
-        let submitted = Rc::new(Cell::new(false));
-        let error = Rc::new(RefCell::new(None::<String>));
-        let current = self.functions.environment.current.clone();
-        window.open_dialog(cx, move |dialog, window, cx| {
-            let checked = save_current.clone();
-            let confirm_save = save_current.clone();
-            let submitted = submitted.clone();
-            let owner = owner.clone();
-            let backup = backup.clone();
-            let current = current.clone();
-            let failure = error.clone();
-            let checkbox_error = error.clone();
-            if submitted.get() {
-                if let Some(run) = owner
-                    .upgrade()
-                    .and_then(|owner| owner.read(cx).functions.environment.run.clone())
-                {
-                    return Self::configure_environment_run_dialog(dialog, run, owner, window, cx);
-                }
-            }
-            let title = match (switching, backup.snapshot) {
-                (true, true) => "切换环境",
-                (true, false) => "启用基线",
-                (false, true) => "删除备份",
-                (false, false) => "删除基线",
-            };
-            let name = backup.name.clone();
-            let on_confirm: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) -> bool> =
-                Rc::new(move |_, window, cx| {
-                    if submitted.get() {
-                        return false;
-                    }
-                    let result = owner.update(cx, |this, cx| {
-                        if this.phase != Phase::Connected
-                            || this.view_only()
-                            || !this.functions.available
-                            || this.functions.app_state_unsettled()
-                            || this
-                                .functions
-                                .target_app
-                                .as_ref()
-                                .is_none_or(|(id, _)| id != &backup.app)
-                            || (switching && this.functions.environment.current != current)
-                            || !this
-                                .apps
-                                .installed
-                                .iter()
-                                .any(|app| app.bundle_id == backup.app)
-                            || !this
-                                .functions
-                                .environment
-                                .records
-                                .iter()
-                                .chain(this.functions.environment.baselines.iter())
-                                .any(|row| row.id == backup.id && row.app == backup.app)
-                        {
-                            return Err("环境状态已变化，请重新选择".to_owned());
-                        }
-                        let save = switching && confirm_save.get();
-                        if save && this.functions.environment.restore_pending {
-                            return Err("当前环境恢复未完成，请先完成恢复或取消备份".to_owned());
-                        }
-                        let spec = OPERATIONS.iter().find(|spec| spec.id == action).unwrap();
-                        let mut text = format!("App={}\n备份={}", backup.app, backup.id);
-                        if switching {
-                            text.push_str(if save {
-                                "\n放弃当前环境=否"
-                            } else {
-                                "\n放弃当前环境=是"
-                            });
-                        }
-                        if save && current.is_none() {
-                            text.push_str(&format!(
-                                "\n名称=自动备份 {}",
-                                chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-                            ));
-                        }
-                        parse_operation(spec, &text)?;
-                        this.functions.selected = Some(spec);
-                        this.functions.uncertain = false;
-                        this.functions.panels.remove(action);
-                        this.functions.environment.run = Some(EnvironmentRun {
-                            action,
-                            title,
-                            status: EnvironmentRunStatus::Running,
-                            operation: None,
-                            progress: serde_json::Value::Null,
-                            result: None,
-                            message: "正在准备".into(),
-                        });
-                        this.functions.environment.backup = Some(backup.clone());
-                        this.functions.operation = None;
-                        this.functions.result = None;
-                        this.functions.result_open = false;
-                        this.functions.editor_hidden = true;
-                        this.functions.message = "".into();
-                        this.functions.busy = true;
-                        this.send_function_command(FunctionCommand::Invoke {
-                            id: spec.id.into(),
-                            text,
-                        });
-                        cx.notify();
-                        Ok(())
-                    });
-                    match result {
-                        Ok(Ok(())) => {
-                            submitted.set(true);
-                            window.refresh();
-                            false
-                        }
-                        Ok(Err(message)) => {
-                            *failure.borrow_mut() = Some(message);
-                            window.refresh();
-                            false
-                        }
-                        Err(_) => true,
-                    }
-                });
-            let confirm_click = on_confirm.clone();
-            // Keep the component's modal/keyboard behavior while configuring compact placement.
-            let content_height = if error.borrow().is_some() { 196. } else { 156. };
-            crate::ui::compact_dialog(dialog, window, content_height)
-                .close_button(false)
-                .overlay_closable(false)
-                .child(
-                    gpui_component::dialog::DialogHeader::new()
-                        .child(gpui_component::dialog::DialogTitle::new().child(title))
-                        .child(gpui_component::dialog::DialogDescription::new().child(name)),
-                )
-                .footer(
-                    gpui_component::dialog::DialogFooter::new()
-                        .child(
-                            Button::new("switch-cancel")
-                                .label("取消")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("switch-confirm")
-                                .when(switching, |button| button.primary())
-                                .when(!switching, |button| button.danger())
-                                .label(if switching { "切换" } else { "删除" })
-                                .on_click(move |event, window, cx| {
-                                    if confirm_click(event, window, cx) {
-                                        window.close_dialog(cx);
-                                    }
-                                }),
-                        ),
-                )
-                .when(switching, |dialog| {
-                    dialog.child(
-                        Checkbox::new("switch-backup-current")
-                            .debug_selector(|| "switch-backup-current".into())
-                            .label("备份当前环境")
-                            .checked(save_current.get())
-                            .disabled(!can_save)
-                            .on_click(move |value: &bool, window, _| {
-                                checked.set(*value);
-                                *checkbox_error.borrow_mut() = None;
-                                window.refresh();
-                            }),
-                    )
-                })
-                .children(error.borrow().as_ref().map(|message| {
-                    gpui_component::alert::Alert::error("backup-operation-error", message.clone())
-                }))
-                .on_ok(move |event, window, cx| on_confirm(event, window, cx))
-        });
-    }
-    fn environment_action(
-        &mut self,
-        action: &str,
-        backup: Option<Backup>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.environment_locked()
-            || self.functions.target_app.is_none()
-            || (action == "app-save" && self.functions.environment.restore_pending)
-        {
-            return;
-        }
-        if let Some(backup) = &backup
-            && (self
-                .functions
-                .target_app
-                .as_ref()
-                .is_none_or(|(id, _)| id != &backup.app)
-                || !self
-                    .functions
-                    .environment
-                    .records
-                    .iter()
-                    .chain(self.functions.environment.baselines.iter())
-                    .any(|row| row.id == backup.id && row.app == backup.app))
-        {
-            return;
-        }
-        let Some(spec) = OPERATIONS.iter().find(|spec| spec.id == action) else {
-            return;
-        };
-        if matches!(action, "app-switch" | "app-delete") {
-            if let Some(backup) = backup {
-                self.confirm_environment_operation(spec.id, backup, window, cx);
-            }
-            return;
-        }
-        self.functions.environment.backup = backup.clone();
-        if action == "app-status" {
-            self.functions.environment.running = None;
-            self.functions.environment.status_failed = false;
-            // A status refresh is a new read, including after a failed request.
-            self.functions.panels.remove("app-status");
-            self.functions.selected = None;
-            self.functions.operation = None;
-            self.functions.challenge = None;
-            self.functions.result = None;
-            self.functions.uncertain = false;
-        }
-        self.select_function(spec, window, cx);
-        if action == "app-edit"
-            && let Some(backup) = backup
-        {
-            self.functions.text.update(cx, |input, cx| {
-                input.set_value(
-                    format!("名称={}\n备注={}", backup.name, backup.note),
-                    window,
-                    cx,
-                )
-            });
-        }
-        cx.notify();
     }
     pub(super) fn function_has_text(&self, spec: &OperationSpec) -> bool {
         if matches!(spec.id, "apple-logout" | "cloud-logout") {
@@ -1325,70 +936,40 @@ impl SessionView {
                     })
             })
             .when_some(target.as_ref(), |panel, (_id, _)| {
+                let stats = &self.functions.environment.statistics;
+                let loaded = self.functions.environment.loaded;
+                let size = loaded.then_some(stats.bytes).flatten().map(crate::file_transfer_window::format_size).unwrap_or_else(|| "—".into());
+                let latest = stats.latest.and_then(|date| chrono::DateTime::from_timestamp(date, 0))
+                    .map(|date| date.with_timezone(&chrono::Local).format("%m/%d %H:%M").to_string()).unwrap_or_else(|| "—".into());
                 panel
-                    .child(
-                        crate::ui::tool_actions()
-                            .debug_selector(|| "environment-actions".into())
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("environment-refresh")
-                                    .ghost()
-                                    .debug_selector(|| "environment-refresh".into())
-                                    .icon(FunctionIcon::Refresh)
-                                    .tooltip("刷新备份")
-                                    .accessibility_label("刷新备份")
-                                    .disabled(disabled)
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.refresh_environment(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("environment-backups")
-                            .debug_selector(||"environment-backups".into())
-                            .role(Role::Group)
-                            .aria_label("手机备份列表")
-                            .relative()
-                            .h(px(270.))
-                            .w_full()
-                            .overflow_hidden()
-                            .child(list(
-                                self.functions.environment.list.clone(),
-                                cx.processor(move |this, index: usize, _, cx| {
-                                    this.functions.environment.records.get(index)
-                                        .map(|backup| this.render_backup_row(backup, disabled, cx))
-                                        .unwrap_or_else(|| div().into_any_element())
-                                }),
-                            ).size_full())
-                            .vertical_scrollbar(&self.functions.environment.list),
-                    )
-                    .when(
-                        self.functions.environment.loaded
-                            && self.functions.environment.records.is_empty()
-                            && self.functions.environment.baselines.is_empty(),
-                        |panel| {
-                            panel.child(div().py_2().text_color(theme::muted(cx)).child("暂无备份"))
-                        },
-                    )
+                    .child(backup_ownership_chart(stats, loaded, cx))
+                    .child(h_flex().justify_between().text_xs().text_color(theme::muted(cx))
+                        .child(backup_stat("backup-size", Icon::new(IconName::HardDrive), size, "备份大小"))
+                        .child(backup_stat("backup-latest", Icon::new(FunctionIcon::Recent), latest, "最近备份时间")))
+                    .child(crate::ui::tool_actions().debug_selector(|| "environment-actions".into())
+                        .child(div().flex_1())
+                        .child(Button::new("environment-refresh").ghost().debug_selector(|| "environment-refresh".into())
+                            .icon(FunctionIcon::Refresh).label("刷新统计").accessibility_label("刷新统计").disabled(disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_environment_statistics(cx))))
+                        .child(Button::new("environment-sync").primary().debug_selector(|| "environment-sync".into())
+                            .icon(IconName::ArrowDown).label("同步备份").accessibility_label("同步备份").disabled(disabled)
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_environment(cx)))))
+            })
+            .when_some(self.apps.backup_sync.as_ref().filter(|batch| {
+                self.functions.target_app.as_ref().is_some_and(|(bundle, _)| bundle == &batch.bundle)
+            }), |panel, batch| {
+                use gpui_component::{alert::Alert, progress::Progress};
+                let message = batch.message();
+                let alert = if batch.running() { Alert::info("backup-sync-status", message).small() }
+                    else if batch.interrupted || batch.failed > 0 { Alert::warning("backup-sync-status", message).small() }
+                    else { Alert::success("backup-sync-status", message).small() };
+                panel.child(div().flex().flex_col().gap_2().child(alert).when(batch.running(), |body| {
+                    body.child(Progress::new("backup-sync-progress").loading(batch.preparing)
+                        .value(batch.percent()).accessibility_label("账号备份同步进度"))
+                }))
             })
             .when(
-                self.functions.busy
-                    && self
-                        .functions
-                        .selected
-                        .is_some_and(|spec| spec.id == "app-list"),
-                |panel| {
-                    panel.child(super::function_loading(
-                        "function-backup-loading",
-                        "App 备份",
-                        "正在读取备份…".into(),
-                        cx,
-                    ))
-                },
-            )
-            .when(
-                self.functions.environment.run.is_none()
+                self.apps.backup_sync.as_ref().is_none_or(|batch| self.functions.target_app.as_ref().is_none_or(|(bundle, _)| bundle != &batch.bundle))
                     && !self.functions.message.is_empty()
                     && !(self.functions.busy
                         && self
@@ -1402,70 +983,6 @@ impl SessionView {
                 },
             )
     }
-    fn confirm_rv_takeover(&mut self, backup: Backup, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_handoff_backup() {
-            return;
-        }
-        let Some(device) = self.req.connection_id else {
-            return;
-        };
-        let Some(book) = self.address_book.as_ref().and_then(WeakEntity::upgrade) else {
-            return;
-        };
-        let name = book.read(cx).takeover_phone_name(device);
-        let owner = cx.entity();
-        crate::ui::confirm_execution_handoff(
-            crate::ui::ExecutionHandoffPrompt {
-                title: "交给 RV",
-                description: crate::ui::RV_HANDOFF_DESCRIPTION,
-                icon: FunctionIcon::Monitor,
-                device: name,
-                activate_on_phone: false,
-                reset_active_on_rv: true,
-                activation_submitted: false,
-                backup: backup.name.clone(),
-            },
-            window,
-            cx,
-            move |_, _, reset, _, cx| {
-                owner.update(cx, |this, cx| this.start_rv_takeover(backup.clone(), reset, cx));
-            },
-        );
-    }
-    fn start_rv_takeover(&mut self, backup: Backup, reset: bool, cx: &mut Context<Self>) {
-        let result = (|| {
-            if !self.can_handoff_backup() {
-                return Err("请先连接可写手机并完成当前操作".into());
-            }
-            let device = self.req.connection_id.ok_or("手机连接未保存")?;
-            let id = rv_core::workspace::AppId::from_idfv(
-                backup
-                    .id
-                    .strip_prefix("snapshot:")
-                    .ok_or("请选择账号备份")?,
-            )
-            .map_err(|_| "备份身份无效")?;
-            let book = self
-                .address_book
-                .as_ref()
-                .and_then(WeakEntity::upgrade)
-                .ok_or("本地账号列表不可用")?;
-            let owner = cx.entity().entity_id();
-            let command = book.update(cx, |book, cx| {
-                book.prepare_rv_takeover(&id, &backup.app, &backup.id, device, owner, reset, cx)
-            })?;
-            self.handle.app(command);
-            Ok::<_, String>(())
-        })();
-        match result {
-            Ok(()) => self.functions.message = "正在读取手机备份并交给 RV…".into(),
-            Err(error) => {
-                tracing::error!(bundle_id=%backup.app,error=%error,"RV takeover start failed");
-                self.functions.message = error.into();
-            }
-        }
-        cx.notify();
-    }
     pub(in crate::session_window) fn rv_takeover_result(
         &mut self, failure: Option<&str>, cx: &mut Context<Self>,
     ) {
@@ -1475,148 +992,52 @@ impl SessionView {
         }.into();
         cx.notify();
     }
-    fn render_backup_row(
-        &self,
-        backup: &Backup,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        #[cfg(test)]
-        self.functions.environment.rendered.set(self.functions.environment.rendered.get() + 1);
-        let takeover_target = backup.clone();
-        let menu_backup = backup.clone();
-        let entity = cx.entity();
-        let focus = self.focus.clone();
-        let mode = backup
-            .id
-            .strip_prefix("snapshot:")
-            .and_then(|id| rv_core::workspace::AppId::from_idfv(id).ok())
-            .and_then(|id| {
-                self.address_book
-                    .as_ref()
-                    .and_then(WeakEntity::upgrade)
-                    .map(|book| book.read(cx).execution_mode(&id))
-            })
-            .unwrap_or_default();
-        let can_takeover = self
-            .address_book
-            .as_ref()
-            .and_then(WeakEntity::upgrade)
-            .is_some_and(|book| {
-                book.read(cx)
-                    .rv_takeover_available(&backup.app, &backup.id, self.req.connection_id)
-            });
-        let current = self.functions.environment.current.as_ref() == Some(&backup.id);
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .pr_3()
-            .gap_2()
-            .py_2()
-            .border_b_1()
-            .border_color(theme::line(cx))
-            .items_center()
-            .child(
-                div().self_start().pt_1().child(
-                    Icon::new(if current {
-                        IconName::CircleCheck
-                    } else {
-                        IconName::Folder
-                    })
-                    .text_color(if current {
-                        theme::success(cx)
-                    } else {
-                        theme::muted(cx)
-                    }),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .font_medium()
-                            .text_ellipsis()
-                            .child(backup.name.clone()),
-                    )
-                    .child(h_flex().gap_1().text_xs().text_color(theme::muted(cx))
-                        .when_some(backup.owner, |row, owner| row.child(
-                            Icon::new(if owner == "rv" { FunctionIcon::Monitor } else { FunctionIcon::Smartphone }).small(),
-                        ))
-                        .child(if current && self.functions.environment.restore_pending {
-                            format!("{} · 恢复未完成", backup.date)
-                        } else {
-                            backup.date.clone()
-                        })),
-            )
-            .child(
-                Button::new(format!("takeover-{}", backup.id))
-                    .flex_shrink_0()
-                    .ghost()
-                    .debug_selector({
-                        let id = backup.id.clone();
-                        move || format!("takeover-{id}")
-                    })
-                    .icon(if mode == rv_core::workspace::ExecutionMode::ToPhone {
-                        FunctionIcon::Recent
-                    } else {
-                        FunctionIcon::Monitor
-                    })
-                    .tooltip(if can_takeover { "交给 RV" } else { match mode {
-                        rv_core::workspace::ExecutionMode::Phone => "交给 RV",
-                        rv_core::workspace::ExecutionMode::ToPhone => "交接未完成",
-                        rv_core::workspace::ExecutionMode::Rv => "RV 接管",
-                    } })
-                    .accessibility_label("交给 RV")
-                    .disabled(disabled || !can_takeover)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_rv_takeover(takeover_target.clone(), window, cx)
-                    })),
-            )
-            .child(
-                Button::new(format!("backup-menu-{}", backup.id))
-                    .debug_selector({ let id=backup.id.clone(); move ||format!("backup-menu-{id}") })
-                    .flex_shrink_0()
-                    .ghost()
-                    .icon(IconName::Ellipsis)
-                    .tooltip("更多")
-                    .accessibility_label("更多")
-                    .disabled(disabled)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        let edit = entity.clone();
-                        let edit_backup = menu_backup.clone();
-                        let copy = menu_backup.id.clone();
-                        menu.action_context(focus.clone())
-                            .item(
-                                PopupMenuItem::new("编辑名称与备注")
-                                    .icon(FunctionIcon::Edit)
-                                    .disabled(!menu_backup.snapshot)
-                                    .on_click(move |_, window, cx| {
-                                        edit.update(cx, |this, cx| {
-                                            this.environment_action(
-                                                "app-edit",
-                                                Some(edit_backup.clone()),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    }),
-                            )
-                            .item(
-                                PopupMenuItem::new("复制备份标识")
-                                    .icon(IconName::Copy)
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ))
-                                    }),
-                            )
-                    }),
-            )
-            .into_any_element()
+
+}
+fn backup_ownership_chart(stats: &super::super::apps_ui::BackupStatistics, loaded: bool, cx: &App) -> AnyElement {
+    use gpui_component::{chart::PieChart, tag::Tag};
+    let phone_color = theme::backup_phone_chart(cx);
+    let rv_color = theme::backup_rv_chart(cx);
+    let neutral = theme::line(cx);
+    let unknown = stats.total.saturating_sub(stats.phone.saturating_add(stats.rv));
+    let mut slices: Vec<(f32, Hsla)> = Vec::new();
+    if loaded && stats.total > 0 {
+        if stats.phone > 0 { slices.push((stats.phone as f32, phone_color)); }
+        if stats.rv > 0 { slices.push((stats.rv as f32, rv_color)); }
+        if unknown > 0 { slices.push((unknown as f32, neutral)); }
     }
+    if slices.is_empty() { slices.push((1., neutral)); }
+    let count = |value: u64| if loaded { value.to_string() } else { "—".into() };
+    let legend = |id: &'static str, icon: Icon, value: u64, label: &'static str| {
+        let percentage = if loaded && stats.total > 0 {
+            format!("{:.1}%", value as f64 / stats.total as f64 * 100.)
+        } else { "—".into() };
+        h_flex().id(id).debug_selector(move || id.into()).justify_between().gap_3()
+            .role(Role::Group).aria_label(format!("{label}：{}，{percentage}",count(value)))
+            .child(h_flex().gap_2().items_center().child(icon.small())
+                .child(Tag::secondary().small().child(count(value))))
+            .child(crate::typography::caption(percentage, cx))
+    };
+    h_flex().id("backup-statistics").debug_selector(|| "backup-statistics".into()).gap_4().items_center()
+        .child(div().id("backup-ownership-chart").debug_selector(|| "backup-ownership-chart".into())
+            .relative().size(px(88.)).flex_shrink_0().role(Role::Group)
+            .aria_label(format!("备份归属占比，总数 {}",count(stats.total)))
+            .child(PieChart::new(slices).value(|slice| slice.0).color(|slice| slice.1)
+                .inner_radius(29.).outer_radius(39.).pad_angle(0.025))
+            .child(v_flex().id("backup-count").absolute().top_0().left_0().size_full()
+                .items_center().justify_center()
+                .child(div().text_sm().font_semibold().child(count(stats.total)))))
+        .child(v_flex().flex_1().min_w_0().gap_2()
+            .child(legend("backup-phone-count", Icon::new(FunctionIcon::Smartphone).text_color(phone_color), stats.phone, "手机归属"))
+            .child(legend("backup-rv-count", Icon::new(FunctionIcon::Monitor).text_color(rv_color), stats.rv, "RV 归属"))
+            .when(loaded && unknown > 0, |body| body.child(
+                legend("backup-unknown-count", Icon::new(IconName::Info).text_color(theme::muted(cx)), unknown, "归属未知"))))
+        .into_any_element()
+}
+fn backup_stat(id: &'static str, icon: Icon, value: String, label: &'static str) -> impl IntoElement {
+    h_flex().id(id).gap_1().items_center().role(Role::Group)
+        .aria_label(format!("{label}：{value}"))
+        .child(icon.small()).child(value)
 }
 pub(super) fn environment_progress_label(progress: &serde_json::Value) -> String {
     let phase = match progress["phase"].as_str() {
@@ -1746,23 +1167,17 @@ impl SessionView {
             return;
         }
         self.choose_environment_app("fr.vinted", "Vinted", window, cx);
+        self.functions.selected = OPERATIONS.iter().find(|spec| spec.id == "app-list");
         self.apply_function_event(FunctionEvent::State {task:32,record:serde_json::json!({"operation_id":"preview-list","status":"completed","result":{"bundle_id":"fr.vinted","current_backup_id":"snapshot:current","backups":[
             {"backup_id":"snapshot:current","kind":"snapshot","display_name":"工作账号 A","note":"日常使用","date":"2026-10-10 10:20"},
             {"backup_id":"snapshot:spare","kind":"snapshot","display_name":"备用账号 B","note":"备用环境","date":"2026-10-09 18:45"},
             {"backup_id":"baseline:1","kind":"baseline","display_name":"空白基线","note":"首次启动前","date":"2026-10-08 09:12"}
         ]}})}, cx);
-        if state == "save" {
-            self.environment_action("app-edit", None, window, cx);
-            self.functions.text.update(cx, |input, cx| {
-                input.set_value("名称=工作账号 C\n备注=备用环境", window, cx)
-            });
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui_component::WindowExt;
     fn unscoped(cmd: rv_session::SessionCommand) -> rv_session::SessionCommand {
         match cmd {
             rv_session::SessionCommand::Function(FunctionCommand::Scoped { command, .. }) => {
@@ -1774,7 +1189,7 @@ mod tests {
 
     use super::super::super::ui_tests::setup;
     use super::super::{FunctionCommand, FunctionEvent, OPERATIONS, parse_operation};
-    use super::{Backup, SessionView, operation_text};
+    use super::{SessionView, operation_text};
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
     use rv_session::SessionCommand;
 
@@ -1786,25 +1201,17 @@ mod tests {
         });
     }
     #[gpui::test]
-    fn backup_actions_align_right_for_short_and_long_names(cx:&mut TestAppContext) {
+    fn overview_shows_metrics_and_actions_without_account_rows(cx: &mut TestAppContext) {
         let (view,cx,_peer)=setup(cx,false);
         fixture(&view,cx);
-        cx.update(|_,cx|view.update(cx,|view,cx| {
-            view.functions.environment.records[0].name="A".into();
-            view.functions.environment.records[1].name="A much longer backup name that must not move the actions".into();
-            view.functions.environment.list.remeasure();
-            cx.notify();
-        }));
         cx.update(|window,cx|window.draw(cx).clear(cx));
-        let area=cx.debug_bounds("environment-backups").unwrap();
-        let first=cx.debug_bounds("backup-menu-snapshot:current").unwrap();
-        let second=cx.debug_bounds("backup-menu-snapshot:spare").unwrap();
-        assert_eq!(first.right(),second.right());
-        assert!(first.right()>area.right()-px(48.),"actions must be at the list's right edge");
-        assert!(first.right()<area.right(),"leave room for the scrollbar");
-        let first=cx.debug_bounds("takeover-snapshot:current").unwrap();
-        let second=cx.debug_bounds("takeover-snapshot:spare").unwrap();
-        assert_eq!(first.left(),second.left());
+        assert!(cx.debug_bounds("backup-statistics").is_some());
+        assert!(cx.debug_bounds("environment-refresh").is_some());
+        assert!(cx.debug_bounds("environment-sync").is_some());
+        assert!(cx.debug_bounds("environment-backups").is_none());
+        assert!(cx.debug_bounds("backup-menu-snapshot:current").is_none());
+        assert!(cx.debug_bounds("takeover-snapshot:current").is_none());
+        view.read_with(cx,|view,_|assert_eq!(view.functions.environment.statistics.total,2));
     }
     #[gpui::test]
     fn opening_cached_backups_is_local_and_only_refresh_requests_the_phone(cx:&mut TestAppContext) {
@@ -1837,42 +1244,21 @@ mod tests {
         assert_eq!(store.phone_state(phone.id,"fr.vinted").unwrap(),Some(directory));
     }
     #[gpui::test]
-    fn phone_backup_list_scrolls_141_records_without_full_redraw(cx: &mut TestAppContext) {
-        let (view, cx, _peer) = setup(cx, false);
-        fixture(&view, cx);
-        let state = cx.update(|_, cx| view.update(cx, |view, cx| {
-            let seed = view.functions.environment.records[0].clone();
-            view.functions.environment.records = (0..141).map(|i| Backup {
-                id: format!("snapshot:{}", uuid::Uuid::new_v4()),
-                name: format!("Backup {i}"),
-                note: if i % 3 == 0 { "first line\nsecond line\nthird line".into() } else { String::new() },
-                ..seed.clone()
-            }).collect();
-            view.functions.environment.list.reset(141);
-            cx.notify();
-            view.functions.environment.list.clone()
-        }));
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(state.max_offset_for_scrollbar().y > px(0.));
-        state.scrollbar_drag_started();
-        state.set_offset_from_scrollbar(gpui::point(px(0.), -state.max_offset_for_scrollbar().y));
-        state.scrollbar_drag_ended();
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(state.is_scrolled_to_end().unwrap_or(false));
-        assert!(state.bounds_for_item(140).is_some());
-        cx.update(|_, cx| view.update(cx, |view,cx| {
-            view.functions.environment.rendered.set(0);
+    fn large_catalogue_is_summarized_without_rendering_backup_rows(cx: &mut TestAppContext) {
+        let (view,cx,_peer)=setup(cx,false);
+        fixture(&view,cx);
+        cx.update(|_,cx|view.update(cx,|view,cx| {
+            let backups:Vec<_>=(0..141).map(|i|serde_json::json!({"backup_id":format!("snapshot:{i}"),"kind":"snapshot","owner":"phone","size":64,"date":"2026-11-15T04:16:25Z"})).collect();
+            view.present_environment_catalogue("fr.vinted",&serde_json::json!({"bundle_id":"fr.vinted","backups":backups}));
             cx.notify();
         }));
-        cx.update(|window,cx| window.draw(cx).clear(cx));
-        let rendered = view.read_with(cx, |view,_|view.functions.environment.rendered.get());
-        assert!(rendered > 0 && rendered < 141, "redrew {rendered} backups");
-        state.scrollbar_drag_started();
-        state.set_offset_from_scrollbar(gpui::point(px(0.), px(0.)));
-        state.scrollbar_drag_ended();
         cx.update(|window,cx|window.draw(cx).clear(cx));
-        assert_eq!(state.logical_scroll_top().item_ix,0);
-        assert!(state.bounds_for_item(0).is_some());
+        assert!(cx.debug_bounds("backup-statistics").is_some());
+        assert!(cx.debug_bounds("environment-backups").is_none());
+        view.read_with(cx,|view,_| {
+            let stats=&view.functions.environment.statistics;
+            assert_eq!((stats.total,stats.phone,stats.rv,stats.bytes),(141,141,0,Some(141*64)));
+        });
     }
     #[gpui::test]
     fn home_backup_browse_keeps_active_and_stashed_operations(cx: &mut TestAppContext) {
@@ -1964,7 +1350,7 @@ mod tests {
         );
     }
     #[gpui::test]
-    fn app_first_grid_and_record_takeover_replace_switch(cx: &mut TestAppContext) {
+    fn app_first_grid_opens_compact_overview_without_record_takeover(cx: &mut TestAppContext) {
         let (view, cx, mut peer) = setup(cx, false);
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
@@ -1986,7 +1372,7 @@ mod tests {
                 .count(),
             1
         );
-        assert!(commands.iter().any(|cmd|matches!(cmd,SessionCommand::Function(FunctionCommand::Invoke{id,text}) if id=="app-list" && text=="App=fr.vinted")));
+        assert!(commands.iter().any(|cmd|matches!(cmd,SessionCommand::Function(FunctionCommand::Invoke{id,text}) if id=="app-backup-overview" && text=="App=fr.vinted")));
         fixture(&view, cx);
         while peer.commands.try_recv().map(unscoped).is_ok() {}
         cx.simulate_resize(size(px(640.), px(400.)));
@@ -2010,49 +1396,46 @@ mod tests {
             assert_eq!(view.functions.environment.records[0].name, "工作账号 A");
         });
         assert!(cx.debug_bounds("switch-snapshot:spare").is_none());
-        let row = cx.debug_bounds("takeover-snapshot:spare").unwrap();
-        cx.simulate_click(row.center(), Modifiers::default());
-        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("takeover-snapshot:spare").is_none());
+        assert!(cx.debug_bounds("environment-sync").is_some());
         assert!(
             std::iter::from_fn(|| peer.commands.try_recv().map(unscoped).ok())
                 .all(|command| !matches!(command, SessionCommand::Function(_)))
         );
     }
     #[gpui::test]
-    fn stale_record_and_readonly_do_not_dispatch_mutations(cx: &mut TestAppContext) {
-        let (view, cx, mut peer) = setup(cx, false);
-        fixture(&view, cx);
-        while peer.commands.try_recv().map(unscoped).is_ok() {}
-        cx.update(|window, cx| {
-            view.update(cx, |view, cx| {
-                let stale = Backup {
-                    app: "com.other.app".into(),
-                    id: "snapshot:spare".into(),
-                    name: "stale".into(),
-                    note: "".into(),
-                    date: "".into(),
-                    snapshot: true,
-                    owner: Some("phone"),
-                };
-                view.environment_action("app-delete", Some(stale), window, cx);
-                view.execute_function(window, cx);
-            })
-        });
-        assert!(peer.commands.try_recv().map(unscoped).is_err());
-        let (readonly, cx, mut peer) = setup(cx, true);
-        fixture(&readonly, cx);
-        while peer.commands.try_recv().map(unscoped).is_ok() {}
-        cx.update(|window, cx| {
-            readonly.update(cx, |view, cx| {
-                view.functions.busy = false;
-                view.environment_action("app-edit", None, window, cx);
-                view.functions
-                    .text
-                    .update(cx, |input, cx| input.set_value("名称=不应保存", window, cx));
-                view.execute_function(window, cx);
-            })
-        });
-        assert!(peer.commands.try_recv().map(unscoped).is_err());
+    fn overview_refresh_uses_summary_and_preserves_cached_statistics_on_bad_reply(cx: &mut TestAppContext) {
+        let (view,cx,mut peer)=setup(cx,false);
+        fixture(&view,cx);
+        while peer.commands.try_recv().is_ok() {}
+        for (bundle,expected) in [("other.app",2),("fr.vinted",3)] {
+            cx.update(|_,cx|view.update(cx,|view,cx| {
+                view.refresh_environment_statistics(cx);
+                assert_eq!(view.functions.selected.unwrap().id,"app-backup-overview");
+                assert!(!view.function_editor_visible());
+                view.apply_function_event(FunctionEvent::ForOperation {id:"app-backup-overview".into(),event:Box::new(FunctionEvent::State {task:32,record:serde_json::json!({
+                    "operation_id":"overview-op","method":"backup-overview","status":"completed",
+                    "result":{"format":"ShadowBackupOverview1","bundle_id":bundle,"backup_count":3,"phone_count":2,"rv_count":1,"total_size_bytes":4096,"latest_backup_at":null}
+                })})},cx);
+                assert_eq!(view.functions.environment.statistics.total,expected);
+                assert!(!view.apps.backup_sync.as_ref().unwrap().running());
+            }));
+        }
+        let commands:Vec<_>=std::iter::from_fn(||peer.commands.try_recv().ok().map(unscoped)).collect();
+        assert_eq!(commands.len(),2);
+        assert!(commands.iter().all(|command|matches!(command,SessionCommand::Function(FunctionCommand::Invoke{id,text}) if id=="app-backup-overview" && text=="App=fr.vinted")));
+    }
+    #[gpui::test]
+    fn readonly_overview_does_not_dispatch_sync(cx: &mut TestAppContext) {
+        let (view,cx,mut peer)=setup(cx,true);
+        fixture(&view,cx);
+        while peer.commands.try_recv().is_ok() {}
+        cx.update(|window,cx|window.draw(cx).clear(cx));
+        for selector in ["environment-refresh","environment-sync"] {
+            let button=cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(button.center(),Modifiers::default());
+        }
+        assert!(peer.commands.try_recv().is_err());
     }
     #[gpui::test]
     fn background_app_list_does_not_replace_visible_environment(cx: &mut TestAppContext) {
@@ -2080,21 +1463,21 @@ mod tests {
         fixture(&view, cx);
         while peer.commands.try_recv().map(unscoped).is_ok() {}
         cx.update(|window,cx|view.update(cx,|view,cx| {
-            view.environment_action("app-edit",None,window,cx);
+            view.functions.selected=OPERATIONS.iter().find(|spec|spec.id=="app-edit");
             view.functions.busy=true;
             view.apply_function_event(FunctionEvent::State {task:32,record:serde_json::json!({"operation_id":"save-1","status":"completed","result":{}})},cx);
         }));
         assert!(
-            matches!(peer.commands.try_recv().map(unscoped),Ok(SessionCommand::Function(FunctionCommand::Invoke{id,..})) if id=="app-list")
+            matches!(peer.commands.try_recv().map(unscoped),Ok(SessionCommand::Function(FunctionCommand::Invoke{id,..})) if id=="app-backup-overview")
         );
         view.update(cx,|view,cx| {
             view.functions.selected=OPERATIONS.iter().find(|spec|spec.id=="app-edit");
             view.apply_function_event(FunctionEvent::State {task:32,record:serde_json::json!({"operation_id":"save-2","status":"completed","error":{"domain":"TVAppStateServices","code":3}})},cx);
             assert!(!view.functions.uncertain);
-            assert_eq!(view.functions.selected.unwrap().id, "app-list");
+            assert_eq!(view.functions.selected.unwrap().id, "app-backup-overview");
         });
         assert!(
-            matches!(peer.commands.try_recv().map(unscoped), Ok(SessionCommand::Function(FunctionCommand::Invoke { id, .. })) if id == "app-list")
+            matches!(peer.commands.try_recv().map(unscoped), Ok(SessionCommand::Function(FunctionCommand::Invoke { id, .. })) if id == "app-backup-overview")
         );
     }
     #[gpui::test]
@@ -2127,7 +1510,7 @@ mod tests {
         assert!(peer.commands.try_recv().map(unscoped).is_err());
     }
     #[gpui::test]
-    fn backup_toolbar_only_exposes_refresh(cx: &mut TestAppContext) {
+    fn backup_toolbar_exposes_statistics_refresh_and_explicit_sync(cx: &mut TestAppContext) {
         let (view, cx, mut peer) = setup(cx, false);
         fixture(&view, cx);
         while peer.commands.try_recv().is_ok() {}
@@ -2145,9 +1528,11 @@ mod tests {
                 "obsolete toolbar action {selector}"
             );
         }
+        assert!(cx.debug_bounds("environment-sync").is_some());
         let refresh = cx.debug_bounds("environment-refresh").unwrap();
         cx.simulate_click(refresh.center(), Modifiers::default());
-        assert!(std::iter::from_fn(||peer.commands.try_recv().map(unscoped).ok()).any(|cmd|matches!(cmd,SessionCommand::Function(FunctionCommand::Invoke{id,..}) if id=="app-list")));
+        view.read_with(cx,|view,_|assert!(!view.functions.environment.sync_accounts));
+        assert!(std::iter::from_fn(||peer.commands.try_recv().map(unscoped).ok()).any(|cmd|matches!(cmd,SessionCommand::Function(FunctionCommand::Invoke{id,..}) if id=="app-backup-overview")));
     }
     #[test]
     fn record_identifiers_are_injected_and_cannot_be_overridden() {

@@ -425,7 +425,8 @@ impl FileTransferView {
                     .flatten()
             })
             .or_else(|| {
-                if self.safari_mode && self.remote.safari_path.is_none() {
+                // Photos has its own error state; filesystem browsing can fail independently.
+                if self.photo_mode || (self.safari_mode && self.remote.safari_path.is_none()) {
                     None
                 } else {
                     self.remote.error.clone()
@@ -500,13 +501,10 @@ impl FileTransferView {
                 (message, IconName::Info, theme::muted(cx), running)
             }
         };
-        match icon {
-            IconName::CircleX => return gpui_component::alert::Alert::error("file-transfer-error", message).into_any_element(),
-            IconName::TriangleAlert => return gpui_component::alert::Alert::warning("file-transfer-warning", message).into_any_element(),
-            IconName::CircleCheck => return gpui_component::alert::Alert::success("file-transfer-success", message).into_any_element(),
-            _ => {}
-        }
         h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
             .py_1()
             .px_2()
             .gap_2()
@@ -514,7 +512,7 @@ impl FileTransferView {
             .border_t_1()
             .border_color(theme::line(cx))
             .text_xs()
-            .text_color(theme::muted(cx))
+            .text_color(color)
             .child(if running {
                 gpui_component::spinner::Spinner::new()
                     .small()
@@ -4094,7 +4092,7 @@ fn read_local_dir(path: &Path) -> Result<Vec<LocalEntry>, String> {
     Ok(files)
 }
 
-fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
         return format!("{bytes} B");
     }

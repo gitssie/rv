@@ -91,7 +91,6 @@ impl AddressBookApp {
         }
         toolbar
             .child(self.render_shop_ip_button(cx))
-            .child(self.render_phone_token_button(cx))
             .child(self.render_set_avatar_button(cx))
             .child(self.render_phone_handoff_button(cx))
             .into_any_element()
@@ -107,17 +106,6 @@ impl AddressBookApp {
         // Register before starting writers. The subscription owns its registration
         // and is removed automatically when the view's async task ends.
         let events = bus.subscribe::<WorkspaceChanged>();
-        let tokens = bus.subscribe::<rv_core::events::PhoneTokenResult>();
-        self.home.token_updates = Some(cx.spawn(async move |this,cx| {
-            while let Ok(event) = tokens.recv().await {
-                if !event.manual { continue; }
-                let event=event.clone();
-                if this.update(cx,|this,cx| match &event.result {
-                    Ok(())=>this.set_status("已获取手机当前 Token",cx),
-                    Err(error)=>this.set_error_status(error.clone(),cx),
-                }).is_err(){break;}
-            }
-        }));
         if !self.read_only {
             self.home.task_worker = Some(rv_business::tasks::TaskWorker::spawn(
                 self.book.paths().clone(),

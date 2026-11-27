@@ -27,5 +27,6 @@ actions!(
         FileTransferFullscreen,
         FileTransferSelectAll,
         FileTransferPaste,
+        AppleAccountCopyCell,
     ]
 );

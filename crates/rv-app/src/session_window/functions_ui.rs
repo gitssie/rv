@@ -13,8 +13,14 @@ use rv_session::{
 #[path = "app_environments.rs"]
 mod environments;
 use environments::EnvironmentUi;
+#[path = "apple_password_ui.rs"]
+mod apple_password_ui;
 #[path = "apple_ui.rs"]
 mod apple_ui;
+use apple_password_ui::PasswordPrefill;
+#[path = "forwarding_ui.rs"]
+mod forwarding_ui;
+use forwarding_ui::ForwardingUi;
 #[path = "registration_ui.rs"]
 mod registration_ui;
 
@@ -29,7 +35,11 @@ struct FunctionPanel {
     target_app: Option<(String, String)>,
     expected_account: Option<String>,
     text: Entity<TextareaState>,
+    forwarding: ForwardingUi,
+    auto_change_password: bool,
     cloud_password: Entity<InputState>,
+    password_prefill: PasswordPrefill,
+    _password_subscription: Rc<Subscription>,
     cloud_preparation: Option<u64>,
     verification_text: Entity<InputState>,
     _verification_subscription: Rc<Subscription>,
@@ -75,6 +85,7 @@ impl FunctionPanel {
         !self.resumable() && terminal
     }
     fn disconnected(&mut self) {
+        self.forwarding.invalidate();
         if self.cloud_preparation.take().is_some() {
             self.busy = false;
             self.message = "登录准备已中断，请重新点击登录".into();
@@ -115,7 +126,11 @@ pub(super) struct FunctionUi {
     environment: EnvironmentUi,
     registration: registration_ui::RegistrationUi,
     text: Entity<TextareaState>,
+    forwarding: ForwardingUi,
+    auto_change_password: bool,
     cloud_password: Entity<InputState>,
+    password_prefill: PasswordPrefill,
+    _password_subscription: Rc<Subscription>,
     cloud_preparation: Option<u64>,
     verification_text: Entity<InputState>,
     _verification_subscription: Rc<Subscription>,
@@ -135,6 +150,10 @@ pub(super) struct FunctionUi {
     local_data_policy: Option<&'static str>,
 }
 impl FunctionUi {
+    pub(in crate::session_window) fn busy_for_external_registration(&self) -> bool {
+        self.busy || self.panels.values().any(FunctionPanel::resumable)
+    }
+
     pub(in crate::session_window) fn app_state_unsettled(&self) -> bool {
         let active = self.selected.is_some_and(|spec| spec.task == 32) && self.busy;
         active
@@ -181,7 +200,11 @@ impl FunctionUi {
             target_app: self.target_app.clone(),
             expected_account: self.expected_account.clone(),
             text: self.text.clone(),
+            forwarding: self.forwarding.clone(),
+            auto_change_password: self.auto_change_password,
             cloud_password: self.cloud_password.clone(),
+            password_prefill: self.password_prefill.clone(),
+            _password_subscription: self._password_subscription.clone(),
             cloud_preparation: self.cloud_preparation,
             verification_text: self.verification_text.clone(),
             _verification_subscription: self._verification_subscription.clone(),
@@ -210,7 +233,11 @@ impl FunctionUi {
         self.target_app = p.target_app;
         self.expected_account = p.expected_account;
         self.text = p.text;
+        self.forwarding = p.forwarding;
+        self.auto_change_password = p.auto_change_password;
         self.cloud_password = p.cloud_password;
+        self.password_prefill = p.password_prefill;
+        self._password_subscription = p._password_subscription;
         self.cloud_preparation = p.cloud_preparation;
         self.verification_text = p.verification_text;
         self._verification_subscription = p._verification_subscription;
@@ -238,6 +265,17 @@ impl FunctionUi {
                 .rows(4)
                 .placeholder("粘贴资料")
         });
+        let password_subscription = Rc::new(cx.subscribe_in(
+            &text,
+            window,
+            |this, input, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change)
+                    && *input == this.functions.text
+                {
+                    this.prefill_apple_password(window, cx);
+                }
+            },
+        ));
         let cloud_password = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -273,7 +311,11 @@ impl FunctionUi {
             environment: EnvironmentUi::new(environment_apps),
             registration: registration_ui::RegistrationUi::new(window, cx),
             text,
+            forwarding: ForwardingUi::new(window, cx),
+            auto_change_password: true,
             cloud_password,
+            password_prefill: PasswordPrefill::default(),
+            _password_subscription: password_subscription,
             cloud_preparation: None,
             verification_text,
             _verification_subscription: verification_subscription,
@@ -320,7 +362,6 @@ impl FunctionUi {
         self.account_state = None;
         self.account_loading = false;
         self.account_error = None;
-        self.environment.mark_disconnected();
         self.environment.clear_records();
         let mut current = self.snapshot();
         current.disconnected();
@@ -513,12 +554,23 @@ impl SessionView {
                         self.functions.account_error = Some(error);
                     }
                 }
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.prefill_apple_password(window, cx)
+                    });
+                })
+                .detach();
             }
             FunctionEvent::ForOperation { id, event } => {
                 if matches!(event.as_ref(), FunctionEvent::Available(_)) {
                     return;
                 }
-                let Some(spec) = OPERATIONS.iter().find(|s| s.id == id) else {
+                let spec = if id == rv_session::functions::BACKUP_OVERVIEW.id {
+                    Some(&rv_session::functions::BACKUP_OVERVIEW)
+                } else {
+                    OPERATIONS.iter().find(|s| s.id == id)
+                };
+                let Some(spec) = spec else {
                     return;
                 };
                 let key = if spec.id == "email-verify" {
@@ -572,22 +624,18 @@ impl SessionView {
             FunctionEvent::EmailCodePending(record) => {
                 self.apply_function_event(FunctionEvent::State { task: 31, record }, cx);
                 self.functions.busy = true;
-                self.functions.message = "正在读取邮箱验证码…".into();
+                self.functions.message = "正在获取验证码…".into();
             }
-            FunctionEvent::CodeFetchWaiting { remaining_seconds } => {
+            FunctionEvent::CodeFetchWaiting { .. } => {
                 self.functions.busy = false;
-                self.functions.message = if remaining_seconds == 0 {
-                    "请手动输入验证码".into()
-                } else {
-                    format!("自动获取中 · 剩余 {remaining_seconds} 秒").into()
-                };
+                self.functions.message = "请输入六位验证码".into();
             }
             FunctionEvent::CodeFetched(code) => {
                 self.functions.busy = false;
                 if rv_session::functions::valid_code(&code) {
                     self.functions.pending_verification_code = Some(code);
                     self.functions.verification_received = true;
-                    self.functions.message = "已获取验证码".into();
+                    self.functions.message = "请输入六位验证码".into();
                 }
             }
             FunctionEvent::EmailCodeFetched(code) => {
@@ -596,9 +644,9 @@ impl SessionView {
                     self.functions.pending_verification_code = Some(code);
                     self.functions.verification_received = true;
                     self.functions.message = if self.functions.uncertain {
-                        "已回填最新邮件验证码；原验证结果仍未知，请先核对邮箱状态".into()
+                        "验证码验证结果仍未知，请先核对邮箱状态".into()
                     } else {
-                        "已回填最新邮件验证码".into()
+                        "请输入六位验证码".into()
                     };
                 }
             }
@@ -607,7 +655,7 @@ impl SessionView {
                     self.functions.verification_submitted = true;
                     self.functions.pending_verification_code = Some(code);
                     self.functions.verification_received = true;
-                    self.functions.message = "已收到验证码，正在验证…".into();
+                    self.functions.message = "正在验证…".into();
                 }
             }
             FunctionEvent::Progress(message) => {
@@ -617,7 +665,7 @@ impl SessionView {
             }
             FunctionEvent::Uncertain(message) => {
                 self.functions.failed = false;
-                self.environment_run_error(&message, true);
+                self.backup_directory_error();
                 if self.functions.environment.open
                     && self
                         .functions
@@ -632,7 +680,7 @@ impl SessionView {
             }
             FunctionEvent::Error(message) => {
                 self.functions.failed = true;
-                self.environment_run_error(&message, false);
+                self.backup_directory_error();
                 if self.functions.environment.open
                     && self
                         .functions
@@ -646,12 +694,15 @@ impl SessionView {
                 self.functions.message = message.into();
             }
             FunctionEvent::State { task, record } => {
-                if task == 32 {
-                    self.update_environment_run(&record);
+                if self.apply_forwarding_email_query(task, &record, cx) {
+                    return;
                 }
                 let environment_completed = task == 32
                     && record["status"] == "completed"
-                    && self.functions.environment.open;
+                    && (self.functions.environment.open
+                        || self.functions.selected.is_some_and(|spec| {
+                            spec.id == rv_session::functions::BACKUP_OVERVIEW.id
+                        }));
                 let Some(id) = record["operation_id"].as_str() else {
                     return;
                 };
@@ -670,7 +721,7 @@ impl SessionView {
                         if self.functions.challenge.is_some() {
                             self.functions.uncertain = false;
                         }
-                        "请输入六位验证码，或等待链接读取".into()
+                        "请输入六位验证码".into()
                     }
                     Some("completed") => {
                         self.functions.busy = false;
@@ -710,7 +761,7 @@ impl SessionView {
                         } else if record["result"]["outcome"] == "requires_email_verification" {
                             self.functions.selected =
                                 OPERATIONS.iter().find(|spec| spec.id == "email-verify");
-                            "请输入邮箱收到的六位验证码".into()
+                            "请输入六位验证码".into()
                         } else {
                             "操作已完成".into()
                         }
@@ -776,13 +827,18 @@ impl SessionView {
             || self.functions.challenge.is_some()
     }
     fn function_input_value(&self, cx: &App) -> SharedString {
-        if self.verification_input_active() {
+        if self.functions.selected.is_some_and(|spec| spec.id == "forward") {
+            self.functions.forwarding.selected_email(cx).unwrap_or_default().into()
+        } else if self.verification_input_active() {
             self.functions.verification_text.read(cx).value()
         } else {
             self.functions.text.read(cx).value()
         }
     }
     fn focus_function_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.functions.selected.is_some_and(|spec| spec.id == "forward") {
+            return;
+        }
         if self.verification_input_active() {
             self.functions
                 .verification_text
@@ -902,6 +958,10 @@ impl SessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.functions.forwarding.sync(window, cx);
+        for panel in self.functions.panels.values_mut() {
+            panel.forwarding.sync(window, cx);
+        }
         if let Some(code) = self.functions.pending_verification_code.take() {
             self.functions.verification_text.update(cx, |input, cx| {
                 input.set_value(code, window, cx);
@@ -957,6 +1017,10 @@ impl SessionView {
         }) && !self.functions.snapshot().finished()
         {
             self.functions.editor_hidden = false;
+            self.prefill_apple_password(window, cx);
+            if spec.id == "forward" {
+                self.refresh_forwarding_emails(cx);
+            }
             cx.notify();
             return;
         }
@@ -994,6 +1058,10 @@ impl SessionView {
             self.functions.selected = Some(spec);
         }
         if existing {
+            self.prefill_apple_password(window, cx);
+            if spec.id == "forward" {
+                self.refresh_forwarding_emails(cx);
+            }
             cx.notify();
             return;
         }
@@ -1023,7 +1091,10 @@ impl SessionView {
         } else {
             self.focus_function_input(window, cx);
         }
-        if is_query(spec) {
+        self.prefill_apple_password(window, cx);
+        if spec.id == "forward" {
+            self.refresh_forwarding_emails(cx);
+        } else if is_query(spec) {
             self.execute_function(window, cx);
         }
         cx.notify();
@@ -1057,6 +1128,11 @@ impl SessionView {
         }
         if spec.id == "email-verify" && self.functions.email_needs_resume {
             self.functions.message = "请先查询原邮箱添加结果，恢复验证步骤".into();
+            cx.notify();
+            return;
+        }
+        if spec.id == "forward" && self.functions.forwarding.selected_email(cx).is_none() {
+            self.functions.message = "请选择已读取的联系邮箱".into();
             cx.notify();
             return;
         }
@@ -1096,6 +1172,12 @@ impl SessionView {
         } else {
             text
         };
+        let text = if spec.id == "store-login" {
+            match rv_session::functions::apple_credentials::login_text(&text, self.functions.auto_change_password) {
+                Ok(text) => text,
+                Err(error) => { self.functions.message = error.into(); cx.notify(); return; }
+            }
+        } else { text };
         if let Err(error) = parse_operation(spec, &text) {
             self.functions.message = error.into();
             cx.notify();
@@ -1206,10 +1288,20 @@ impl SessionView {
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.functions.message = "正在读取当前账户并登录…".into();
-                self.send_function_command(FunctionCommand::Invoke {
-                    id: "cloud-login".into(),
-                    text,
-                });
+                self.send_function_command(
+                    if let Some(apple_id) = self.functions.expected_account.clone() {
+                        FunctionCommand::InvokeForAccount {
+                            id: "cloud-login".into(),
+                            text,
+                            apple_id,
+                        }
+                    } else {
+                        FunctionCommand::Invoke {
+                            id: "cloud-login".into(),
+                            text,
+                        }
+                    },
+                );
                 None
             }
             Ok(None) => {
@@ -1252,7 +1344,7 @@ impl SessionView {
         });
         self.functions.verification_submitted = true;
         self.functions.busy = true;
-        self.functions.message = "正在提交验证码…".into();
+        self.functions.message = "正在验证…".into();
         cx.notify();
     }
     pub(super) fn render_function_button(
@@ -1260,10 +1352,16 @@ impl SessionView {
         compact: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        crate::ui::toggle_icon_button("function-menu-toggle", IconName::LayoutDashboard, "功能", self.functions.open, cx)
-            .when(!compact, |button| button.label("功能"))
-            .when(compact, |button| button)
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_functions(window, cx)))
+        crate::ui::toggle_icon_button(
+            "function-menu-toggle",
+            IconName::LayoutDashboard,
+            "功能",
+            self.functions.open,
+            cx,
+        )
+        .when(!compact, |button| button.label("功能"))
+        .when(compact, |button| button)
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_functions(window, cx)))
     }
     fn toggle_functions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.functions.environment.open && !self.environment_locked() {
@@ -1416,7 +1514,10 @@ impl SessionView {
                 panel.child(
                     div()
                         .debug_selector(|| "function-account-error".into())
-                        .child(Alert::error("function-account-read-error", format!("账户读取失败：{error}"))),
+                        .child(Alert::error(
+                            "function-account-read-error",
+                            format!("账户读取失败：{error}"),
+                        )),
                 )
             })
             .child(
@@ -1803,20 +1904,9 @@ impl SessionView {
                                 && !self.functions.uncertain
                                 && self.functions.challenge.is_none()
                                 && !self.functions.verification_submitted
+                                && spec.id != "email-verify"
                                 && self.function_has_text(spec),
                             |panel| {
-                                if spec.id == "email-verify" {
-                                    return panel.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .debug_selector(|| "function-input-area".into())
-                                            .child(
-                                                Input::new(&self.functions.verification_text)
-                                                    .readonly(self.functions.busy),
-                                            ),
-                                    );
-                                }
                                 if spec.id == "cloud-login"
                                     && self.functions.challenge.is_none()
                                     && !self.functions.verification_submitted
@@ -1832,6 +1922,9 @@ impl SessionView {
                                             ),
                                     );
                                 }
+                                if spec.id == "forward" {
+                                    return panel.child(self.render_forwarding_email_select(cx));
+                                }
                                 panel.child(
                                     div()
                                         .w_full()
@@ -1846,21 +1939,108 @@ impl SessionView {
                             },
                         )
                         .when(
-                            self.functions.verification_received
-                                && self.functions.challenge.is_none()
-                                && (self.functions.busy || operation_done),
+                            (!operation_done
+                                && !self.functions.uncertain
+                                && (spec.id == "email-verify"
+                                    || self.functions.challenge.is_some()
+                                    || self.functions.verification_submitted))
+                                || (self.verification_input_active()
+                                    && self.functions.challenge.is_none()
+                                    && (self.functions.busy || operation_done)),
                             |panel| {
                                 panel.child(
-                                    h_flex()
-                                        .debug_selector(|| "function-received-code".into())
-                                        .gap_2()
-                                        .items_center()
-                                        .child(div().text_sm().child("验证码"))
+                                    crate::ui::tool_actions()
+                                        .debug_selector(|| "function-verification-row".into())
                                         .child(
                                             Input::new(&self.functions.verification_text)
-                                                .readonly(true)
-                                                .w(px(112.)),
-                                        ),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .aria_label("六位验证码")
+                                                .readonly(
+                                                    locked
+                                                        || operation_done
+                                                        || (self.functions.verification_submitted
+                                                            && self.functions.challenge.is_none()),
+                                                ),
+                                        )
+                                        .when(self.functions.challenge.is_some(), |row| {
+                                            row.child(
+                                                Button::new("function-read-code")
+                                                    .debug_selector(|| "function-read-code".into())
+                                                    .ghost()
+                                                    .icon(IconName::Redo)
+                                                    .loading(locked)
+                                                    .accessibility_label("获取验证码")
+                                                    .disabled(!live || locked)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if !this.functions.available
+                                                            || this.functions.busy
+                                                            || this.view_only()
+                                                        {
+                                                            return;
+                                                        }
+                                                        this.functions.busy = true;
+                                                        this.functions.message =
+                                                            "正在获取验证码…".into();
+                                                        this.send_function_command(
+                                                            FunctionCommand::FetchCode,
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("function-submit-code")
+                                                    .debug_selector(|| {
+                                                        "function-submit-code".into()
+                                                    })
+                                                    .primary()
+                                                    .icon(IconName::Check)
+                                                    .accessibility_label("提交验证码")
+                                                    .disabled(
+                                                        !live
+                                                            || locked
+                                                            || !rv_session::functions::valid_code(
+                                                                self.functions
+                                                                    .verification_text
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim(),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit_function_code(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("function-cancel-verification")
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .accessibility_label("取消验证")
+                                                    .disabled(!live || locked)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let (
+                                                            Some((_, operation_id)),
+                                                            Some(challenge_id),
+                                                        ) = (
+                                                            this.functions.operation.clone(),
+                                                            this.functions.challenge.clone(),
+                                                        ) {
+                                                            this.send_function_command(
+                                                                FunctionCommand::CancelChallenge {
+                                                                    operation_id,
+                                                                    challenge_id,
+                                                                },
+                                                            );
+                                                            this.functions.busy = true;
+                                                            this.functions.message =
+                                                                "正在取消验证…".into();
+                                                            cx.notify();
+                                                        }
+                                                    })),
+                                            )
+                                        }),
                                 )
                             },
                         )
@@ -1878,7 +2058,7 @@ impl SessionView {
                                         .when(
                                             self.function_has_text(spec)
                                                 && !locked
-                                                && spec.id != "cloud-login",
+                                                && !matches!(spec.id, "cloud-login" | "forward"),
                                             |row| {
                                                 row.child(
                                                     Button::new("function-example")
@@ -1928,7 +2108,7 @@ impl SessionView {
                                                         );
                                                         this.functions.busy = true;
                                                         this.functions.message =
-                                                            "正在重新读取最新邮件验证码…".into();
+                                                            "正在获取验证码…".into();
                                                         cx.notify();
                                                     })),
                                             )
@@ -1951,6 +2131,16 @@ impl SessionView {
                                                         },
                                                     )),
                                             )
+                                        })
+                                        .when(spec.id == "store-login", |row| {
+                                            row.child(gpui_component::checkbox::Checkbox::new("store-login-auto-password")
+                                                .checked(self.functions.auto_change_password)
+                                                .label("登录后自动修改密码")
+                                                .disabled(!live || locked)
+                                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                                    this.functions.auto_change_password = *checked;
+                                                    cx.notify();
+                                                })))
                                         })
                                         .when(self.functions.challenge.is_none(), |row| {
                                             row.child(
@@ -1989,6 +2179,7 @@ impl SessionView {
                                                     .disabled(
                                                         !live
                                                             || locked
+                                                            || (spec.id == "forward" && self.functions.forwarding.selected_email(cx).is_none())
                                                             || (spec.id == "email-verify"
                                                                 && self
                                                                     .functions
@@ -2018,92 +2209,6 @@ impl SessionView {
                         ),
                 )
             })
-            .when(
-                !operation_done
-                    && !self.functions.uncertain
-                    && (self.functions.challenge.is_some()
-                        || self.functions.verification_submitted),
-                |panel| {
-                    panel.child(
-                        crate::ui::tool_actions()
-                            .debug_selector(|| "function-verification-row".into())
-                            .child(
-                                Input::new(&self.functions.verification_text)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .aria_label("六位验证码")
-                                    .readonly(locked),
-                            )
-                            .when(self.functions.challenge.is_some(), |row| {
-                                row.child(
-                                    Button::new("function-read-code")
-                                        .debug_selector(|| "function-read-code".into())
-                                        .ghost()
-                                        .icon(IconName::Redo)
-                                        .loading(locked)
-                                        .accessibility_label("获取验证码")
-                                        .disabled(!live || locked)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.functions.available
-                                                || this.functions.busy
-                                                || this.view_only()
-                                            {
-                                                return;
-                                            }
-                                            this.functions.busy = true;
-                                            this.functions.message = "正在获取验证码…".into();
-                                            this.send_function_command(FunctionCommand::FetchCode);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("function-submit-code")
-                                        .debug_selector(|| "function-submit-code".into())
-                                        .primary()
-                                        .icon(IconName::Check)
-                                        .accessibility_label("提交验证码")
-                                        .disabled(
-                                            !live
-                                                || locked
-                                                || !rv_session::functions::valid_code(
-                                                    self.functions
-                                                        .verification_text
-                                                        .read(cx)
-                                                        .value()
-                                                        .trim(),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_function_code(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("function-cancel-verification")
-                                        .ghost()
-                                        .icon(IconName::Close)
-                                        .accessibility_label("取消验证")
-                                        .disabled(!live || locked)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if let (Some((_, operation_id)), Some(challenge_id)) = (
-                                                this.functions.operation.clone(),
-                                                this.functions.challenge.clone(),
-                                            ) {
-                                                this.send_function_command(
-                                                    FunctionCommand::CancelChallenge {
-                                                        operation_id,
-                                                        challenge_id,
-                                                    },
-                                                );
-                                                this.functions.busy = true;
-                                                this.functions.message = "正在取消验证…".into();
-                                                cx.notify();
-                                            }
-                                        })),
-                                )
-                            }),
-                    )
-                },
-            )
             .when(!live, |panel| {
                 panel.child(div().text_xs().text_color(theme::muted(cx)).child(
                     if self.view_only() {
@@ -2366,7 +2471,11 @@ fn is_login_action(spec: &OperationSpec) -> bool {
 }
 
 fn is_query(spec: &OperationSpec) -> bool {
-    spec.method.starts_with("query") || matches!(spec.method, "list" | "describe" | "status")
+    spec.method.starts_with("query")
+        || matches!(
+            spec.method,
+            "list" | "backup-overview" | "describe" | "status"
+        )
 }
 
 fn operation_succeeded(spec: &OperationSpec, record: &serde_json::Value) -> bool {
@@ -2534,6 +2643,7 @@ fn function_presentation(spec: &OperationSpec) -> (&'static str, FunctionIcon) {
             ("登录与退出", FunctionIcon::LogOut)
         }
         "name" => ("资料与邮箱", FunctionIcon::User),
+        "apple-password-change" => ("资料与邮箱", FunctionIcon::Key),
         "email-add" | "email-verify" | "forward" => ("资料与邮箱", FunctionIcon::Mail),
         "authorization-list" | "authorization-stop" => ("授权与设备", FunctionIcon::Shield),
         "device-list" | "device-remove" => ("授权与设备", FunctionIcon::Monitor),
@@ -2590,9 +2700,15 @@ mod tests {
     fn store_login_failure_does_not_claim_account_is_unactivated() {
         let mut record = serde_json::json!({"method":"signInAppStore",
             "error":{"domain":"org.trollvnc.apple", "code":8}});
-        assert_eq!(super::function_error_message(&record), "App Store 登录未完成");
+        assert_eq!(
+            super::function_error_message(&record),
+            "App Store 登录未完成"
+        );
         record["error"]["code"] = 10.into();
-        assert_eq!(super::function_error_message(&record), "Apple 需要进一步验证或交互");
+        assert_eq!(
+            super::function_error_message(&record),
+            "Apple 需要进一步验证或交互"
+        );
     }
 
     #[test]
@@ -3009,7 +3125,7 @@ mod tests {
             assert!(!view.functions.busy);
             assert!(!view.functions.uncertain);
             assert_eq!(view.functions.challenge.as_deref(), Some("challenge"));
-            assert_eq!(view.functions.message, "请手动输入验证码");
+            assert_eq!(view.functions.message, "请输入六位验证码");
             view.select_function(login, window, cx);
             assert_eq!(view.functions.operation.as_ref().unwrap().1, "login-pending");
         }));
@@ -3031,6 +3147,20 @@ mod tests {
         assert!(matches!(peer.commands.try_recv().map(unscoped).unwrap(),
             rv_session::SessionCommand::Function(FunctionCommand::SubmitCode {operation_id, code, ..})
                 if operation_id == "login-pending" && code == "053322"));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.apply_function_event(FunctionEvent::State {task:31, record:serde_json::json!({
+                    "operation_id":"login-pending", "method":"signInAppStore", "status":"completed",
+                    "result":{"outcome":"succeeded"}
+                })}, cx);
+            });
+            window.draw(cx).clear(cx);
+            view.update(cx, |view, cx| {
+                assert_eq!(view.functions.verification_text.read(cx).value(), "053322");
+            });
+        });
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        assert!(cx.debug_bounds("function-received-code").is_none());
     }
 
     #[gpui::test]
@@ -3234,12 +3364,13 @@ mod tests {
         });
         assert!(cx.debug_bounds("function-operation-message").is_some());
         assert!(cx.debug_bounds("function-query-loading").is_some());
-        assert!(cx.debug_bounds("function-input-area").is_some());
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        assert!(cx.debug_bounds("function-input-area").is_none());
         assert!(cx.debug_bounds("function-execute").is_none());
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.apply_function_event(
-                    FunctionEvent::Error("未收到验证码，可手动输入".into()),
+                    FunctionEvent::Error("未收到验证码，请输入验证码".into()),
                     cx,
                 );
                 assert!(!view.functions.busy);
@@ -3257,8 +3388,61 @@ mod tests {
         });
         assert!(cx.debug_bounds("function-operation-message").is_some());
         assert!(cx.debug_bounds("function-execute").is_some());
-        assert!(cx.debug_bounds("function-input-area").is_some());
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        assert!(cx.debug_bounds("function-input-area").is_none());
         assert!(cx.debug_bounds("function-query-loading").is_none());
+    }
+
+    #[gpui::test]
+    fn store_login_reuses_verification_input_after_auto_fetch(cx: &mut TestAppContext) {
+        let (view, cx, _) = setup(cx, false);
+        enable(&view, cx);
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                let login = OPERATIONS.iter().find(|spec| spec.id == "store-login").unwrap();
+                view.select_function(login, window, cx);
+                view.apply_function_event(FunctionEvent::State { task:31, record:serde_json::json!({
+                    "operation_id":"login", "method":"signInAppStore", "status":"requires_verification_code",
+                    "challenge":{"challenge_id":"challenge"}
+                })}, cx);
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        for remaining_seconds in [60, 0] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.apply_function_event(
+                        FunctionEvent::CodeFetchWaiting { remaining_seconds },
+                        cx,
+                    );
+                    assert_eq!(view.functions.message, "请输入六位验证码");
+                });
+                window.draw(cx).clear(cx);
+            });
+            assert!(cx.debug_bounds("function-verification-row").is_some());
+            assert!(cx.debug_bounds("function-received-code").is_none());
+        }
+        for status in ["requires_verification_code", "running", "completed"] {
+            cx.update(|window, cx| {
+                view.update(cx, |view, cx| {
+                    view.apply_function_event(FunctionEvent::VerificationCodeReceived("012345".into()), cx);
+                    if status != "requires_verification_code" {
+                        view.apply_function_event(FunctionEvent::State { task:31, record:serde_json::json!({
+                            "operation_id":"login", "method":"signInAppStore", "status":status,
+                            "result":{"outcome":"succeeded"}
+                        })}, cx);
+                    }
+                });
+                window.draw(cx).clear(cx);
+                view.update(cx, |view, cx| {
+                    assert_eq!(view.functions.verification_text.read(cx).value(), "012345");
+                });
+            });
+            assert!(cx.debug_bounds("function-verification-row").is_some());
+            assert!(cx.debug_bounds("function-received-code").is_none());
+            assert!(cx.debug_bounds("function-input-area").is_none());
+        }
     }
 
     #[gpui::test]
@@ -3283,7 +3467,8 @@ mod tests {
                 assert!(view.functions.busy);
             });
         });
-        assert!(cx.debug_bounds("function-received-code").is_some());
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        assert!(cx.debug_bounds("function-received-code").is_none());
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
                 view.apply_function_event(FunctionEvent::State {task:31,record:serde_json::json!({
@@ -3295,7 +3480,8 @@ mod tests {
             });
             window.draw(cx).clear(cx);
         });
-        assert!(cx.debug_bounds("function-received-code").is_some());
+        assert!(cx.debug_bounds("function-verification-row").is_some());
+        assert!(cx.debug_bounds("function-received-code").is_none());
     }
 
     #[gpui::test]

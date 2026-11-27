@@ -16,7 +16,6 @@ mod shop_ip;
 mod task_config;
 mod offer_rules;
 mod token_expiry;
-mod token_source;
 use super::{AddressBookApp, Modal};
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
@@ -91,7 +90,6 @@ pub(super) struct HomeState {
     pub task_worker: Option<rv_business::tasks::TaskWorker>,
     pub change_subscription: Option<gpui::Task<()>>,
     pub jobs: std::collections::HashSet<AppId>,
-    pub token_updates: Option<Task<()>>,
     pub product_syncs: std::collections::HashSet<(AppId, String)>,
     pub manual_syncs: std::collections::HashSet<(AppId,rv_business::Operation)>,
     pub backup_syncing: HashMap<AppId, (ConnectionId, EntityId)>,
@@ -160,7 +158,6 @@ impl HomeState {
             task_worker: None,
             change_subscription: None,
             jobs: Default::default(),
-            token_updates: None,
             product_syncs: Default::default(),
             manual_syncs: Default::default(),
             backup_syncing: Default::default(),
@@ -497,7 +494,7 @@ impl AddressBookApp {
             let saving_active = active.clone();
             let result = cx.background_executor().spawn(async move {
                 let mut store = WorkspaceStore::open(&paths)?;
-                store.import_missing_app_state_if_current(&saved_id, source, &profile,
+                store.import_initial_app_state_if_current(&saved_id, source.ok_or(rv_core::StoreError::Conflict)?, &profile,
                     || saving_active.load(std::sync::atomic::Ordering::Acquire))?;
                 drop(store);
                 Ok::<_, rv_core::StoreError>(rv_business::tasks::initialize(&paths, &saved_id).err())

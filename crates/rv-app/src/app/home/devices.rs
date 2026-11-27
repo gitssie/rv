@@ -105,7 +105,7 @@ impl AddressBookApp {
         let online = self.phone_online(id, cx);
         let lock = if let Some(control) = self.home.controls.get(&id) {
             control.view.update(cx, |view, cx| {
-                view.render_home_lock_button(self.read_only, cx)
+                view.render_home_lock_button(self.read_only || rv_registration::device_busy(id), cx)
             })
         } else {
             Button::new(SharedString::from(format!("device-lock-unavailable-{id}")))

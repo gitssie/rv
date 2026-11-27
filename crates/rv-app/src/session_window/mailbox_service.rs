@@ -1,251 +1,165 @@
-//! Local mailbox operations, independent of phone and Apple account workflows.
+//! Mailbox credentials are imported once and resolved by ID only on background work.
 use rv_core::{
     StorePaths,
-    workspace::{MailboxAccount, WorkspaceStore},
+    workspace::{WorkspaceStore, parse_mailbox_import},
 };
+use rv_session::mailbox::{MailMessage, RefreshTokenSink};
 
 #[derive(Clone)]
-pub(super) struct MailboxDraft {
+pub(super) struct MailboxSummary {
+    pub id: String,
     pub email: String,
-    pub password: String,
-    pub client_id: String,
-    pub refresh_token: String,
 }
 
 pub(super) enum Request {
     Load,
-    Save(MailboxDraft),
+    Import(String),
     Delete(String),
-    Fetch { mailbox: MailboxDraft, save: bool },
+    Fetch(String),
 }
 
 pub(super) struct Outcome {
-    pub accounts: Option<Vec<MailboxAccount>>,
+    pub accounts: Option<Vec<MailboxSummary>>,
     pub selected: Option<String>,
-    pub code: Option<(String, String)>,
-    pub message: Option<String>,
-    pub failed: bool,
+    pub mail: Option<MailMessage>,
+    pub imported: usize,
+    pub message: String,
 }
 
-impl MailboxDraft {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        rv_session::mailbox::validate_credentials(&self.email, &self.client_id, &self.refresh_token)
-            .map_err(|_| "邮箱资料不完整、格式有误或暂不支持此邮箱，请检查后重试")
-    }
+fn accounts(store: &WorkspaceStore) -> Result<Vec<MailboxSummary>, String> {
+    store
+        .mailbox_accounts()
+        .map(|accounts| {
+            accounts
+                .into_iter()
+                .map(|a| MailboxSummary {
+                    id: a.id,
+                    email: a.email,
+                })
+                .collect()
+        })
+        .map_err(|_| "邮箱列表加载失败，请重试".into())
 }
 
-pub(super) fn run(paths: Option<StorePaths>, request: Request) -> Result<Outcome, &'static str> {
-    run_with_reader(paths, request, |mailbox| {
-        rv_session::mailbox::read_latest_blocking(
-            &mailbox.email,
-            &mailbox.client_id,
-            &mailbox.refresh_token,
-        )
-    })
-}
-
-fn run_with_reader(
-    paths: Option<StorePaths>,
-    request: Request,
-    read: impl FnOnce(&MailboxDraft) -> Result<String, rv_session::mailbox::ReadError>,
-) -> Result<Outcome, &'static str> {
+pub(super) fn run(paths: Option<StorePaths>, request: Request) -> Result<Outcome, String> {
+    let paths = paths.ok_or("邮箱列表暂时不可用，请重试")?;
+    let mut store = WorkspaceStore::open(&paths).map_err(|_| "邮箱数据库暂时不可用，请重试")?;
     let mut outcome = Outcome {
         accounts: None,
         selected: None,
-        code: None,
-        message: None,
-        failed: false,
-    };
-    let open = || {
-        paths
-            .as_ref()
-            .ok_or("邮箱列表暂时不可用，请重试")
-            .and_then(|paths| WorkspaceStore::open(paths).map_err(|_| "邮箱列表暂时不可用，请重试"))
+        mail: None,
+        imported: 0,
+        message: String::new(),
     };
     match request {
-        Request::Load => {
-            outcome.accounts = Some(
-                open()?
-                    .mailbox_accounts()
-                    .map_err(|_| "邮箱列表加载失败，请重试")?,
-            );
+        Request::Load => outcome.accounts = Some(accounts(&store)?),
+        Request::Import(text) => {
+            let imports = parse_mailbox_import(&text).map_err(|e| e.to_string())?;
+            for (index, mailbox) in imports.iter().enumerate() {
+                rv_session::mailbox::validate_credentials(
+                    &mailbox.email,
+                    &mailbox.client_id,
+                    &mailbox.refresh_token,
+                )
+                .map_err(|_| {
+                    format!("第 {} 行邮箱资料不完整、格式无效或服务暂不支持", index + 1)
+                })?;
+            }
+            let saved = store
+                .import_mailbox_accounts(&imports)
+                .map_err(|_| "邮箱保存失败，未导入任何记录，请重试")?;
+            outcome.selected = saved.first().map(|account| account.id.clone());
+            outcome.imported = saved.len();
+            outcome.message = format!("已保存 {} 个邮箱，以后可直接选择获取邮件", saved.len());
+            outcome.accounts = Some(accounts(&store)?);
         }
         Request::Delete(id) => {
-            let mut store = open()?;
             store
                 .delete_mailbox_account(&id)
                 .map_err(|_| "邮箱删除失败，请重试")?;
-            outcome.accounts = Some(
-                store
-                    .mailbox_accounts()
-                    .map_err(|_| "邮箱列表加载失败，请重试")?,
-            );
-            outcome.message = Some("邮箱已删除".into());
+            outcome.accounts = Some(accounts(&store)?);
+            outcome.message = "邮箱已删除".into();
         }
-        Request::Save(mailbox) => {
-            mailbox.validate()?;
-            let mut store = open()?;
-            outcome.selected = Some(
-                store
-                    .save_mailbox_account(
-                        &mailbox.email,
-                        &mailbox.password,
-                        &mailbox.client_id,
-                        &mailbox.refresh_token,
-                    )
-                    .map_err(|_| "邮箱保存失败，请重试")?
-                    .id,
-            );
-            outcome.accounts = Some(
-                store
-                    .mailbox_accounts()
-                    .map_err(|_| "邮箱列表加载失败，请重试")?,
-            );
-            outcome.message = Some("邮箱已保存".into());
-        }
-        Request::Fetch { mailbox, save } => {
-            mailbox.validate()?;
-            if save {
-                let mut store = open()?;
-                outcome.selected = Some(
-                    store
-                        .save_mailbox_account(
-                            &mailbox.email,
-                            &mailbox.password,
-                            &mailbox.client_id,
-                            &mailbox.refresh_token,
-                        )
-                        .map_err(|_| "邮箱保存失败，请重试")?
-                        .id,
-                );
-                outcome.accounts = Some(
-                    store
-                        .mailbox_accounts()
-                        .map_err(|_| "邮箱列表加载失败，请重试")?,
-                );
+        Request::Fetch(id) => {
+            let mailbox = store
+                .mailbox_account(&id)
+                .map_err(|_| "读取邮箱资料失败")?
+                .ok_or("邮箱记录已删除，请刷新列表")?;
+            // Drop the read connection before network I/O and token-save callbacks.
+            drop(store);
+            let refresh_client = mailbox.client_id.clone();
+            let sink: RefreshTokenSink = std::sync::Arc::new(move |expected, next| {
+                WorkspaceStore::open(&paths)
+                    .and_then(|mut s| {
+                        s.rotate_mailbox_refresh_token(&id, &refresh_client, expected, next)
+                    })
+                    .map_err(|_| "邮箱授权更新保存失败，请刷新邮箱列表后重试".into())
+            });
+            outcome.mail = rv_session::mailbox::read_latest_message_blocking(
+                &mailbox.email,
+                &mailbox.client_id,
+                &mailbox.refresh_token,
+                Some(sink),
+            )
+            .map_err(|error| error.message().to_owned())?;
+            outcome.message = match &outcome.mail {
+                Some(mail) if mail.code.is_some() => "邮件和验证码已获取",
+                Some(_) => "邮件已获取，最新邮件中未发现验证码",
+                None => "收件箱暂无邮件",
             }
-            match read(&mailbox) {
-                Ok(code) => {
-                    outcome.code = Some((mailbox.email, code));
-                    outcome.message = Some("验证码已获取".into());
-                }
-                Err(error) => {
-                    outcome.failed = true;
-                    tracing::warn!(stage = ?error, "mailbox fetch failed");
-                    outcome.message = Some(error.message().into());
-                }
-            }
+            .into();
         }
     }
     Ok(outcome)
 }
 
-pub(super) fn parse_mailbox_text(text: &str) -> Result<(String, String, String, String), ()> {
-    let text = text.trim();
-    let (email, password, client_id, refresh_token) = if !text.contains(['\n', '\r']) {
-        let fields: Vec<_> = text.split("----").map(str::trim).collect();
-        if fields.len() != 4 {
-            return Err(());
-        }
-        (fields[0], fields[1], fields[2], fields[3])
-    } else {
-        let mut email = None;
-        let mut password = None;
-        let mut client_id = None;
-        let mut refresh_token = None;
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                return Err(());
-            };
-            let slot = match key.trim() {
-                "邮箱" | "email" => &mut email,
-                "密码" | "password" => &mut password,
-                "客户端ID" | "client_id" => &mut client_id,
-                "刷新令牌" | "refresh_token" => &mut refresh_token,
-                _ => return Err(()),
-            };
-            if slot.replace(value.trim()).is_some() {
-                return Err(());
-            }
-        }
-        (
-            email.ok_or(())?,
-            password.unwrap_or_default(),
-            client_id.ok_or(())?,
-            refresh_token.ok_or(())?,
-        )
-    };
-    if email.is_empty() || client_id.is_empty() || refresh_token.is_empty() {
-        return Err(());
-    }
-    Ok((
-        email.to_owned(),
-        password.to_owned(),
-        client_id.to_owned(),
-        refresh_token.to_owned(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_mailbox_text;
+    use super::*;
 
     #[test]
-    fn save_option_controls_persistence_even_when_fetch_fails() {
-        use super::*;
-        for save in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = StorePaths::in_dir(dir.path().into());
-            let result = run_with_reader(
-                Some(paths.clone()),
-                Request::Fetch {
-                    mailbox: MailboxDraft {
-                        email: "mail@outlook.com".into(),
-                        password: "pw".into(),
-                        client_id: "00000000-0000-0000-0000-000000000001".into(),
-                        refresh_token: "token".into(),
-                    },
-                    save,
-                },
-                |_| Err(rv_session::mailbox::ReadError::Authorization),
-            )
+    fn import_once_reopens_saved_credentials_without_exposing_them_in_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        let outcome=run(Some(paths.clone()),Request::Import("mail@outlook.com----password----00000000-0000-4000-8000-000000000001----token----backup@example.test----backup-password".into())).unwrap();
+        assert_eq!(outcome.imported, 1);
+        let id = outcome.selected.unwrap();
+        let list = run(Some(paths.clone()), Request::Load)
+            .unwrap()
+            .accounts
             .unwrap();
-            assert!(result.code.is_none());
-            assert!(result.failed);
-            assert_eq!(
-                WorkspaceStore::open(&paths)
-                    .unwrap()
-                    .mailbox_accounts()
-                    .unwrap()
-                    .len(),
-                usize::from(save)
-            );
-            assert!(result.message.unwrap().contains("登录失败"));
-        }
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, id);
+        let stored = WorkspaceStore::open(&paths)
+            .unwrap()
+            .mailbox_account(&id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.recovery_email, "backup@example.test");
+        assert_eq!(stored.recovery_password, "backup-password");
+        run(Some(paths.clone()), Request::Delete(id)).unwrap();
+        assert!(
+            run(Some(paths), Request::Load)
+                .unwrap()
+                .accounts
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
-    fn parses_four_part_and_named_mailbox_credentials() {
-        assert_eq!(
-            parse_mailbox_text("mail@example.test----pw----client----refresh").unwrap(),
-            (
-                "mail@example.test".into(),
-                "pw".into(),
-                "client".into(),
-                "refresh".into()
-            )
-        );
-        assert_eq!(
-            parse_mailbox_text(
-                "邮箱=mail@example.test\n密码=p----w\n客户端ID=client\n刷新令牌=refresh----part"
-            )
-            .unwrap(),
-            (
-                "mail@example.test".into(),
-                "p----w".into(),
-                "client".into(),
-                "refresh----part".into()
-            )
+    fn invalid_batch_saves_nothing_and_errors_only_identify_the_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        let error=run(Some(paths.clone()),Request::Import("good@outlook.com----private-password----00000000-0000-4000-8000-000000000001----private-token\nbad@outlook.com----private-password----bad-client----private-token".into())).err().unwrap();
+        assert!(error.contains("第 2 行"));
+        assert!(!error.contains("private"));
+        assert!(
+            WorkspaceStore::open(&paths)
+                .unwrap()
+                .mailbox_accounts()
+                .unwrap()
+                .is_empty()
         );
     }
 }

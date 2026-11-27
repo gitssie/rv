@@ -2,7 +2,11 @@ use gpui::{AssetSource, Result, SharedString};
 use gpui_component::IconNamed;
 use std::borrow::Cow;
 
-const ICONS: [(&str, &[u8]); 24] = [
+const ICONS: [(&str, &[u8]); 25] = [
+    (
+        "rv-icons/key-round.svg",
+        include_bytes!("../../../assets/icons/key-round.svg"),
+    ),
     (
         "rv-icons/mouse-pointer-click.svg",
         include_bytes!("../../../assets/icons/mouse-pointer-click.svg"),
@@ -166,6 +170,7 @@ mod tests {
             assert!(Assets.list("rv-icons/").unwrap().contains(&path));
         }
         for icon in [
+            FunctionIcon::Key,
             FunctionIcon::Cloud,
             FunctionIcon::Mail,
             FunctionIcon::LogOut,
@@ -197,6 +202,7 @@ pub enum FunctionIcon {
     Refresh,
     Chat,
     User,
+    Key,
     LogOut,
     Mail,
     Shield,
@@ -224,6 +230,7 @@ impl IconNamed for FunctionIcon {
             Self::Refresh => "rv-icons/rotate-cw.svg",
             Self::Chat => "rv-icons/message-circle.svg",
             Self::User => "icons/user.svg",
+            Self::Key => "rv-icons/key-round.svg",
             Self::LogOut => "rv-icons/log-out.svg",
             Self::Mail => "rv-icons/mail.svg",
             Self::Shield => "rv-icons/shield.svg",
