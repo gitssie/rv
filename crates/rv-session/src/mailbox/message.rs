@@ -18,6 +18,14 @@ pub(super) fn code(subject: &str, body: &str) -> Result<Option<String>, String> 
 }
 
 pub(super) fn plain_text(text: &str) -> String {
+    use std::sync::LazyLock;
+    static HIDDEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?is)<!--.*?-->|<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>")
+            .unwrap()
+    });
+    static ENTITY: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"&#(x[0-9a-fA-F]+|[0-9]+);").unwrap());
+    let text = HIDDEN.replace_all(text, " ");
     let mut plain = String::new();
     let mut in_tag = false;
     for c in text.chars() {
@@ -34,7 +42,25 @@ pub(super) fn plain_text(text: &str) -> String {
             _ => (),
         }
     }
-    plain
+    ENTITY
+        .replace_all(&plain, |capture: &regex::Captures<'_>| {
+            let digits = &capture[1];
+            let number = if let Some(hex) = digits.strip_prefix('x') {
+                u32::from_str_radix(hex, 16).ok()
+            } else {
+                digits.parse::<u32>().ok()
+            };
+            number
+                .and_then(char::from_u32)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| capture[0].to_owned())
+        })
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 #[cfg(test)]
 mod tests {

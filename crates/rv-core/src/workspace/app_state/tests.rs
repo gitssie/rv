@@ -964,7 +964,7 @@ fn legacy_session_initialization_is_concurrent_and_does_not_rewrite_credentials_
     let a=workers.remove(0).join().unwrap();let b=workers.remove(0).join().unwrap();assert_eq!(a,b);
     let after:Vec<u8>=store.db.query_row("SELECT encrypted FROM app_auth WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(after,blob);
     let state_after:String=store.db.query_row("SELECT archive_sha256 FROM app_states WHERE app_id=?1",[id.as_str()],|r|r.get(0)).unwrap();assert_eq!(state_before,state_after);
-    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+    assert_eq!(store.db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),20);
 }
 
 #[test]
@@ -1119,6 +1119,56 @@ fn missing_state_can_be_completed_without_replacing_existing_credentials_or_task
     assert!(store.app_state_info(&id).unwrap().is_some());
     let current=store.task(&task.id).unwrap();
     assert!(!current.enabled);assert_eq!(current.cron_expression,"0 37 * * * *");
+}
+
+#[test]
+fn catalogue_sync_finds_missing_state_and_retry_then_skips_complete_accounts() {
+    let (_dir, mut store, id, device) = store_fixture();
+    let directory = json!({"bundle_id":BUNDLE,"backups":[{"kind":"snapshot","backup_id":format!("snapshot:{ID}"),"idfv":ID,"owner":"phone"}]});
+    // A previous directory-only sync (or interrupted download) must be repairable,
+    // even when the next directory response itself has no changes.
+    store.sync_backups(device,BUNDLE,&directory).unwrap();
+    assert!(!store.sync_backups(device,BUNDLE,&directory).unwrap().changed);
+    assert_eq!(store.missing_backup_states(device,BUNDLE).unwrap(),vec![id.clone()]);
+    assert!(store.missing_backup_states(ConnectionId(uuid::Uuid::new_v4()),BUNDLE).unwrap().is_empty());
+    assert!(store.missing_backup_states(device,"other.app").unwrap().is_empty());
+    store.db.execute("UPDATE app_instances SET archived=1 WHERE id=?1",[id.as_str()]).unwrap();
+    assert!(store.missing_backup_states(device,BUNDLE).unwrap().is_empty());
+    store.db.execute("UPDATE app_instances SET archived=0 WHERE id=?1",[id.as_str()]).unwrap();
+    store.import_initial_app_state_if_current(&id,device,&fixture_state(),||true).unwrap();
+    assert_eq!(store.auth(&id).unwrap().unwrap().access_token,"original-access");
+    assert_eq!(store.auth(&id).unwrap().unwrap().refresh_token.as_deref(),Some("original-refresh"));
+    assert_eq!(store.token_source(&id).unwrap(),TokenSource::Phone(Some(device)));
+    assert!(store.missing_backup_states(device,BUNDLE).unwrap().is_empty());
+    assert!(!store.sync_backups(device,BUNDLE,&directory).unwrap().changed);
+    assert!(store.missing_backup_states(device,BUNDLE).unwrap().is_empty());
+}
+
+#[test]
+fn automatic_initial_import_rechecks_local_ownership_and_state_after_download() {
+    for change in ["auth", "state", "source", "execution", "task", "unlinked"] {
+        let (_dir, mut store, id, device) = store_fixture();
+        assert_eq!(store.missing_backup_states(device,BUNDLE).unwrap(),vec![id.clone()]);
+        // These writes happen after queue selection, while the phone download is in flight.
+        match change {
+            "auth" => store.save_auth(&id,&AppAuth { access_token:"current-rv-access".into(),refresh_token:Some("current-rv-refresh".into()),..Default::default() }).unwrap(),
+            "state" => store.import_app_state(&id,Some(device),&fixture_state()).unwrap(),
+            "source" => store.set_token_source(&id,TokenSource::Phone(Some(device))).unwrap(),
+            "execution" => { store.db.execute("INSERT INTO app_execution(app_id,mode,device_id,operation_id,updated_at) VALUES(?1,'rv',?2,'rv-control',0)",params![id.as_str(),device.to_string()]).unwrap(); },
+            "task" => { store.ensure_stopped_task(&id,"keepalive",&TaskSpec::new("refresh","0 17 * * * *")).unwrap(); },
+            "unlinked" => { store.db.execute("DELETE FROM app_backups WHERE app_id=?1",[id.as_str()]).unwrap(); },
+            _ => unreachable!(),
+        }
+        assert!(store.missing_backup_states(device,BUNDLE).unwrap().is_empty(),"{change}");
+        let before=store.db.total_changes();
+        assert!(store.import_initial_app_state_if_current(&id,device,&fixture_state(),||true).is_err(),"{change}");
+        assert_eq!(store.db.total_changes(),before,"automatic import changed local {change}");
+        if change=="auth" {
+            let auth=store.auth(&id).unwrap().unwrap();
+            assert_eq!(auth.access_token,"current-rv-access");
+            assert_eq!(auth.refresh_token.as_deref(),Some("current-rv-refresh"));
+        }
+    }
 }
 
 #[test]

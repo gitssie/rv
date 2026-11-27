@@ -14,6 +14,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+rv-registration = { path = "../rv-registration" }
 rv-photo.workspace = true
 rv-gpui-chat = { path = "../rv-gpui-chat" }
 uuid.workspace = true

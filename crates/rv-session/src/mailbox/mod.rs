@@ -7,10 +7,24 @@ use serde_json::{Map, Value};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
+/// Display-only text; never execute HTML returned by a mailbox.
+#[derive(Clone)]
+pub struct MailMessage {
+    pub id: String,
+    pub subject: String,
+    pub sender: String,
+    pub received_at: String,
+    pub body: String,
+    pub code: Option<String>,
+}
+
+pub type RefreshTokenSink = std::sync::Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
 pub(crate) struct Credentials {
     pub email: String,
     pub client_id: String,
     pub refresh_token: Zeroizing<String>,
+    pub on_refresh: Option<RefreshTokenSink>,
 }
 impl std::fmt::Debug for Credentials {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,6 +64,7 @@ impl Credentials {
             email,
             client_id,
             refresh_token,
+            on_refresh: None,
         };
         provider_for(&credentials.email)?.validate(&credentials)?;
         params.insert("email".into(), Value::String(credentials.email.clone()));
@@ -67,6 +82,9 @@ pub(super) trait MailboxProvider: Sync {
 }
 /// Read the first code for the selected recipient. Never mark mail as read.
 pub(super) trait CodeMailbox: Send {
+    fn latest_message(&mut self) -> BoxFuture<'_, Result<Option<MailMessage>, String>> {
+        Box::pin(async { Err("此邮箱暂不支持读取邮件内容".into()) })
+    }
     /// Refresh the baseline immediately before the phone sends its verification email.
     fn arm(&mut self) -> BoxFuture<'_, Result<(), String>>;
     fn poll(&mut self) -> BoxFuture<'_, Result<Option<String>, String>>;
@@ -87,7 +105,7 @@ fn provider_for(email: &str) -> Result<&'static dyn MailboxProvider, String> {
     match domain.to_ascii_lowercase().as_str() {
         "outlook.com" | "hotmail.com" | "live.com" | "msn.com" | "outlook.cn" | "hotmail.co.uk"
         | "hotmail.fr" | "hotmail.de" | "live.co.uk" => Ok(&microsoft::Microsoft),
-        _ => Err("此邮箱服务尚未接入自动取码；可只填写邮箱并手动验证".into()),
+        _ => Err("此邮箱服务暂不支持获取验证码，请填写邮箱并输入验证码".into()),
     }
 }
 pub fn validate_credentials(
@@ -99,6 +117,7 @@ pub fn validate_credentials(
         email: email.trim().to_owned(),
         client_id: client_id.trim().to_owned(),
         refresh_token: Zeroizing::new(refresh_token.to_owned()),
+        on_refresh: None,
     };
     if credentials.refresh_token.is_empty() {
         return Err("邮箱 OAuth 刷新令牌不能为空".into());
@@ -157,7 +176,7 @@ impl PreparedMailbox {
             }
         })
         .await
-        .map_err(|_| "未收到新的邮箱验证码，可手动输入；请勿重复添加邮箱".to_string())?
+        .map_err(|_| "未收到新的邮箱验证码，请输入验证码或重新获取；请勿重复添加邮箱".to_string())?
     }
 }
 
@@ -203,6 +222,7 @@ pub enum ReadError {
     Authorization,
     Read,
     NoCode,
+    CredentialStorage,
     Unavailable,
 }
 
@@ -213,6 +233,7 @@ impl ReadError {
             Self::Authorization => "邮箱登录失败，请检查邮箱资料或稍后重试",
             Self::Read => "邮件读取失败，请稍后重试",
             Self::NoCode => "最新邮件中没有可用验证码，请稍后重试",
+            Self::CredentialStorage => "邮箱授权更新未能保存，请刷新邮箱列表后重试",
             Self::Unavailable => "暂时无法获取邮件，请稍后重试",
         }
     }
@@ -235,9 +256,48 @@ pub fn read_latest_blocking(
             email: email.trim().to_owned(),
             client_id: client_id.trim().to_owned(),
             refresh_token: Zeroizing::new(refresh_token.to_owned()),
+            on_refresh: None,
         },
         &Router,
     ))
+}
+
+/// Read on a background thread; mailbox credentials are resolved by the caller.
+pub fn read_latest_message_blocking(
+    email: &str,
+    client_id: &str,
+    refresh_token: &str,
+    on_refresh: Option<RefreshTokenSink>,
+) -> Result<Option<MailMessage>, ReadError> {
+    validate_credentials(email, client_id, refresh_token)
+        .map_err(|_| ReadError::InvalidCredentials)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| ReadError::Unavailable)?;
+    runtime.block_on(async {
+        let mut mailbox = PreparedMailbox::prepare(
+            Credentials {
+                email: email.trim().to_owned(),
+                client_id: client_id.trim().to_owned(),
+                refresh_token: Zeroizing::new(refresh_token.to_owned()),
+                on_refresh,
+            },
+            &Router,
+        )
+        .await
+        .map_err(|error| {
+            if error == "邮箱授权更新保存失败，请重试" {
+                ReadError::CredentialStorage
+            } else {
+                ReadError::Authorization
+            }
+        })?;
+        tokio::time::timeout(Duration::from_secs(30), mailbox.reader.latest_message())
+            .await
+            .map_err(|_| ReadError::Read)?
+            .map_err(|_| ReadError::Read)
+    })
 }
 
 async fn read_with_provider(
@@ -298,6 +358,7 @@ mod read_tests {
                 email: "mail@outlook.com".into(),
                 client_id: "client".into(),
                 refresh_token: Zeroizing::new("token".into()),
+                on_refresh: None,
             };
             assert_eq!(
                 read_with_provider(credentials, &Provider(stage)).await,

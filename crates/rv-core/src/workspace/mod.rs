@@ -2,8 +2,10 @@
 mod app_state;
 mod changes;
 mod apple_accounts;
+mod apple_profile;
 pub use app_state::*;
 pub use apple_accounts::*;
+pub use apple_profile::*;
 mod execution;
 pub use execution::*;
 mod ip_history;

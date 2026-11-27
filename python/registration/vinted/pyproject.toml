@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cazer-vinted"
+version = "0.1.0"
+description = "Vinted workflows using the local ZXTouch client"
+requires-python = ">=3.10"
+dependencies = [
+    "cazer-zxtouch-test",
+    "python-statemachine>=3.2.2,<4",
+]
+
+[tool.uv.sources]
+cazer-zxtouch-test = { path = "../zxtouch", editable = true }
+
+[tool.setuptools.packages.find]
+include = ["vinted*"]

@@ -38,12 +38,31 @@ static PASSWORD_CHANGE: OperationSpec = OperationSpec {
 // Internal card confirmation action; intentionally absent from the phone's
 // public function menu. Native delete delegates to the current Shadow SDK.
 static CARD_DELETE: OperationSpec = op!(
-    "app-delete", "删除手机备份", "App", 32, "delete",
-    ["bundle_id", "backup_id"], "", ""
+    "app-delete",
+    "删除手机备份",
+    "App",
+    32,
+    "delete",
+    ["bundle_id", "backup_id"],
+    "",
+    ""
+);
+// Overview is a panel read, not a separate public function-menu entry.
+pub static BACKUP_OVERVIEW: OperationSpec = op!(
+    "app-backup-overview",
+    "备份统计",
+    "App 环境",
+    32,
+    "backup-overview",
+    ["bundle_id"],
+    "",
+    ""
 );
 pub(super) fn operation(id: &str) -> Option<&'static OperationSpec> {
     if id == PASSWORD_CHANGE.id {
         Some(&PASSWORD_CHANGE)
+    } else if id == BACKUP_OVERVIEW.id {
+        Some(&BACKUP_OVERVIEW)
     } else if id == CARD_DELETE.id {
         Some(&CARD_DELETE)
     } else {
@@ -57,19 +76,9 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "Apple",
         31,
         "signInAppStore",
-        ["apple_id", "password?", "code_url?"],
+        ["apple_id", "password?", "code_url?", "auto_change_password?"],
         "账号=demo@example.com\n密码=填写密码\n验证码链接=https://code.example.test/get?id=123",
         "也支持：账号----密码----验证码链接；链接可省略。"
-    ),
-    op!(
-        "apple-password-change",
-        "修改密码",
-        "Apple",
-        31,
-        "changePassword",
-        ["password?", "code_url?"],
-        "",
-        "自动生成八位大小写字母和数字密码。已保存资料可留空；无记录时填写 密码=当前密码，验证码链接可选。"
     ),
     op!(
         "cloud-login",
@@ -132,6 +141,16 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "名----姓；修改手机当前账户的姓名。"
     ),
     op!(
+        "apple-password-change",
+        "修改密码",
+        "Apple",
+        31,
+        "changePassword",
+        ["password?", "code_url?"],
+        "",
+        "自动生成八位大小写字母和数字密码。已保存资料可留空；无记录时填写 密码=当前密码，验证码链接可选。"
+    ),
+    op!(
         "email-add",
         "添加联系邮箱",
         "Apple",
@@ -139,7 +158,7 @@ pub static OPERATIONS: &[OperationSpec] = &[
         "beginAddingContactEmail",
         ["email", "password?", "client_id?", "refresh_token?"],
         "contact@outlook.com----邮箱密码----OAuth客户端ID----刷新令牌",
-        "粘贴四段资料后自动取码并验证；只填邮箱可手动验证。"
+        "填写联系邮箱；获取验证码需要完整的四段邮箱资料。"
     ),
     op!(
         "email-verify",
@@ -275,6 +294,7 @@ fn key(key: &str) -> &str {
         "刷新令牌" => "refresh_token",
         "设备密码" => "device_passcode",
         "验证码链接" => "code_url",
+        "自动修改密码" => "auto_change_password",
         "本机数据" => "local_data_policy",
         "名" => "first_name",
         "姓" => "last_name",
@@ -372,6 +392,13 @@ pub fn parse_operation(
             _ => return Err("本机数据必须填写保留或移除".into()),
         };
     }
+    if let Some(value) = params.get_mut("auto_change_password") {
+        *value = match value.as_str() {
+            Some("是" | "true") => Value::String("true".into()),
+            Some("否" | "false") => Value::String("false".into()),
+            _ => return Err("自动修改密码必须填写是或否".into()),
+        };
+    }
     if let Some(discard) = params.get_mut("discard_current") {
         *discard = match discard.as_str() {
             Some("是" | "true") => Value::Bool(true),
@@ -390,10 +417,19 @@ pub fn parse_operation(
         return Err("验证码须为六位数字".into());
     }
     if spec.id == CARD_DELETE.id {
-        let backup = params.get("backup_id").and_then(Value::as_str).unwrap_or_default();
-        if !crate::valid_bundle_id(params.get("bundle_id").and_then(Value::as_str).unwrap_or_default())
-            || backup.strip_prefix("snapshot:")
-            .and_then(|id| rv_core::workspace::AppId::from_idfv(id).ok()).is_none()
+        let backup = params
+            .get("backup_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !crate::valid_bundle_id(
+            params
+                .get("bundle_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ) || backup
+            .strip_prefix("snapshot:")
+            .and_then(|id| rv_core::workspace::AppId::from_idfv(id).ok())
+            .is_none()
         {
             return Err("请选择有效的 Shadow 账号备份".into());
         }
@@ -431,10 +467,19 @@ mod tests {
         let spec = operation("app-delete").unwrap();
         assert!(!OPERATIONS.iter().any(|s| s.id == spec.id));
         let id = "C9EB7804-2062-4519-AC8D-6F68972574F3";
-        let prepared = parse_operation(spec, &format!("App=lt.manodrabuziai.fr\n备份=snapshot:{id}")).unwrap();
-        assert_eq!(prepared.params, serde_json::json!({"bundle_id":"lt.manodrabuziai.fr", "backup_id":format!("snapshot:{id}"), "requester":"rv"}));
+        let prepared = parse_operation(
+            spec,
+            &format!("App=lt.manodrabuziai.fr\n备份=snapshot:{id}"),
+        )
+        .unwrap();
+        assert_eq!(
+            prepared.params,
+            serde_json::json!({"bundle_id":"lt.manodrabuziai.fr", "backup_id":format!("snapshot:{id}"), "requester":"rv"})
+        );
         for backup in ["snapshot:fixture", "baseline:1.0", "snapshot:../escape"] {
-            assert!(parse_operation(spec, &format!("App=lt.manodrabuziai.fr\n备份={backup}")).is_err());
+            assert!(
+                parse_operation(spec, &format!("App=lt.manodrabuziai.fr\n备份={backup}")).is_err()
+            );
         }
     }
 

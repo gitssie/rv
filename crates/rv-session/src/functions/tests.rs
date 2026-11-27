@@ -115,6 +115,59 @@ async fn next(events: &mut mpsc::Receiver<FunctionEvent>) -> FunctionEvent {
 }
 
 #[tokio::test]
+async fn apple_query_persists_profile_before_publishing_result_and_reports_local_failures() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = rv_core::StorePaths::in_dir(dir.path().into());
+    let mut store = rv_core::workspace::WorkspaceStore::open(&paths).unwrap();
+    store.prepare_apple_login("profile@example.test", "Original123", None, None, &json!({})).unwrap();
+    let ctx = apple_accounts::Context::at(paths.clone(), Some("device-a".into()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = crate::phone_http::PhoneHttpClient::new(
+        "127.0.0.1", listener.local_addr().unwrap().port(), "test".into(),
+    ).unwrap();
+    let (commands, rx) = mpsc::channel(8);
+    let (events, mut states) = mpsc::channel(32);
+    let actor = tokio::spawn(apple_accounts::run(client, rx, events, ctx));
+    assert!(matches!(next(&mut states).await, FunctionEvent::Available(true)));
+    let mut socket = None;
+    for (index, target, email_owner, expected) in [
+        (0, "profile@example.test", "profile@example.test", "saved"),
+        (1, "profile@example.test", "other@example.test", "failed"),
+        (2, "unknown@example.test", "unknown@example.test", "account_not_registered"),
+    ] {
+        commands.send(FunctionCommand::Invoke { id: "apple-query".into(), text: String::new() }).await.unwrap();
+        if socket.is_none() {
+            socket = Some(TestStream::new(listener.accept().await.unwrap().0));
+        }
+        let socket = socket.as_mut().unwrap();
+        assert_eq!(packet(socket).await.0, 33);
+        reply(socket, json!({"ok":true})).await;
+        let (_, query) = packet(socket).await;
+        assert_eq!(query["method"], "queryState");
+        let result = json!({"apple_settings":{"status":"signed_in","apple_id":target,
+            "name":{"status":"available","data":{"apple_id":target,"first_name":"First","middle_name":"","last_name":"Last"}},
+            "email":{"status":"available","data":{"apple_id":email_owner,"primary_email":target,"reachable_emails":["contact@example.test"],"forwarding_email":"contact@example.test"}}}});
+        reply(socket, json!({"operation_id":format!("profile-{index}"),"method":"queryState","status":"completed","result":result})).await;
+        loop {
+            match next(&mut states).await {
+                FunctionEvent::State { record, .. } if record["status"] == "completed" => {
+                    assert!(record.get("error").is_none(), "a local save failure must not change the native query outcome");
+                    assert_eq!(record["local_storage"]["apple_profile"], expected);
+                    let saved = store.apple_account("profile@example.test").unwrap().unwrap();
+                    assert_eq!(saved.params["apple_profile"]["email"]["data"]["forwarding_email"], "contact@example.test");
+                    assert_eq!(saved.password, "Original123");
+                    assert_eq!(store.apple_accounts().unwrap().len(), 1);
+                    break;
+                }
+                FunctionEvent::Error(error) | FunctionEvent::Uncertain(error) => panic!("{error}"),
+                _ => (),
+            }
+        }
+    }
+    actor.abort();
+}
+
+#[tokio::test]
 async fn resume_authorization_failure_keeps_unknown_and_allows_explicit_requery() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = crate::phone_http::PhoneHttpClient::new(
@@ -1202,6 +1255,46 @@ async fn cloud_login_resolves_fresh_store_account_before_invoking() {
 }
 
 #[tokio::test]
+async fn managed_login_without_password_change_authenticates_and_keeps_original_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = rv_core::StorePaths::in_dir(dir.path().into());
+    let ctx = apple_accounts::Context::at(paths.clone(), None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = crate::phone_http::PhoneHttpClient::new("127.0.0.1", listener.local_addr().unwrap().port(), "test".into()).unwrap();
+    let (commands, rx) = mpsc::channel(8);
+    let (events, mut states) = mpsc::channel(32);
+    let actor = tokio::spawn(apple_accounts::run(client, rx, events, ctx));
+    assert!(matches!(next(&mut states).await, FunctionEvent::Available(true)));
+    let text = apple_credentials::login_text("skip@example.test----Original123", false).unwrap();
+    commands.send(FunctionCommand::Invoke { id:"store-login".into(), text }).await.unwrap();
+    let mut socket = TestStream::new(listener.accept().await.unwrap().0);
+    assert_eq!(packet(&mut socket).await.0,33);
+    // Skipping rotation also works when the phone has no password-change capability.
+    reply(&mut socket,json!({"ok":true})).await;
+    let (_,login) = packet(&mut socket).await;
+    assert_eq!(login["method"],"signInAppStore");
+    assert!(login["params"].get("auto_change_password").is_none());
+    reply(&mut socket,json!({"operation_id":"login-only","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":true}})).await;
+    loop {
+        match next(&mut states).await {
+            FunctionEvent::State{record,..} if record["status"]=="completed"=>break,
+            FunctionEvent::Error(error)|FunctionEvent::Uncertain(error)=>panic!("{error}"),
+            _=>(),
+        }
+    }
+    let account = rv_core::workspace::WorkspaceStore::open(&paths).unwrap().apple_account("skip@example.test").unwrap().unwrap();
+    assert_eq!(account.password,"Original123");
+    assert_eq!(account.original_password,"Original123");
+    assert!(account.pending_password.is_none());
+    assert!(account.password_change_operation_id.is_none());
+    assert!(account.password_changed_at.is_none());
+    assert_eq!(account.account_status,rv_core::workspace::AppleAccountStatus::Active);
+    let mut line=String::new();
+    assert_eq!(socket.read_line(&mut line).await.unwrap(),0,"unchecked login must send no password-change request");
+    actor.abort();
+}
+
+#[tokio::test]
 async fn managed_first_login_persists_candidate_before_ios_change_and_reuses_new_password() {
     let dir = tempfile::tempdir().unwrap();
     let paths = rv_core::StorePaths::in_dir(dir.path().into());
@@ -1574,7 +1667,6 @@ fn app_state_stable_errors_preserve_legacy_codes_and_known_partial_failures() {
     );
 }
 
-
 #[tokio::test]
 async fn card_delete_uses_authenticated_shadow_api_without_replay() {
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -1616,7 +1708,6 @@ async fn card_delete_uses_authenticated_shadow_api_without_replay() {
     }).await.unwrap();
 }
 
-
 #[tokio::test]
 async fn card_delete_attempt_scope_is_retired_without_affecting_retry() {
     let mut runtime = FunctionRuntime::new("127.0.0.1".into(), None, true);
@@ -1624,20 +1715,30 @@ async fn card_delete_attempt_scope_is_retired_without_affecting_retry() {
     let (second, mut second_rx) = mpsc::channel(1);
     runtime.workers.insert("card-delete-first".into(), first);
     runtime.workers.insert("card-delete-retry".into(), second);
-    runtime.routes.insert("native-first".into(), "card-delete-first".into());
-    runtime.routes.insert("native-retry".into(), "card-delete-retry".into());
+    runtime
+        .routes
+        .insert("native-first".into(), "card-delete-first".into());
+    runtime
+        .routes
+        .insert("native-retry".into(), "card-delete-retry".into());
     runtime.events.send(FunctionEvent::ForOperation {
         id:"card-delete-first".into(), event:Box::new(FunctionEvent::State {task:32,
             record:json!({"operation_id":"native-first", "method":"delete", "status":"completed", "result":{}})})
     }).await.unwrap();
     let received = std::cell::RefCell::new(Vec::new());
     runtime.advance(&|event| received.borrow_mut().push(event));
-    assert!(matches!(&received.borrow()[0], FunctionEvent::ForOperation {id,..} if id=="card-delete-first"));
+    assert!(
+        matches!(&received.borrow()[0], FunctionEvent::ForOperation {id,..} if id=="card-delete-first")
+    );
     assert!(first_rx.recv().await.is_none());
     assert!(runtime.workers.contains_key("card-delete-retry"));
     assert!(!runtime.routes.contains_key("native-first"));
     assert_eq!(runtime.routes["native-retry"], "card-delete-retry");
-    assert!(tokio::time::timeout(Duration::from_millis(25), second_rx.recv()).await.is_err());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), second_rx.recv())
+            .await
+            .is_err()
+    );
 }
 
 #[test]
@@ -1651,19 +1752,77 @@ fn backup_delete_requires_a_confirmed_matching_identity_receipt() {
     for field in ["deleted", "bundle_id", "idfv", "backup_id"] {
         let mut missing = complete.clone();
         missing["result"].as_object_mut().unwrap().remove(field);
-        assert!(!confirmed_backup_deletion(&missing, bundle, &backup), "missing {field}");
+        assert!(
+            !confirmed_backup_deletion(&missing, bundle, &backup),
+            "missing {field}"
+        );
         let mut mismatched = complete.clone();
         mismatched["result"][field] = json!("wrong");
-        assert!(!confirmed_backup_deletion(&mismatched, bundle, &backup), "wrong {field}");
+        assert!(
+            !confirmed_backup_deletion(&mismatched, bundle, &backup),
+            "wrong {field}"
+        );
     }
     for outcome in ["failed", "partial", "unknown"] {
-        let mut failed = complete.clone();failed["result"]["outcome"] = json!(outcome);
+        let mut failed = complete.clone();
+        failed["result"]["outcome"] = json!(outcome);
         assert!(!confirmed_backup_deletion(&failed, bundle, &backup));
     }
-    let mut failed = complete.clone();failed["error"] = json!({"message":"failed"});
+    let mut failed = complete.clone();
+    failed["error"] = json!({"message":"failed"});
     assert!(!confirmed_backup_deletion(&failed, bundle, &backup));
-    let mut running = complete.clone();running["status"] = json!("running");
+    let mut running = complete.clone();
+    running["status"] = json!("running");
     assert!(!confirmed_backup_deletion(&running, bundle, &backup));
-    let mut wrong_method = complete;wrong_method["method"] = json!("restore");
+    let mut wrong_method = complete;
+    wrong_method["method"] = json!("restore");
     assert!(!confirmed_backup_deletion(&wrong_method, bundle, &backup));
+}
+
+#[tokio::test]
+async fn backup_overview_wire_uses_only_the_summary_route_and_bundle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = crate::phone_http::PhoneHttpClient::new(
+        "127.0.0.1",
+        listener.local_addr().unwrap().port(),
+        "fixture".into(),
+    )
+    .unwrap();
+    let spec = spec::operation("app-backup-overview").unwrap();
+    let params = parse_operation(spec, "App=test.app").unwrap().params;
+    let request = tokio::spawn(async move {
+        let mut wire = Wire {
+            client,
+            app_state_stream: false,
+            apple_password_change: false,
+        };
+        let result = wire
+            .request(
+                32,
+                json!({"action":"invoke","method":spec.method,"params":params}),
+            )
+            .await;
+        (wire, result)
+    });
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = TestStream::new(socket);
+    let (task, body) = packet(&mut socket).await;
+    assert_eq!(task, 32);
+    assert_eq!(
+        body,
+        json!({"action":"invoke","method":"backup-overview","params":{"bundle_id":"test.app"}})
+    );
+    let result = json!({"format":"ShadowBackupOverview1","bundle_id":"test.app","backup_count":0,"phone_count":0,"rv_count":0,"total_size_bytes":0,"latest_backup_at":null});
+    reply(&mut socket,json!({"operation_id":"overview-op","method":"backup-overview","status":"completed","result":result})).await;
+    let (mut wire, received) = request.await.unwrap();
+    assert_eq!(received.unwrap()["result"], result);
+    assert!(
+        wire.request(
+            32,
+            json!({"action":"invoke","method":"not-an-allowed-route","params":{}})
+        )
+        .await
+        .is_err()
+    );
+    socket.read_line(&mut String::new()).await.unwrap();
 }

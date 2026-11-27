@@ -18,17 +18,17 @@ schema18 的 app_handoff_activation 在发送恢复前持久化本次交接预�
 
 ## 交给 RV
 
-店铺顶部 Monitor 与手机关联账号的备份行 Monitor 均执行交给 RV，复用同一确认组件及后端流程。确认框默认勾选「当前环境先备份并重置」。先通过目录独立 current_idfv 比对目标：目标不是 active 时沿用原交接，不备份重置其他环境；目标仍是 active 且保持勾选时，调用已认证 HTTP/2 backup_and_reset(bundle_id,idfv)，整体委托 Shadow backupAndReset，不拆成旧 save／独立清理。原生结果的 Bundle、previous_idfv、不同的新 current_idfv、对应 backup_id、reset 和 verified 全部确认后，再独立查询目标已非 active，之后才能 claim、读取这次最新 manifest/state 并原子采用凭据。下载后仍再次核对非 active。身份判断不读取或依赖 token。
+店铺顶部 Monitor 执行交给 RV；手机备份工具面板仅展示统计与同步操作，不再提供逐条备份接管入口。确认框不提供备份重置勾选项。先通过目录独立 current_idfv 比对目标：目标不是 active 时读取已有备份，不备份重置其他环境；目标仍是 active 时，调用已认证 HTTP/2 backup_and_reset(bundle_id,idfv)，整体委托 Shadow backupAndReset，不拆成旧 save／独立清理。原生结果的 Bundle、previous_idfv、不同的新 current_idfv、对应 backup_id、reset 和 verified 全部确认后，再独立查询目标已非 active，之后才能 claim、读取这次最新 manifest/state 并原子采用凭据。下载后仍再次核对非 active。身份判断不读取或依赖 token。
 
-取消勾选后保留原来的非 active 要求；目标仍 active 则中止，提示手动保存并切换。备份／重置失败、身份不符或结果未知均不 claim、不替换 RV 凭据。备份重置的 native operation_id 仅用于本次调用等待，不持久化或在下一次交接中续查。超时、断线或服务／手机重启后，用户显式重试沿用原目录 active／pending 检查：目标非 active 则继续接管；仍 active 且勾选备份重置才重新提交，pending 则停止。当前调用失败不自动重发，旧版本遗留的 takeover-reset 回执不再读取。
+正常接管自动处理 active 目标，不提供跳过备份重置的界面选项。备份／重置失败、身份不符或结果未知均不 claim、不替换 RV 凭据。备份重置的 native operation_id 仅用于本次调用等待，不持久化或在下一次交接中续查。超时、断线或服务／手机重启后，用户显式重试沿用原目录 active／pending 检查：目标非 active 则继续接管；仍 active 才重新提交，pending 则停止。当前调用失败不自动重发，旧版本遗留的 takeover-reset 回执不再读取。
 
 明确交接以手机此次交付的凭据为准：覆盖 RV 原有 access token、refresh token、scope、到期元数据和请求上下文。state、凭据、TokenSource::Rv 与旧接管归属在同一 SQLite 保存事务完成；失败保留原凭据与来源。成功后允许 RV 刷新，但不立即强制刷新。启用中的 Token 等待任务随新凭据唤醒，用户已停止的任务与 cron 保持原样。
 
-打开已有备份列表使用本地目录缓存，不重新请求手机或下载 state；首次无缓存或用户点击刷新才读取手机目录。目录预检相同内容时零写入，不更新时间戳、不发变更事件；有差异只更新变化的目录关联，不全删重建。IDFV 使用批量查询查重，首次发现也只保存目录信息，不自动读取 state/凭据，不选择代理或创建任务。已有账号的 state、凭据、来源和任务不变。缺少 state 也不触发补齐；只有明确交给 RV 才从关联手机读取最新完整 state，保存成功后后台创建缺少的停止任务。
+打开已有备份列表使用本地目录缓存，不重新请求手机或下载 state；首次无缓存或用户点击刷新才读取手机目录。目录预检相同内容时零写入，不更新时间戳、不发变更事件；有差异只更新变化的目录关联，不全删重建。目录同步后，后台查找该设备关联的未归档 Vinted 纯目录账号：本地尚无 auth、state、Token Source、execution 或任务，包括此前只有目录的记录。先下载 manifest，再按 SHA256 下载 state.tar.zst，校验后原子加密保存状态和凭据。写事务内再次检查纯目录条件与来源关联，下载期间 RV 已接管或写入凭据则拒绝导入。失败保留目录，下次显式刷新重试；已有本地状态、凭据或控制配置的账号一律跳过。首次来源取自 manifest，保存后仅创建缺少的默认停止任务，不自动选择代理或接管归属。
 
 ## 交接入口
 
-商品面板仅保留双向交接，手机备份行菜单同步入口同样移除，不提供「从手机同步账号备份」或「修复状态」。RV 已持有刷新责任时，即使令牌过期或被拒绝，也不能通过接管接口直接采用手机历史备份。需通过明确的 RV→Phone→RV 交接更新完整状态与刷新归属；首次发现手机备份仅登记目录；尚无凭据/state 的目录记录可通过明确交给 RV 完成第一次账号导入。
+商品面板仅保留双向交接，手机备份工具面板不显示逐条备份或行菜单，不提供「从手机同步账号备份」或「修复状态」。RV 已持有刷新责任时，即使令牌过期或被拒绝，也不能通过接管接口直接采用手机历史备份。需通过明确的 RV→Phone→RV 交接更新完整状态与刷新归属；首次发现手机备份自动完成初始状态与凭据同步，保留手机归属；明确交给 RV 则另行接管控制权与刷新职责。
 
 验证：core 归属／停止／最终令牌导出／重启持久化测试，HTTP2 分块顺序和读回损坏／来源不符测试，原生分块／错误哈希／身份／权限／data 保留测试，GPUI 确认取消保留 RV 与店铺测试。手机4.0-12同内容回写全链路通过，手机接管标记验证使用隔离数据库，未切换真实 RV 账号模式。
 
@@ -57,13 +57,13 @@ schema18 的 app_handoff_activation 在发送恢复前持久化本次交接预�
 
 ## Shadow ownership
 
-显式交给 RV：先核对非 active，再通过 `claim` 等待 Shadow 确认 owner=rv，随后以 requester=rv 下载最新 state。下载或本地提交失败不自动归还，避免交接结果未知时手机使用旧凭据。
+显式交给 RV：先核对非 active，再通过 `claim` 等待 Shadow 确认 owner=rv，随后下载最新 state。下载或本地提交失败不自动归还，避免交接结果未知时手机使用旧凭据。新下载接口不传 requester。
 
 交回手机：RV 现有任务冻结完成后，以 requester=rv 回写 state/manifest 并读回核对，再调用 `release` 等待 owner=phone，最后提交本地交接状态。上传、校验或归还失败不会自动重放。
 
-如果远端归还成功但确认或本地提交丢失，用户显式重试时先查询 ownership；已经归手机则只用 requester=phone 读回并比对待交接 state，匹配后完成本地提交，不重新上传或申请归属。不匹配则保留本地待交接状态并报错。
+如果远端归还成功但确认或本地提交丢失，用户显式重试时先查询 ownership；已经归手机则只读回并比对待交接 state，匹配后完成本地提交，不重新上传或申请归属。不匹配则保留本地待交接状态并报错。
 
-普通资料同步先查询手机当前 ownership，等待结果后使用对应的 requester=phone|rv 下载 manifest 和 state，全程不申请或归还控制权。列表的旧备份缺少 owner 时显示手机图标；Shadow 会将旧 manifest 归属按 phone 返回。两部分使用同一 requester 和 manifest 的 state SHA，途中归属或备份内容改变则停止并提示重新同步，不切换 requester 重试。本地保存仍保护 RV 当前凭据，Token Source 则在同一事务中按该备份 ownership 更新：phone 对应所选来源手机，rv 对应 RV；旧 manifest 缺少 owner 按 phone。不额外启用已停止任务；RV 接管继续使用独立读取入口。公共 `write_shadow_backup` 是完整回写并归还操作，调用方须已经取得 RV 归属。
+普通资料读取直接下载 manifest 和 state，不传 requester，也不为下载单独查询、申请或归还归属。state 下载绑定 manifest 中的 SHA256，备份内容改变或归档校验失败则停止，不自动重试。首次导入按 manifest 的 owner 初始化来源：phone 对应所选手机，rv 对应 RV，缺少 owner 按 phone；补齐部分本地记录时保护已有凭据、来源和任务配置。公共 `write_shadow_backup` 仍是完整回写并归还操作，调用方须已经取得 RV 归属，上传仍传 requester=rv。
 
 
 ## 丢弃未备份的当前环境（2026-11-10）

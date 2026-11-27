@@ -104,46 +104,9 @@ pub async fn read_shadow_state(
     if backup != format!("snapshot:{}", id.as_str()) || !crate::valid_bundle_id(bundle) {
         return Err("Shadow 备份身份不匹配".into());
     }
-    let api = client.api();
-    let service = api.app_state();
-    let record = service
-        .ownership(&json!({"bundle_id":bundle,"backup_id":backup}))
-        .await
-        .map_err(|error| format!("查询备份归属失败：{error}"))?;
-    let record = service
-        .wait(record, std::time::Duration::from_secs(30))
-        .await
-        .map_err(|error| format!("查询备份归属失败：{error}"))?;
-    let requester = match record["result"]["owner"].as_str() {
-        Some("phone") => "phone",
-        Some("rv") => "rv",
-        _ => return Err("手机返回的备份归属无效，请刷新列表或更新手机服务".into()),
-    };
-    // Ordinary sync observes the owner once; it never claims, releases or retries
-    // under a different requester when ownership changes during the download.
-    read_shadow_state_for(client, id, bundle, backup, requester).await
-}
-pub(crate) async fn read_shadow_state_as_rv(
-    client: &PhoneHttpClient,
-    id: &AppId,
-    bundle: &str,
-    backup: &str,
-) -> Result<ShadowAppState, String> {
-    read_shadow_state_for(client, id, bundle, backup, "rv").await
-}
-async fn read_shadow_state_for(
-    client: &PhoneHttpClient,
-    id: &AppId,
-    bundle: &str,
-    backup: &str,
-    requester: &str,
-) -> Result<ShadowAppState, String> {
-    if backup != format!("snapshot:{}", id.as_str()) || !crate::valid_bundle_id(bundle) {
-        return Err("Shadow 备份身份不匹配".into());
-    }
     let manifest = download(
         client,
-        json!({"bundle_id":bundle,"backup_id":backup,"requester":requester,"part":"manifest"}),
+        json!({"bundle_id":bundle,"backup_id":backup,"part":"manifest"}),
         MAX_MANIFEST_BYTES,
     )
     .await?;
@@ -164,7 +127,7 @@ async fn read_shadow_state_for(
         .ok_or("Shadow 清单缺少 state 哈希")?;
     let archive = download(
         client,
-        json!({"bundle_id":bundle,"backup_id":backup,"requester":requester,"part":"state","state_sha256":sha}),
+        json!({"bundle_id":bundle,"backup_id":backup,"part":"state","state_sha256":sha}),
         MAX_STATE_BYTES,
     )
     .await?;
@@ -185,6 +148,16 @@ async fn read_shadow_state_for(
     })
     .await
     .map_err(|_| "state 解析已停止".to_string())?
+}
+
+// Takeover performs its own claim and ownership checks before reading.
+pub(crate) async fn read_shadow_state_as_rv(
+    client: &PhoneHttpClient,
+    id: &AppId,
+    bundle: &str,
+    backup: &str,
+) -> Result<ShadowAppState, String> {
+    read_shadow_state(client, id, bundle, backup).await
 }
 
 #[cfg(test)]

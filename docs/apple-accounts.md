@@ -9,6 +9,45 @@
 
 The managed Store-login worker saves/imports the record, uses its stored current password and code URL, signs in, persists the candidate, invokes native `changePassword`, commits only an explicit `password_changed=true` result, then signs in with the new password. Both normal and account-targeted invocation use the same wrapper. A confirmed password change is saved even when another step reports failure. An unconfirmed change retains both passwords and the native operation receipt for result queries.
 
+## Login password-change option
+
+The App Store login form has a checked-by-default **登录后自动修改密码** checkbox. It controls the existing first-login rotation for this attempt. Unchecked login still saves/imports the account and confirms authentication, but does not generate a candidate password or issue `changePassword`. Original/current passwords remain unchanged. Pending initialization remains pending so a later checked login can perform the existing initialization; already-initialized accounts retain the existing no-repeat behavior.
+
+The host-only `auto_change_password` option defaults to true when omitted. The managed login freezes the choice before dispatch and strips it from native parameters. Explicit password-change operations and recovery of already-submitted password changes keep their original behavior.
+
+## Saved account-query profile
+
+A successful `apple-query` (`queryState`) merges the server-confirmed name and email sections into the existing `apple_accounts.params.apple_profile` object, keyed by the Apple ID in `apple_settings.apple_id`. Each section stores `data`, the query start time in `read_at` (Unix milliseconds), and `source: "apple-query"`.
+
+- `name.data` contains `first_name`, `middle_name`, and `last_name`.
+- `email.data` contains `primary_email`, `reachable_emails`, and `forwarding_email`.
+- Only `available` sections with a matching `apple_id` are saved. A failed or unavailable section preserves its previous snapshot; a confirmed empty list or null forwarding address replaces the old value. Older reads cannot overwrite a newer section.
+- The JSON update preserves other parameters, credentials, login statuses, and the password workflow revision. Query snapshots do not initialize unknown Apple IDs or fabricate missing credentials.
+- Native query success and SQLite persistence are separate: the receipt reports `local_storage.apple_profile`; the UI warns if saving fails or the account has not been registered. The existing Apple ID settings table exposes the stored JSON in its parameters column, and metadata search also finds saved contact emails.
+
+These are the last successfully read values. Live account tools continue to query and validate the phone before changing settings; cached profile data is not proof of current device state. Previously displayed results are not retroactively saved: refresh `apple-query` using the updated runtime.
+
+## Account tools and local defaults
+
+The Apple ID settings table supports selecting a cell and copying with Cmd/Ctrl+C,
+or right-clicking and choosing Copy. Copy uses the complete underlying value,
+including passwords while their display is masked; ellipsis truncation only affects display.
+Search inputs retain their normal text-copy behavior.
+
+Apple tools display **修改密码** immediately after **修改姓名**, with a Lucide key icon.
+Login to iCloud, disable Find My, and password change prefill the current password
+from the managed SQLite account. iCloud login selects authenticated App Store;
+Find My selects iCloud; password change uses the existing native account resolver.
+App Store login also fills saved defaults after an Apple ID is entered. Original
+and pending passwords are never used as current defaults. Contact-email mailbox
+passwords remain independent.
+
+Database reads are asynchronous. Results are checked against the active form,
+request generation and account; manual passwords are preserved. Changing account
+clears credentials carried over from the previous identity, while explicitly
+changed credentials remain. Native submission still rechecks the live phone
+account, including the account bound to the iCloud form.
+
 ## Current integration boundary (2026-10-26)
 
 Core storage tests and HTTP/2 mock integration tests pass; these do not establish real-device password-change acceptance. RV checks authorize capability `apple_password_change=1` before invoking its internal `changePassword` operation. The native `changePassword` endpoint is now implemented and passed an isolated production-adapter HTTP/2 device test. The installed phone daemon remains the older version and does not advertise this capability until updated; the isolated test is not a deployed-daemon or live RV GUI acceptance claim.

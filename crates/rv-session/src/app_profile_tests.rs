@@ -53,7 +53,6 @@ async fn read_case(
     failure: Option<&str>,
 ) -> (Result<ShadowAppState, String>, Vec<String>) {
     let (manifest, archive) = fixture(owner);
-    let expected_owner = owner.unwrap_or("phone").to_owned();
     let failure = failure.map(str::to_owned);
     let calls = Arc::new(Mutex::new(Vec::new()));
     let observed = calls.clone();
@@ -62,10 +61,9 @@ async fn read_case(
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let service = service_fn(move |request: Request<Incoming>| {
-            let (manifest, archive, expected_owner, failure, calls) = (
+            let (manifest, archive, failure, calls) = (
                 manifest.clone(),
                 archive.clone(),
-                expected_owner.clone(),
                 failure.clone(),
                 calls.clone(),
             );
@@ -80,26 +78,8 @@ async fn read_case(
                 let mut calls = calls.lock().unwrap();
                 let mut status = 200;
                 let output = match path.as_str() {
-                    "/api/app-state/ownership" => {
-                        assert_eq!(
-                            input,
-                            json!({"bundle_id":BUNDLE,"backup_id":format!("snapshot:{ID}")})
-                        );
-                        json!({"operation_id":"owner-op","method":"ownership","status":"running"})
-                            .to_string()
-                            .into_bytes()
-                    }
-                    "/api/app-state/result" => {
-                        assert_eq!(input["operation_id"], "owner-op");
-                        let mut record = json!({"operation_id":"owner-op","method":"ownership","status":"completed",
-                            "result":{"owner":expected_owner}});
-                        if failure.as_deref() == Some("query") {
-                            record["error"] = json!({"error_code":"snapshot_unavailable"});
-                        }
-                        record.to_string().into_bytes()
-                    }
                     "/api/app-state/download" => {
-                        assert_eq!(input["requester"], expected_owner);
+                        assert!(input.get("requester").is_none());
                         assert_eq!(input["bundle_id"], BUNDLE);
                         assert_eq!(input["backup_id"], format!("snapshot:{ID}"));
                         if input["part"] == "manifest" {
@@ -159,8 +139,6 @@ async fn sync_reads_phone_rv_and_legacy_backups_without_transferring_ownership()
         assert_eq!(
             calls,
             [
-                "/api/app-state/ownership:",
-                "/api/app-state/result:",
                 "/api/app-state/download:manifest",
                 "/api/app-state/download:state",
                 "/api/device/info:"
@@ -178,20 +156,12 @@ async fn sync_reads_phone_rv_and_legacy_backups_without_transferring_ownership()
     }
 }
 #[tokio::test]
-async fn ownership_change_mid_download_stops_without_retry_or_switching_requester() {
+async fn download_conflict_stops_without_retry() {
     for owner in [Some("phone"), Some("rv")] {
         let (result, calls) = read_case(owner, Some("ownership_conflict")).await;
         assert!(result.unwrap_err().contains("归属已改变"));
-        assert_eq!(calls.len(), 4);
-        assert_eq!(calls.last().unwrap(), "/api/app-state/download:state");
-    }
-}
-#[tokio::test]
-async fn unavailable_or_invalid_owner_never_downloads_a_backup() {
-    for (owner, failure) in [(Some("phone"), Some("query")), (Some("unexpected"), None)] {
-        let (result, calls) = read_case(owner, failure).await;
-        assert!(result.is_err());
         assert_eq!(calls.len(), 2);
+        assert_eq!(calls.last().unwrap(), "/api/app-state/download:state");
     }
 }
 #[tokio::test]

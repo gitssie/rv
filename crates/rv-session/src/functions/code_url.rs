@@ -99,7 +99,7 @@ pub(super) async fn fetch_code(url: &str) -> Result<String, String> {
         .get(url)
         .send()
         .await
-        .map_err(|_| "读取验证码失败，请手动输入或点击重新读取")?;
+        .map_err(|_| "读取验证码失败，请输入验证码或重新获取")?;
     if !response.status().is_success() {
         return Err("验证码接口返回失败状态".into());
     }

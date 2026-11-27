@@ -6417,6 +6417,7 @@ dependencies = [
  "rv-core",
  "rv-gpui-chat",
  "rv-photo",
+ "rv-registration",
  "rv-session",
  "serde_json",
  "smallvec",
@@ -6532,6 +6533,22 @@ dependencies = [
  "rustls",
  "tokio",
  "tokio-openssl",
+]
+
+[[package]]
+name = "rv-registration"
+version = "0.2.0"
+dependencies = [
+ "libc",
+ "rv-business",
+ "rv-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

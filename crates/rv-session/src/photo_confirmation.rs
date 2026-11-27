@@ -67,6 +67,7 @@ fn button(text: &str) -> Option<ButtonPoint> {
     // Button labels are localized. Match the Photos requester above a single
     // side-by-side button row, then use the right button's relative position.
     let mut candidates = Vec::new();
+    let mut english_candidates = Vec::new();
     for left in &boxes {
         for right in &boxes {
             let (lx, ly) = (left.x + left.w / 2., left.y + left.h / 2.);
@@ -137,9 +138,23 @@ fn button(text: &str) -> Option<ButtonPoint> {
                 .fold(f64::NEG_INFINITY, f64::max);
             let center = (min_x + max_x) / 2.;
             if min_x <= lx && lx < center && center < rx && rx <= max_x {
-                candidates.push(ButtonPoint { x: rx, y: ry });
+                let point = ButtonPoint { x: rx, y: ry };
+                candidates.push(point);
+                // The translucent alert can expose other side-by-side rows.
+                // Prefer its exact English button pair after all requester,
+                // deletion intent and geometry checks above have passed.
+                let deny = left.text.replace('’', "'");
+                if deny.eq_ignore_ascii_case("don't allow")
+                    && right.text.eq_ignore_ascii_case("delete")
+                {
+                    english_candidates.push(point);
+                }
             }
         }
+    }
+    // Multiple matching English rows are ambiguous too; do not fall back.
+    if !english_candidates.is_empty() {
+        return (english_candidates.len() == 1).then(|| english_candidates[0]);
     }
     // Ambiguous geometry is left for manual confirmation, never guessed.
     if candidates.len() == 1 {
@@ -149,18 +164,50 @@ fn button(text: &str) -> Option<ButtonPoint> {
     }
 }
 
-async fn recognize(
+// Screen pixels, with an exclusive right/bottom edge. No full-screen OCR is needed.
+fn confirmation_region(frame: &serde_json::Value) -> Result<[u64; 4], String> {
+    let width = frame["width"].as_u64().filter(|v| (4..=16384).contains(v));
+    let height = frame["height"].as_u64().filter(|v| (4..=16384).contains(v));
+    let orientation = frame["orientation"].as_u64().filter(|v| *v <= 3);
+    let (Some(width), Some(height), Some(_)) = (width, height, orientation) else {
+        return Err("OCR frame metadata missing or invalid".into());
+    };
+    let x = width * 15 / 100;
+    let y = height * 25 / 100;
+    Ok([x, y, width * 85 / 100 - x, height * 75 / 100 - y])
+}
+
+async fn region_ocr(
     client: &PhoneHttpClient,
     languages: &str,
-) -> Result<Option<(ButtonPoint, serde_json::Value)>, String> {
+    region: [u64; 4],
+) -> Result<serde_json::Value, String> {
+    let [x, y, width, height] = region;
     let (status, response) = client
         .json(
             "/api/device/ocr",
-            &json!({"fields":["1","0,,0,,0,,0","","0.008","0",languages,"1",""]}),
+            &json!({"fields":["1",format!("{x},,{y},,{width},,{height}"),"","0.008","0",languages,"1",""]}),
         )
         .await?;
     if status != 200 {
         return Err(format!("Photos confirmation OCR rejected: HTTP {status}"));
+    }
+    Ok(response)
+}
+
+async fn recognize(
+    client: &PhoneHttpClient,
+    languages: &str,
+) -> Result<Option<(ButtonPoint, serde_json::Value)>, String> {
+    // A one-pixel OCR supplies current native dimensions/orientation without
+    // recognizing background apps. Only the central alert region is then read.
+    let probe = region_ocr(client, languages, [0, 0, 1, 1]).await?;
+    let region = confirmation_region(&probe["frame"])?;
+    let response = region_ocr(client, languages, region).await?;
+    confirmation_region(&response["frame"])?;
+    if response["frame"] != probe["frame"] {
+        // Rotation between the two reads invalidates the estimated region.
+        return Ok(None);
     }
     let text = response["value"]
         .as_str()
@@ -168,13 +215,16 @@ async fn recognize(
     let Some(point) = button(text) else {
         return Ok(None);
     };
-    let frame = &response["frame"];
-    for key in ["width", "height", "orientation"] {
-        if frame[key].as_f64().is_none_or(|n| !n.is_finite()) {
-            return Err("OCR frame metadata missing".into());
-        }
+    // Native cropped OCR already returns absolute screen coordinates.
+    let [x, y, width, height] = region;
+    if point.x < x as f64
+        || point.x >= (x + width) as f64
+        || point.y < y as f64
+        || point.y >= (y + height) as f64
+    {
+        return Err("Photos confirmation button outside OCR region".into());
     }
-    Ok(Some((point, frame.clone())))
+    Ok(Some((point, response["frame"].clone())))
 }
 async fn recognition_languages(client: &PhoneHttpClient) -> Result<String, String> {
     let (status, response) = client
@@ -351,6 +401,35 @@ mod tests {
         }
     }
 
+    // Device OCR: the translucent English alert leaves shopping rows visible.
+    const ENGLISH_SHOPPING_PROMPT: &str = "Allow \"trollvncserver.b0ab-,,250,,770,,668,,42;;b8ec. unsigned\" to delete this,,228,,833,,710,,56;;photo?,,502,,903,,167,,49;;This photo will be deleted from,,299,,965,,570,,48;;iCloud Photos on all your devices.,,274,,1018,,619,,42;;Don't Allow,,252,,1782,,264,,42;;Delete,,712,,1781,,154,,42;;›,,519,,1918,,16,,25;;RU PIU B# 111,,627,,1907,,185,,46;;Chanel,,407,,2156,,120,,31;;¥ 3911,,663,,2158,,106,,29;;¥ 3412,,813,,2158,,124,,29";
+
+    #[test]
+    fn recognizes_english_buttons_over_shopping_background() {
+        for deny in ["Don't Allow", "Don’t Allow"] {
+            assert_eq!(
+                button(&ENGLISH_SHOPPING_PROMPT.replace("Don't Allow", deny)),
+                Some(ButtonPoint { x: 789., y: 1802. }),
+            );
+        }
+    }
+
+    #[test]
+    fn english_buttons_still_require_matching_requester_and_unique_row() {
+        for text in [
+            ENGLISH_SHOPPING_PROMPT.replace("trollvncserver", "otherapp"),
+            ENGLISH_SHOPPING_PROMPT
+                .replace("delete this", "access this")
+                .replace("deleted from", "read from"),
+            format!("{ENGLISH_SHOPPING_PROMPT};;Delete,,712,,1781,,154,,42"),
+            format!(
+                "{ENGLISH_SHOPPING_PROMPT};;Don't Allow,,252,,1982,,264,,42;;Delete,,712,,1981,,154,,42"
+            ),
+        ] {
+            assert_eq!(button(&text), None, "{text}");
+        }
+    }
+
     #[test]
     fn recognizes_french_prompt_with_springboard_background() {
         let text = r#"09:25,,116,,57,,150,,40;;@,,940,,60,,56,,32;;y,,1016,,335,,28,,32;;Météo,,122,,431,,115,,30;;Référence,,353,,431,,188,,31;;Contacts,,640,,432,,157,,29;;Traduire,,912,,431,,149,,30;;Fichiers,,107,,724,,145,,32;;Raccourcis,,347,,724,,216,,27;;Utilitaires,,629,,724,,176,,27;;Sileo,,944,,726,,88,,30;;Autoriser « trollvncser-,,305,,817,,558,,45;;ver.b0abb8ec.unsigned » à,,245,,884,,662,,49;;E,,985,,863,,79,,61;;supprimer cette photo ?,,294,,948,,576,,56;;Troll$,,95,,1018,,93,,32;;HE A5,,984,,1015,,80,,38;;Shal,,108,,1313,,73,,30;;RR=,,985,,1309,,88,,37;;Refuser,,287,,1732,,192,,42;;Supprimer,,655,,1733,,266,,49;;Q Recherche,,473,,2080,,233,,31;;•J,,566,,2260,,531,,172"#;
@@ -403,6 +482,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn confirmation_region_scales_with_screen_dimensions() {
+        for (width, height, expected) in [
+            (1170, 2532, [175, 633, 819, 1266]),
+            (750, 1334, [112, 333, 525, 667]),
+            (2532, 1170, [379, 292, 1773, 585]),
+        ] {
+            for orientation in 0..=3 {
+                assert_eq!(
+                    confirmation_region(
+                        &json!({"width":width,"height":height,"orientation":orientation})
+                    )
+                    .unwrap(),
+                    expected
+                );
+            }
+        }
+        for invalid in [
+            json!({}),
+            json!({"width":0,"height":2532,"orientation":0}),
+            json!({"width":1170,"height":-1,"orientation":0}),
+            json!({"width":1170,"height":2532,"orientation":4}),
+            json!({"width":1170,"height":2532}),
+        ] {
+            assert!(confirmation_region(&invalid).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn confirmation_uses_http2_once_for_the_original_task_without_replaying_delete() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -430,10 +537,12 @@ mod tests {
                                 "/api/device/ocr" if body["fields"][0] == "2" => json!({"value":"en-US;;fr-FR;;zh-Hans"}),
                                 "/api/device/ocr" => {
                                     assert_eq!(body["fields"][5], "en-US,,fr-FR,,zh-Hans");
-                                    json!({"value":FRENCH_PROMPT,"frame":{"width":1000,"height":1000,"orientation":0}})
+                                    let region = body["fields"][1].as_str().unwrap();
+                                    assert!(matches!(region, "0,,0,,1,,1" | "175,,633,,819,,1266"));
+                                    json!({"value":if region == "0,,0,,1,,1" { "" } else { ENGLISH_SHOPPING_PROMPT },"frame":{"width":1170,"height":2532,"orientation":0}})
                                 },
                                 "/api/device/tap" => {
-                                    assert_eq!(body, json!({"x":190.,"y":360.,"frame":{"width":1000,"height":1000,"orientation":0}}));
+                                    assert_eq!(body, json!({"x":789.,"y":1802.,"frame":{"width":1170,"height":2532,"orientation":0}}));
                                     json!({"ok":true})
                                 }
                                 _ => panic!("unexpected request: {path}"),
@@ -465,7 +574,9 @@ mod tests {
                 "/api/control/authorize",
                 "/api/device/ocr",
                 "/api/device/ocr",
+                "/api/device/ocr",
                 "/api/device/tap",
+                "/api/device/ocr",
                 "/api/device/ocr"
             ]
         );

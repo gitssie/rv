@@ -60,6 +60,13 @@ impl Context {
         let id = id.to_owned();
         self.db(move |s| s.apple_account(&id)).await
     }
+    pub(super) async fn save_profile(
+        &self,
+        state: Value,
+        observed_at: i64,
+    ) -> Result<rv_core::workspace::AppleProfileSave, String> {
+        self.db(move |store| store.save_apple_account_query(&state, observed_at)).await
+    }
     async fn prepare(&self, text: &str) -> Result<AppleAccount, String> {
         let spec = OPERATIONS.iter().find(|s| s.id == "store-login").unwrap();
         let parsed = parse_operation(spec, text)?;
@@ -107,6 +114,7 @@ struct Managed {
     phase: Phase,
     current_operation: Option<String>,
     manual: bool,
+    auto_change_password: bool,
 }
 fn input_text(account: &AppleAccount, new_password: bool) -> String {
     let mut lines = vec![
@@ -223,7 +231,7 @@ impl Managed {
         let expected = self.account.clone();
         self.account = ctx.db(move |s| s.apple_login_succeeded(&expected)).await?;
         if self.phase == Phase::Login
-            && (self.account.init_status == AppleInitStatus::Pending || self.manual)
+            && ((self.auto_change_password && self.account.init_status == AppleInitStatus::Pending) || self.manual)
         {
             let passcode = ctx.unlock_code().await?;
             let expected = self.account.clone();
@@ -296,7 +304,7 @@ pub(super) async fn run(
             };
             match staged {Ok((account,passcode))=>{
              let mut input=input_text(&account,true);if let Some(code)=passcode{input.push_str(&format!("\ndevice_passcode={code}"));}
-             managed=Some(Managed{account,phase:Phase::ChangePassword,current_operation:None,manual:true});
+             managed=Some(Managed{account,phase:Phase::ChangePassword,current_operation:None,manual:true,auto_change_password:true});
              FunctionCommand::Invoke{id:"apple-password-change-internal".into(),text:input}
             },Err(e)=>{let _=events.send(FunctionEvent::Error(e)).await;continue;}}
            }
@@ -309,12 +317,17 @@ pub(super) async fn run(
               _=>{let _=events.send(FunctionEvent::Error("登录资料与指定 Apple ID 不一致".into())).await;continue;}
              }
             }
-            match ctx.prepare(&text).await {Ok(account)=>{let command=login_command(&account);managed=Some(Managed{account,phase:Phase::Login,current_operation:None,manual:false});command},Err(e)=>{let _=events.send(FunctionEvent::Error(e)).await;continue;}}
+            let spec=OPERATIONS.iter().find(|s|s.id=="store-login").unwrap();
+            let auto_change_password=match parse_operation(spec,&text) {
+             Ok(parsed)=>parsed.params["auto_change_password"].as_str()!=Some("false"),
+             Err(e)=>{let _=events.send(FunctionEvent::Error(e)).await;continue;}
+            };
+            match ctx.prepare(&text).await {Ok(account)=>{let command=login_command(&account);managed=Some(Managed{account,phase:Phase::Login,current_operation:None,manual:false,auto_change_password});command},Err(e)=>{let _=events.send(FunctionEvent::Error(e)).await;continue;}}
            }
            FunctionCommand::Resume{task:31,operation_id} if managed.is_none()=>{
             let id=operation_id.clone();
             match ctx.db(move|s|s.apple_account_for_password_operation(&id)).await {
-             Ok(Some(account))=>{let manual=account.params["_password_change_origin"]=="manual";managed=Some(Managed{account,phase:Phase::ChangePassword,current_operation:Some(operation_id.clone()),manual});},
+             Ok(Some(account))=>{let manual=account.params["_password_change_origin"]=="manual";managed=Some(Managed{account,phase:Phase::ChangePassword,current_operation:Some(operation_id.clone()),manual,auto_change_password:true});},
              Ok(None)=>(),Err(e)=>{let _=events.send(FunctionEvent::Error(e)).await;continue;}
             }
             FunctionCommand::Resume{task:31,operation_id}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/rv-photo", "crates/rv-proxy", "crates/zxtouch", "crates/rv-core", "crates/rv-session", "crates/rv-app", "crates/rv-business", "crates/rv-automation", "crates/rv-gpui-chat", "crates/rv-cli"]
+members = ["crates/rv-registration", "crates/rv-photo", "crates/rv-proxy", "crates/zxtouch", "crates/rv-core", "crates/rv-session", "crates/rv-app", "crates/rv-business", "crates/rv-automation", "crates/rv-gpui-chat", "crates/rv-cli"]
 exclude = ["vendor/vnc-rs"]
 resolver = "2"
 default-members = ["crates/rv-app"]

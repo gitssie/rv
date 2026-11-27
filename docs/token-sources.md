@@ -5,9 +5,10 @@ explicit phone/RV handover. The shop panel does not display a source label or
 provide a device/source selector.
 Initial import maps phone manifest ownership to the token source (missing legacy owner means phone), using the imported access token directly. A complete state marks a finished backup import; directory, credential or task rows alone do not. Missing state can be completed during an explicit refresh/sync, retaining existing credentials, headers, source and task settings. Existing complete state is checked again in the transaction and is not automatically reimported. Opening a cached list performs no import.
 Handover changes refresh responsibility; an existing non-rejected,
-unexpired token remains usable. A refresh icon next to the source can explicitly
-read live credentials even while the cached token is valid. There is no additional shared/phone
-business mode: any operation may use its current non-rejected access token.
+unexpired token remains usable. The shop toolbar has no manual phone-token read
+button; the existing background controller retrieves credentials when needed.
+There is no additional shared/phone business mode: any operation may use its
+current non-rejected access token.
 
 RV source owns refresh-token rotation. A newly rejected token wakes its already-enabled
 keepalive task once; manually stopped keepalive remains stopped. Phone source only reads the current mobile

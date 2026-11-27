@@ -25,7 +25,7 @@ impl ConnectionPool {
     pub(crate) fn checkout(self: &std::sync::Arc<Self>, path: &Path) -> Result<PooledConnection, StoreError> {
         let cached = self.idle.lock().unwrap().pop();
         let connection = match cached {
-            Some(db) if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok() == Some(19) => db,
+            Some(db) if db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).ok() == Some(20) => db,
             _ => open(path)?,
         };
         Ok(PooledConnection { connection: Some(connection), pool: self.clone() })
@@ -99,7 +99,7 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
     db.busy_timeout(Duration::from_secs(5))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > 19 {
+    if version > 20 {
         return Err(StoreError::Invalid("数据库版本高于当前程序支持版本".into()));
     }
     if version == 0 {
@@ -170,6 +170,17 @@ fn open_inner(path: &Path) -> Result<Connection, StoreError> {
             CREATE UNIQUE INDEX tasks_active ON tasks(app_id,(kind='refresh')) WHERE status='running';
             PRAGMA user_version=19; COMMIT;")?;
     }
+    if version < 20 {
+        let tx = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+        for column in ["recovery_email", "recovery_password"] {
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('mailbox_accounts') WHERE name=?1)", [column], |row|row.get(0))?;
+            if !exists {
+                tx.execute_batch(&format!("ALTER TABLE mailbox_accounts ADD COLUMN {column} TEXT NOT NULL DEFAULT '';"))?;
+            }
+        }
+        tx.pragma_update(None, "user_version", 20)?;
+        tx.commit()?;
+    }
     Ok(db)
 }
 
@@ -219,13 +230,29 @@ fn initialize_tasks(db: &Connection) -> Result<(), StoreError> {
 mod tests {
     use super::*;
     #[test]
+    fn schema20_preserves_saved_mailboxes_and_adds_recovery_fields() {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("rv.sqlite3");
+        let pool=ConnectionPool::for_path(&path);
+        let db=pool.checkout(&path).unwrap();
+        db.execute_batch("INSERT INTO mailbox_accounts(id,email,password,client_id,refresh_token) VALUES('mail','mail@example.test','pw','client','token');
+            ALTER TABLE mailbox_accounts DROP COLUMN recovery_email;
+            ALTER TABLE mailbox_accounts DROP COLUMN recovery_password;
+            PRAGMA user_version=19;").unwrap();
+        drop(db);
+        let db=pool.checkout(&path).unwrap();
+        let row:(String,String,String)=db.query_row("SELECT refresh_token,recovery_email,recovery_password FROM mailbox_accounts WHERE id='mail'",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+        assert_eq!(row,("token".into(),String::new(),String::new()));
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),20);
+    }
+    #[test]
     fn schema19_upgrades_the_existing_single_running_task_index() {
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("rv.sqlite3");let pool=ConnectionPool::for_path(&path);
         let db=pool.checkout(&path).unwrap();
-        db.execute_batch("DROP INDEX tasks_active; CREATE UNIQUE INDEX tasks_active ON tasks(app_id) WHERE status='running'; PRAGMA user_version=18;").unwrap();
+        db.execute_batch("DROP INDEX tasks_active; CREATE UNIQUE INDEX tasks_active ON tasks(app_id) WHERE status='running'; ALTER TABLE mailbox_accounts DROP COLUMN recovery_email; ALTER TABLE mailbox_accounts DROP COLUMN recovery_password; PRAGMA user_version=18;").unwrap();
         drop(db);
         let db=pool.checkout(&path).unwrap();
-        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),19);
+        assert_eq!(db.query_row("PRAGMA user_version",[],|r|r.get::<_,i64>(0)).unwrap(),20);
         let sql:String=db.query_row("SELECT sql FROM sqlite_master WHERE name='tasks_active'",[],|r|r.get(0)).unwrap();
         assert!(sql.contains("kind='refresh'"));
     }

@@ -1,0 +1,52 @@
+备份概览汇总接口（RV 已接入，手机升级后真机读取通过）
+日期：2026-11-16
+
+目的
+手机工具面板仅显示统计和操作，不再显示逐条备份。RV 刷新统计已改为读取下述汇总接口，不再请求完整目录。已有本地目录缓存仍可用于首次显示；完整账号同步继续使用 list。
+
+新增一个接口
+POST /api/app-state/backup-overview
+请求：{"bundle_id":"lt.manodrabuziai.fr"}
+
+沿用既有认证 HTTP/2、异步 operation_id 和 result 查询机制，SDK 提供 app_state.backup_overview(bundle_id)。新增 app_state_backup_overview 能力声明；不传 requester，不查询或改变归属。
+
+建议成功结果（示意值，放在既有 result 内）
+{
+  "format": "ShadowBackupOverview1",
+  "bundle_id": "lt.manodrabuziai.fr",
+  "backup_count": 311,
+  "phone_count": 310,
+  "rv_count": 1,
+  "total_size_bytes": 12600000000,
+  "latest_backup_at": "2026-11-15T04:16:25Z"
+}
+
+字段定义
+- backup_count：指定 Bundle 的 snapshot 数量，排除空白基线；按现有索引的 Bundle+IDFV 唯一身份计数。
+- phone_count / rv_count：同一组 snapshot 按手机备份 owner 计数。它们不是 RV 本地可操作店铺数，不能代替本地 Token Source / execution 准入。
+- total_size_bytes：同一组 snapshot 的归档逻辑大小之和，沿用索引 size（data 和 state 归档字节总和），不是磁盘分配块或去重后占用。无法可靠计算时为 null，不伪造 0。
+- latest_backup_at：同一组 snapshot 的最大备份时间，UTC RFC3339。无备份时 null；客户端按本地时区展示。
+- 空目录：三个 count 为 0，size 为 0，latest 为 null。
+
+后端实现范围
+Shadow 的 SQLite backup_entries 已有 bundleID、idfv、owner、size、date，可在同一个短读快照中用 COUNT / SUM / MAX 汇总，确保各字段来自同一时点。读取不解析 Fingerprint_Data，不扫描目录、不打开每份 manifest、不下载归档、不计算哈希、不验证 Token，也不 claim/release 或重置手机。
+统计查询失败或 Bundle 非法时沿用现有结构化错误；不返回成功的全零统计。备份新增、覆盖、删除、归属切换后须由既有写事务更新索引，覆盖同 IDFV 不增加数量。
+链路：Shadow externalBackupOverview -> TrollVNC app-state backup-overview -> ZXTouch SDK -> RV。保持现有 list 和 manifest/state 下载接口可用。
+
+RV 两个操作的边界
+- 刷新统计：目标为 backup-overview；后端尚未支持时，目前只读现有 list 并更新面板内存投影，不落账号目录、不下载 state、不写凭据、不切换控制权。
+- 同步备份：继续使用 list 同步目录，再通过 manifest + SHA256 绑定下载 state；仅对纯目录账号首次导入，事务内复查本地 auth/state/source/execution/task 和来源关联，保护 RV 当前状态。
+- 打开未缓存的面板只刷新统计；下载和导入由同步备份按钮显式触发。打开已有本地目录缓存继续优先显示缓存。
+- 完整同步进度以本地保存回调计数；backup-overview 成功只表示统计读取成功，不能表示账号凭据已同步。
+
+最小验收
+空目录、混合 owner、基线排除、覆盖不增数、删除减数、归属切换计数、size 汇总、最大时间、错误不返回全零；统计请求零 Token/state/owner 写入。
+
+界面约束
+归属统计使用 GPUI Components PieChart 环形图，环心总数，图例为手机／电脑图标、数量 Tag 和百分比；不显示「备份／手机／RV」文字。大小与时间继续图标+数值，按钮保留「刷新统计／同步备份」文字。不显示逐条备份、不加 tooltip，保留 accessibility label。Alert + Progress 使用默认组件，文案简短；异常和失败仍明确可见。
+
+2026-11-16 接线验证
+RV 本地 HTTP/2 接线与字段校验测试已通过。iPhon13 当前 authorize 声明 app_state_backup_overview=1，但只传 bundle_id 的真机请求返回 invalid_request / Invalid backup request.。当前检出的 Shadow SDK SHDWAppStateClient.m 允许动作列表不含 externalBackupOverview，与该错误相符；需核对 SDK、helper 与手机已加载组件的一致性。不能将能力声明或 RV 夹具测试通过记为真机统计读取成功。
+
+2026-11-16 手机升级后复验
+通过已认证 HTTP/2，仅 POST /api/app-state/backup-overview 与查询原 operation/result，操作 completed。返回 ShadowBackupOverview1，Bundle 匹配，backup_count=311、phone_count=291、rv_count=20、total_size_bytes=1395208442、latest_backup_at=2026-11-15T04:16:25Z；归属计数之和等于总数。本次未调用 list、manifest/state 下载、claim/release 或 Token 接口，本地数据库仅以 mode=ro 读取设备连接凭据。此前 invalid_request 已不再复现；此结果只证明统计读取成功，不代表运行中的旧 RV 已替换成新界面。

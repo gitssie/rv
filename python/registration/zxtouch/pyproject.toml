@@ -1,0 +1,14 @@
+[project]
+name = "cazer-zxtouch-test"
+version = "0.1.0"
+description = "Python HTTP/2 client and automation for TrollVNC ZXTouch and Shadow AppState"
+requires-python = ">=3.10"
+dependencies = [
+    "httpx[http2]>=0.28,<0.29",
+    "pexpect>=4.9.0",
+    "pillow>=12.3.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["zxtouch*"]

@@ -17,7 +17,7 @@ def rust_routes():
     paths.update("/api/" + prefix + "/result" for prefix in ("apple", "app-state"))
     paths.update("/api/apple/" + method for method in ("submit_code", "cancel_challenge"))
     paths.update(("/api/app-state/stream", "/api/karing/*"))
-    paths.update(re.findall(r'"(/api/(?:device/(?:screenshot|lock|unlock)|app-state/(?:upload|download)))"', source))
+    paths.update(re.findall(r'"(/api/(?:device/(?:screenshot|lock|unlock)|app-state/(?:upload|download)|photos/(?:upload|result)))"', source))
     # connect is delegated to the transport authentication implementation.
     transport = (Path(__file__).resolve().parents[1]/"src/transport.rs").read_text()
     if '"/api/control/connect"' in transport:
@@ -39,7 +39,7 @@ def server_routes(server):
         raise RuntimeError("Active AppState admission list changed; inspect source before updating coverage")
     names = re.findall(r'@"(\w+)"', found.group(1))
     protocol = (server / "vendor/app-state/src/TVASProtocol.m").read_text()
-    mapping = dict(re.findall(r'@"(\w+)":@"(\w+)"', protocol))
+    mapping = dict(re.findall(r'@"([\w-]+)":@"(\w+)"', protocol))
     paths.update("/api/app-state/" + wire for wire, native in mapping.items() if native in names)
     native = source.split('hasPrefix:@"/api/karing-native/"', 1)[1].split("BOOL selecting", 1)[0]
     allowed = native.split("if (![@[",1)[1].split("] containsObject",1)[0]

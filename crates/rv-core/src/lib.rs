@@ -1,6 +1,7 @@
 //! Shared models for the RV VNC viewer.
 
 mod app_shortcuts;
+pub mod registration;
 pub mod assistant;
 mod connection;
 mod database;

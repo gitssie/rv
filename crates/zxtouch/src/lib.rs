@@ -24,6 +24,9 @@ impl Api {
     pub fn device(&self) -> Device<'_> {
         Device(self)
     }
+    pub fn photos(&self) -> Photos<'_> {
+        Photos(self)
+    }
     pub fn scripts(&self) -> Scripts<'_> {
         Scripts(self)
     }
@@ -196,6 +199,55 @@ impl Device<'_> {
     }
 }
 
+/// Photo imports are submitted once and observed by their native task ID.
+pub struct Photos<'a>(&'a Api);
+impl Photos<'_> {
+    /// Submit one or more base64-encoded photos. This does not wait or retry.
+    pub async fn upload(&self, params: &Value) -> Result<Value, Error> {
+        self.task("/api/photos/upload", params, None).await
+    }
+
+    /// Observe the original task, retaining completed and failed native records.
+    pub async fn result(&self, task_id: &str) -> Result<Value, Error> {
+        if task_id.is_empty() {
+            return Err(Error::Invalid("task_id required"));
+        }
+        self.task(
+            "/api/photos/result",
+            &json!({"task_id":task_id}),
+            Some(task_id),
+        )
+        .await
+    }
+
+    async fn task(
+        &self,
+        path: &str,
+        params: &Value,
+        task_id: Option<&str>,
+    ) -> Result<Value, Error> {
+        let (status, record) = self
+            .0
+            .http
+            .json(path, params)
+            .await
+            .map_err(Error::Transport)?;
+        if !(200..300).contains(&status) || record.get("task_id").is_none() {
+            return Err(Error::Rejected {
+                status,
+                body: record,
+            });
+        }
+        if !record["task_id"].as_str().is_some_and(|id| !id.is_empty())
+            || !matches!(record["status"].as_str(), Some("running" | "completed"))
+            || task_id.is_some_and(|id| record["task_id"] != id)
+        {
+            return Err(Error::Invalid("malformed or mismatched photo task record"));
+        }
+        Ok(record)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Module {
     Apple,
@@ -218,7 +270,7 @@ impl OperationService<'_> {
     pub async fn invoke(&self, method: &str, params: &Value) -> Result<Value, Error> {
         if !method
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             || method.is_empty()
         {
             return Err(Error::Invalid("invalid native method"));
@@ -516,6 +568,146 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn photos_upload_and_result_preserve_native_task_records() {
+        let params = json!({"photos":[{"filename":"a.jpg","data":"YQ=="}]});
+        let running = json!({"task_id":"photos-op","status":"running"});
+        let completed = json!({"task_id":"photos-op","status":"completed","imported":1,
+            "photos":[{"filename":"a.jpg","asset_id":"asset-1"}]});
+        let failed = json!({"task_id":"photos-op","status":"completed",
+            "error":"fixture", "outcome_unknown":true});
+        let expected = [running.clone(), completed.clone(), failed.clone()];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upload_params = params.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            for (path, body, reply) in [
+                ("/api/photos/upload", upload_params, running),
+                (
+                    "/api/photos/result",
+                    json!({"task_id":"photos-op"}),
+                    completed,
+                ),
+                ("/api/photos/result", json!({"task_id":"photos-op"}), failed),
+            ] {
+                let (request, mut sender) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().path(), path);
+                assert_eq!(request.headers()["authorization"], "Bearer fixture");
+                let mut stream = request.into_body();
+                let read_body = async {
+                    let mut bytes = Vec::new();
+                    while let Some(data) = stream.data().await {
+                        let data = data.unwrap();
+                        stream.flow_control().release_capacity(data.len()).unwrap();
+                        bytes.extend_from_slice(&data);
+                    }
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                };
+                let received = tokio::select! {
+                    value = read_body => value,
+                    _ = connection.accept() => panic!("unexpected additional request"),
+                };
+                assert_eq!(received, body);
+                sender
+                    .send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        false,
+                    )
+                    .unwrap()
+                    .send_data(reply.to_string().into(), true)
+                    .unwrap();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), connection.accept()).await;
+        });
+        let api = Api::new(PhoneHttpClient::new("127.0.0.1", port, "fixture".into()).unwrap());
+        assert_eq!(api.photos().upload(&params).await.unwrap(), expected[0]);
+        assert_eq!(api.photos().result("photos-op").await.unwrap(), expected[1]);
+        assert_eq!(api.photos().result("photos-op").await.unwrap(), expected[2]);
+        server.await.unwrap();
+        assert!(ROUTES.contains(&"/api/photos/upload"));
+        assert!(ROUTES.contains(&"/api/photos/result"));
+    }
+    #[tokio::test]
+    async fn backup_overview_posts_bundle_and_polls_the_same_operation() {
+        let payload = json!({
+            "format":"ShadowBackupOverview1",
+            "bundle_id":"lt.manodrabuziai.fr",
+            "backup_count":3,
+            "phone_count":2,
+            "rv_count":1,
+            "total_size_bytes":12345678900_u64,
+            "latest_backup_at":"2026-11-15T04:16:25Z",
+        });
+        let terminal = json!({
+            "operation_id":"overview-op", "method":"backup-overview",
+            "status":"completed", "result":payload,
+        });
+        let expected = terminal.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut connection = h2::server::handshake(socket).await.unwrap();
+            for (path, body, reply) in [
+                (
+                    "/api/app-state/backup-overview",
+                    json!({"bundle_id":"lt.manodrabuziai.fr"}),
+                    json!({"operation_id":"overview-op", "method":"backup-overview", "status":"queued"}),
+                ),
+                (
+                    "/api/app-state/result",
+                    json!({"operation_id":"overview-op"}),
+                    terminal,
+                ),
+            ] {
+                let (request, mut sender) = connection.accept().await.unwrap().unwrap();
+                assert_eq!(request.method(), Method::POST);
+                assert_eq!(request.uri().path(), path);
+                assert_eq!(request.headers()["authorization"], "Bearer fixture");
+                let mut stream = request.into_body();
+                let read_body = async {
+                    let mut bytes = Vec::new();
+                    while let Some(data) = stream.data().await {
+                        let data = data.unwrap();
+                        stream.flow_control().release_capacity(data.len()).unwrap();
+                        bytes.extend_from_slice(&data);
+                    }
+                    serde_json::from_slice::<Value>(&bytes).unwrap()
+                };
+                let received = tokio::select! {
+                    value = read_body => value,
+                    _ = connection.accept() => panic!("unexpected additional request"),
+                };
+                assert_eq!(received, body);
+                sender
+                    .send_response(
+                        http::Response::builder().status(200).body(()).unwrap(),
+                        false,
+                    )
+                    .unwrap()
+                    .send_data(reply.to_string().into(), true)
+                    .unwrap();
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), connection.accept()).await;
+        });
+        let api = Api::new(PhoneHttpClient::new("127.0.0.1", port, "fixture".into()).unwrap());
+        let queued = api
+            .app_state()
+            .backup_overview(&json!({"bundle_id":"lt.manodrabuziai.fr"}))
+            .await
+            .unwrap();
+        let record = api
+            .app_state()
+            .wait(queued, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(record, expected);
+        server.await.unwrap();
+        assert!(ROUTES.contains(&"/api/app-state/backup-overview"));
+    }
+    #[tokio::test]
     async fn upload_validates_bounds_and_exact_acknowledgement() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -721,6 +913,11 @@ impl<'a> AppState<'a> {
     pub async fn list(&self, params: &Value) -> Result<Value, Error> {
         self.0.invoke("list", params).await
     }
+    /// Submit a read-only backup aggregate query; use `wait` or `result` for completion.
+    /// The native `ShadowBackupOverview1` payload is retained inside the result envelope.
+    pub async fn backup_overview(&self, params: &Value) -> Result<Value, Error> {
+        self.0.invoke("backup-overview", params).await
+    }
     pub async fn edit(&self, params: &Value) -> Result<Value, Error> {
         self.0.invoke("edit", params).await
     }
@@ -787,6 +984,8 @@ pub const ROUTES: &[&str] = &[
     "/api/device/sleep",
     "/api/device/lock",
     "/api/device/unlock",
+    "/api/photos/upload",
+    "/api/photos/result",
     "/api/scripts/shell",
     "/api/scripts/start",
     "/api/scripts/stop",
@@ -813,6 +1012,7 @@ pub const ROUTES: &[&str] = &[
     "/api/apple/submit_code",
     "/api/apple/cancel_challenge",
     "/api/app-state/list",
+    "/api/app-state/backup-overview",
     "/api/app-state/edit",
     "/api/app-state/backup",
     "/api/app-state/restore",

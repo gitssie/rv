@@ -88,6 +88,9 @@ impl AppAuth {
         serde_json::from_value(self.extra.get("request_context")?.clone()).ok()
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportMode { Sync, Missing, Initial }
+
 impl WorkspaceStore {
     pub fn import_app_state(
         &mut self,
@@ -102,23 +105,31 @@ impl WorkspaceStore {
         &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
         is_current: impl Fn() -> bool,
     ) -> Result<(), StoreError> {
-        self.import_app_state_inner_checked(id, source, state, true, false, &is_current)
+        self.import_app_state_inner_checked(id, source, state, true, ImportMode::Sync, &is_current)
     }
     pub fn import_missing_app_state_if_current(
         &mut self,id:&AppId,source:Option<ConnectionId>,state:&ShadowAppState,is_current:impl Fn()->bool,
     )->Result<(),StoreError> {
-        self.import_app_state_inner_checked(id,source,state,true,true,&is_current)
+        self.import_app_state_inner_checked(id,source,state,true,ImportMode::Missing,&is_current)
+    }
+    /// Automatic first import must never adopt a partially managed local account.
+    pub fn import_initial_app_state_if_current(
+        &mut self, id: &AppId, source: ConnectionId, state: &ShadowAppState,
+        is_current: impl Fn() -> bool,
+    ) -> Result<(), StoreError> {
+        self.import_app_state_inner_checked(id, Some(source), state, true, ImportMode::Initial, &is_current)
     }
     pub(super) fn import_app_state_inner(
         &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
         preserve_host_credentials: bool,
     ) -> Result<(), StoreError> {
-        self.import_app_state_inner_checked(id, source, state, preserve_host_credentials, false, &||true)
+        self.import_app_state_inner_checked(id, source, state, preserve_host_credentials, ImportMode::Sync, &||true)
     }
     fn import_app_state_inner_checked(
         &mut self, id: &AppId, source: Option<ConnectionId>, state: &ShadowAppState,
-        preserve_host_credentials: bool, only_missing: bool, is_current: &impl Fn() -> bool,
+        preserve_host_credentials: bool, mode: ImportMode, is_current: &impl Fn() -> bool,
     ) -> Result<(), StoreError> {
+        let only_missing = mode != ImportMode::Sync;
         let mut app = self.load(id)?;
         let manifest = parse(&state.manifest)?;
         if text(&manifest, "bundleID") != Some(app.bundle_id.as_str())
@@ -140,6 +151,15 @@ impl WorkspaceStore {
             if !is_current() { return Err(StoreError::Conflict); }
             if only_missing && !self.needs_backup_state(id)? {
                 return Err(invalid("本地备份 state 已完整或账号已归档，无需重复导入"));
+            }
+            if mode == ImportMode::Initial {
+                let managed: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_auth WHERE app_id=?1 UNION ALL SELECT 1 FROM app_states WHERE app_id=?1 UNION ALL SELECT 1 FROM app_token_sources WHERE app_id=?1 UNION ALL SELECT 1 FROM app_execution WHERE app_id=?1 UNION ALL SELECT 1 FROM tasks WHERE app_id=?1)",
+                    [id.as_str()], |r| r.get(0))?;
+                let linked: bool = self.db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM app_backups WHERE app_id=?1 AND device_id=?2 AND backup_id='snapshot:'||?1)",
+                    params![id.as_str(), source.map(|device| device.to_string())], |r| r.get(0))?;
+                if managed || !linked { return Err(StoreError::Conflict); }
             }
             // Reload under the writer reservation, not from an earlier snapshot.
             app = self.load(id)?;

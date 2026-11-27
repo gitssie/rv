@@ -1,6 +1,7 @@
 //! Bounded ZXTouch native-service operations, separate from the RFB frame loop.
 mod account;
 mod apple_accounts;
+pub mod apple_credentials;
 mod code_url;
 mod diagnostics;
 pub mod registration;
@@ -11,7 +12,9 @@ use code_url::fetch_code;
 pub use code_url::{extract_verification_code, validate_code_url};
 #[cfg(test)]
 mod tests;
-pub use spec::{OPERATIONS, OperationSpec, PreparedOperation, parse_operation, valid_code};
+pub use spec::{
+    BACKUP_OVERVIEW, OPERATIONS, OperationSpec, PreparedOperation, parse_operation, valid_code,
+};
 
 use crate::zxtouch::ControlEndpoint;
 use serde_json::{Value, json};
@@ -406,8 +409,12 @@ impl FunctionRuntime {
                 if let Some(op) = record.and_then(|r| r["operation_id"].as_str()) {
                     self.routes.insert(op.into(), id.clone());
                 }
-                if id.starts_with("card-delete-") && (record.is_some_and(|r| r["status"] == "completed")
-                    || matches!(inner.as_ref(), FunctionEvent::Error(_) | FunctionEvent::Uncertain(_)))
+                if id.starts_with("card-delete-")
+                    && (record.is_some_and(|r| r["status"] == "completed")
+                        || matches!(
+                            inner.as_ref(),
+                            FunctionEvent::Error(_) | FunctionEvent::Uncertain(_)
+                        ))
                 {
                     // Card deletions have a unique attempt scope: retire its
                     // actor after one terminal result so late replies cannot
@@ -452,7 +459,9 @@ pub fn uncertain_result(task: u8, record: &Value) -> bool {
 }
 /// The caller must first correlate the record to its submitted operation scope.
 pub fn confirmed_backup_deletion(record: &Value, bundle: &str, backup: &str) -> bool {
-    let Some(idfv) = backup.strip_prefix("snapshot:") else { return false; };
+    let Some(idfv) = backup.strip_prefix("snapshot:") else {
+        return false;
+    };
     record["status"] == "completed"
         && record["method"] == "delete"
         && record.get("error").is_none_or(Value::is_null)
@@ -461,7 +470,10 @@ pub fn confirmed_backup_deletion(record: &Value, bundle: &str, backup: &str) -> 
         && record["result"]["bundle_id"] == bundle
         && record["result"]["backup_id"] == backup
         && record["result"]["idfv"] == idfv
-        && !matches!(record["result"]["outcome"].as_str(), Some("failed" | "partial" | "unknown"))
+        && !matches!(
+            record["result"]["outcome"].as_str(),
+            Some("failed" | "partial" | "unknown")
+        )
 }
 pub(crate) fn service_error_code(response: &Value) -> Option<&str> {
     [
@@ -538,9 +550,10 @@ impl Wire {
             (action, params)
         };
         if action.is_empty()
-            || !action
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || (action != "backup-overview"
+                && !action
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         {
             return Err("无效原生方法".into());
         }
@@ -616,6 +629,7 @@ impl CodePoll {
 struct Active {
     task: u8,
     started: std::time::Instant,
+    profile_observed_at: i64,
     id: String,
     url: Option<String>,
     last: Value,
@@ -720,6 +734,9 @@ async fn worker_with_context(
                         continue;
                     }
                 };
+                if spec.method == "signInAppStore" {
+                    parsed.params.as_object_mut().unwrap().remove("auto_change_password");
+                }
                 if spec.task == 32 {
                     tracing::info!(
                         action = spec.id,
@@ -879,6 +896,7 @@ async fn worker_with_context(
                     interval.reset();
                     active = Some(Active {
                         started: std::time::Instant::now(),
+                        profile_observed_at: 0,
                         task,
                         id: operation_id.clone(),
                         url: None,
@@ -957,7 +975,7 @@ async fn worker_with_context(
                 let credentials = match parse_operation(spec, &text).and_then(|mut p| {
                     p.mailbox
                         .take()
-                        .ok_or_else(|| "原邮箱资料缺少 OAuth 授权，无法自动取码".into())
+                        .ok_or_else(|| "邮箱资料缺少 OAuth 授权，无法获取验证码".into())
                 }) {
                     Ok(credentials) => credentials,
                     Err(error) => {
@@ -966,7 +984,7 @@ async fn worker_with_context(
                     }
                 };
                 let _ = events
-                    .send(FunctionEvent::Progress("正在获取邮件验证码…".into()))
+                    .send(FunctionEvent::Progress("正在获取验证码…".into()))
                     .await;
                 let read = async {
                     let mut mailbox =
@@ -992,7 +1010,7 @@ async fn worker_with_context(
                     } else {
                         let _ = events
                             .send(FunctionEvent::Error(
-                                "没有可读取的验证码链接，请手动输入验证码".into(),
+                                "没有可读取的验证码链接，请输入验证码".into(),
                             ))
                             .await;
                     }
@@ -1014,6 +1032,7 @@ async fn worker_with_context(
             }
         };
         if let Some((task, body, url, invocation)) = request {
+            let requested_at = chrono::Utc::now().timestamp_millis();
             let mut wire = match Wire::connect(&client).await {
                 Ok(connection) => connection,
                 Err(e) => {
@@ -1039,7 +1058,7 @@ async fn worker_with_context(
             }
             let action = body["action"].as_str().unwrap_or("").to_owned();
             let streaming = task == 32 && wire.app_state_stream;
-            let response = match if streaming {
+            let mut response = match if streaming {
                 operation_stream::request(&wire.client, &body, &events).await
             } else {
                 wire.request(task, body).await
@@ -1077,6 +1096,7 @@ async fn worker_with_context(
                 interval.reset();
                 active = Some(Active {
                     started: std::time::Instant::now(),
+                    profile_observed_at: requested_at,
                     task,
                     id: id.into(),
                     url,
@@ -1133,6 +1153,24 @@ async fn worker_with_context(
                     && response["result"]["outcome"] == "requires_email_verification"
                     && response["result"]["challenge_id"].is_string()
                     && email_mailbox.is_some();
+                if task == 31
+                    && response["method"] == "queryState"
+                    && response["status"] == "completed"
+                    && response.get("error").is_none()
+                    && a.profile_observed_at > 0
+                    && let Some(ctx) = &account_context
+                {
+                    use rv_core::workspace::AppleProfileSave;
+                    let status = match ctx.save_profile(response["result"].clone(), a.profile_observed_at).await {
+                        Ok(AppleProfileSave::Saved) => "saved",
+                        Ok(AppleProfileSave::NoAvailableData) => "no_available_data",
+                        Ok(AppleProfileSave::AccountNotRegistered) => "account_not_registered",
+                        Ok(AppleProfileSave::Stale) => "stale",
+                        Err(_) => "failed",
+                    };
+                    // This reports local persistence independently of the native query outcome.
+                    response["local_storage"] = json!({"apple_profile":status});
+                }
                 if response != a.last {
                     a.last = response.clone();
                     let event = if automatic_email {
@@ -1157,9 +1195,7 @@ async fn worker_with_context(
                         email_pending = Some((email_target.take(), challenge.into()));
                         if let Some(mut mailbox) = email_mailbox.take() {
                             let _ = events
-                                .send(FunctionEvent::Progress(
-                                    "等待邮件送达，随后读取验证码…".into(),
-                                ))
+                                .send(FunctionEvent::Progress("正在获取验证码…".into()))
                                 .await;
                             let code = tokio::select! {
                                 code = mailbox.wait_code() => code,
@@ -1238,7 +1274,7 @@ async fn worker_with_context(
                 continue;
             }
             let _ = events
-                .send(FunctionEvent::Progress("正在读取验证码…".into()))
+                .send(FunctionEvent::Progress("正在获取验证码…".into()))
                 .await;
             let fetch_timeout = if a.manual_code_fetch {
                 Duration::from_secs(10)

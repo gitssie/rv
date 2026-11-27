@@ -17,7 +17,7 @@ impl MailboxProvider for Microsoft {
     }
     fn prepare(
         &self,
-        credentials: Credentials,
+        mut credentials: Credentials,
     ) -> BoxFuture<'_, Result<Box<dyn CodeMailbox>, String>> {
         Box::pin(async move {
             let http = reqwest::Client::builder()
@@ -26,12 +26,19 @@ impl MailboxProvider for Microsoft {
                 .build()
                 .map_err(|_| "无法初始化邮箱连接")?;
             // Tokens cannot gain scopes the application/user has not already authorized.
-            if let Ok(token) = refresh(
+            let graph_token = refresh(
                 &http,
-                &credentials,
+                &mut credentials,
                 "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read",
             )
-            .await
+            .await;
+            if graph_token
+                .as_ref()
+                .is_err_and(|error| error == "邮箱授权更新保存失败，请重试")
+            {
+                return Err("邮箱授权更新保存失败，请重试".into());
+            }
+            if let Ok(token) = graph_token
                 && let Ok(reader) =
                     Graph::prepare(http.clone(), token, credentials.email.clone()).await
             {
@@ -39,7 +46,7 @@ impl MailboxProvider for Microsoft {
             }
             let token = refresh(
                 &http,
-                &credentials,
+                &mut credentials,
                 "https://outlook.office.com/IMAP.AccessAsUser.All",
             )
             .await?;
@@ -63,7 +70,7 @@ async fn bounded_json(mut response: reqwest::Response) -> Result<Value, String> 
 }
 async fn refresh(
     http: &reqwest::Client,
-    credentials: &Credentials,
+    credentials: &mut Credentials,
     scope: &str,
 ) -> Result<Zeroizing<String>, String> {
     refresh_at(
@@ -76,7 +83,7 @@ async fn refresh(
 }
 async fn refresh_at(
     http: &reqwest::Client,
-    credentials: &Credentials,
+    credentials: &mut Credentials,
     scope: &str,
     endpoint: &str,
 ) -> Result<Zeroizing<String>, String> {
@@ -97,6 +104,17 @@ async fn refresh_at(
         .and_then(|v| v.as_str().map(str::to_owned))
         .filter(|s| !s.is_empty())
         .ok_or("OAuth 回复缺少访问令牌")?;
+    if let Some(next) = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        if let Some(save) = &credentials.on_refresh {
+            save(credentials.refresh_token.as_str(), next)
+                .map_err(|_| "邮箱授权更新保存失败，请重试".to_owned())?;
+        }
+        credentials.refresh_token = Zeroizing::new(next.to_owned());
+    }
     Ok(Zeroizing::new(token))
 }
 struct Graph {
@@ -145,7 +163,7 @@ impl Graph {
     async fn messages(&self) -> Result<Vec<Value>, String> {
         let response = self
             .http
-            .get("https://graph.microsoft.com/v1.0/me/messages")
+            .get("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages")
             .query(&[
                 ("$top", "1"),
                 ("$orderby", "receivedDateTime desc"),
@@ -228,6 +246,15 @@ fn graph_first_code(
     }
 }
 impl CodeMailbox for Graph {
+    fn latest_message(&mut self) -> BoxFuture<'_, Result<Option<super::MailMessage>, String>> {
+        Box::pin(async move {
+            self.messages()
+                .await?
+                .first()
+                .map(graph_message)
+                .transpose()
+        })
+    }
     fn poll_latest_any(&mut self) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             match self.messages().await?.first() {
@@ -364,6 +391,74 @@ fn addresses(headers: &[mailparse::MailHeader<'_>], name: &str) -> Vec<String> {
         })
         .unwrap_or_default()
 }
+
+fn graph_message(value: &Value) -> Result<super::MailMessage, String> {
+    let sender = value["from"]["emailAddress"]["address"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let subject = value["subject"].as_str().unwrap_or_default().to_owned();
+    let content = value["body"]["content"].as_str().ok_or("邮件正文不完整")?;
+    let body = if value["body"]["contentType"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+    {
+        message::plain_text(content)
+    } else {
+        content.to_owned()
+    };
+    Ok(super::MailMessage {
+        id: value["id"].as_str().unwrap_or_default().to_owned(),
+        code: super::strategies::extract(&sender, &subject, &body),
+        sender,
+        subject,
+        received_at: value["receivedDateTime"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+        body: body.chars().take(65536).collect(),
+    })
+}
+
+fn mime_message(bytes: &[u8], uid: u32) -> Result<super::MailMessage, String> {
+    let mail = mailparse::parse_mail(bytes).map_err(|_| "邮件内容解析失败")?;
+    let subject = mail.headers.get_first_value("Subject").unwrap_or_default();
+    let sender = mail.headers.get_first_value("From").unwrap_or_default();
+    let address = addresses(&mail.headers, "From")
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| sender.clone());
+    let mut body = String::new();
+    for kind in ["text/plain", "text/html"] {
+        for part in mail.parts().filter(|p| {
+            p.ctype.mimetype == kind
+                && p.get_content_disposition().disposition != mailparse::DispositionType::Attachment
+        }) {
+            if let Ok(text) = part.get_body() {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                body = if kind == "text/html" {
+                    message::plain_text(&text)
+                } else {
+                    text
+                };
+                break;
+            }
+        }
+        if !body.is_empty() {
+            break;
+        }
+    }
+    Ok(super::MailMessage {
+        id: uid.to_string(),
+        code: super::strategies::extract(&address, &subject, &body),
+        subject,
+        sender,
+        received_at: mail.headers.get_first_value("Date").unwrap_or_default(),
+        body: body.chars().take(65536).collect(),
+    })
+}
 fn mime_code(bytes: &[u8], email: &str) -> Result<Option<String>, String> {
     mime_code_with_sender(bytes, email, true)
 }
@@ -411,13 +506,35 @@ fn imap_first_code(
     messages: Vec<(u32, Zeroizing<Vec<u8>>)>,
     email: &str,
 ) -> Result<Option<String>, String> {
-    // UID FETCH * requests only the newest inbox message.
+    // Only the newest inbox message is fetched.
     match messages.first() {
         Some((_, body)) => mime_code(body, email),
         None => Ok(None),
     }
 }
 impl CodeMailbox for Imap {
+    fn latest_message(&mut self) -> BoxFuture<'_, Result<Option<super::MailMessage>, String>> {
+        Box::pin(async move {
+            let inbox = self
+                .session
+                .examine("INBOX")
+                .await
+                .map_err(|_| "无法读取收件箱")?;
+            if inbox.uid_validity != Some(self.validity) {
+                return Err("收件箱标识已改变，请重新获取邮件".into());
+            }
+            if inbox.exists == 0 {
+                return Ok(None);
+            }
+            let upper = inbox
+                .uid_next
+                .ok_or("邮箱缺少新邮件标识")?
+                .saturating_sub(1);
+            let messages = latest_imap_messages(&mut self.session, inbox.exists, 1, upper).await?;
+            let (uid, body) = messages.first().ok_or("最新邮件过大或无法读取")?;
+            mime_message(body, *uid).map(Some)
+        })
+    }
     fn poll_latest(&mut self) -> BoxFuture<'_, Result<Option<String>, String>> {
         Box::pin(async move {
             let previous = self.uid_next;
@@ -462,7 +579,7 @@ impl Imap {
                 .session
                 .examine("INBOX")
                 .await
-                .map_err(|_| "邮箱连接中断，可手动输入验证码")?;
+                .map_err(|_| "邮箱连接中断，请输入验证码或重新获取")?;
             if inbox.uid_validity != Some(self.validity) {
                 return Err("收件箱标识已改变，请手动验证".into());
             }
@@ -473,23 +590,8 @@ impl Imap {
             if upper < self.uid_next {
                 return Ok(None);
             }
-            // PEEK and read-only EXAMINE preserve unread status; a partial fetch bounds each message.
-            let mut messages = self
-                .session
-                .uid_fetch("*", "(UID RFC822.SIZE BODY.PEEK[]<0.262144>)")
-                .await
-                .map_err(|_| "邮箱读取失败")?;
-            let mut candidates = Vec::new();
-            while let Some(m) = messages.try_next().await.map_err(|_| "邮件读取失败")? {
-                if let Some(uid) = m.uid
-                    && uid >= self.uid_next
-                    && uid <= upper
-                    && m.size.is_some_and(|size| size <= 262144)
-                    && let Some(body) = m.body()
-                {
-                    candidates.push((uid, Zeroizing::new(body.to_vec())));
-                }
-            }
+            let candidates =
+                latest_imap_messages(&mut self.session, inbox.exists, self.uid_next, upper).await?;
             if apple_only {
                 imap_first_code(candidates, &self.email)
             } else {
@@ -501,9 +603,102 @@ impl Imap {
         })
     }
 }
+// Outlook rejects FETCH/UID FETCH with a bare "*" message set. EXAMINE supplies
+// the latest sequence number; keep UID checks because sequence numbers can shift.
+async fn latest_imap_messages<T>(
+    session: &mut async_imap::Session<T>,
+    exists: u32,
+    min_uid: u32,
+    max_uid: u32,
+) -> Result<Vec<(u32, Zeroizing<Vec<u8>>)>, String>
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if exists == 0 {
+        return Ok(Vec::new());
+    }
+    // PEEK and read-only EXAMINE preserve unread status; bound each message.
+    let mut messages = session
+        .fetch(
+            exists.to_string(),
+            "(UID RFC822.SIZE BODY.PEEK[]<0.262144>)",
+        )
+        .await
+        .map_err(|_| "邮箱读取失败")?;
+    let mut candidates = Vec::new();
+    while let Some(m) = messages.try_next().await.map_err(|_| "邮件读取失败")? {
+        if let Some(uid) = m.uid
+            && uid >= min_uid
+            && uid <= max_uid
+            && m.size.is_some_and(|size| size <= 262144)
+            && let Some(body) = m.body()
+        {
+            candidates.push((uid, Zeroizing::new(body.to_vec())));
+        }
+    }
+    Ok(candidates)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn latest_message_preserves_alphanumeric_codes_and_mail_without_codes() {
+        let body = "Saisissez le code de vérification suivant : VC012345.";
+        let mime = format!(
+            "From: Vestiaire <relay@privaterelay.appleid.com>\r\nSubject: Saisissez votre code de vérification\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}"
+        );
+        let mail = mime_message(mime.as_bytes(), 42).unwrap();
+        assert_eq!(mail.code.as_deref(), Some("VC012345"));
+        assert_eq!(mail.body, body);
+        let json = serde_json::json!({"id":"latest","from":{"emailAddress":{"address":"relay@privaterelay.appleid.com"}},"subject":"Saisissez votre code de vérification","body":{"contentType":"text","content":body}});
+        assert_eq!(
+            graph_message(&json).unwrap().code.as_deref(),
+            Some("VC012345")
+        );
+        let json = serde_json::json!({"id":"latest","subject":"Your order","body":{"contentType":"text","content":"Order 12345678 ships tomorrow."}});
+        let mail = graph_message(&json).unwrap();
+        assert!(mail.code.is_none());
+        assert!(mail.body.contains("12345678"));
+        let html = serde_json::json!({"id":"latest","subject":"Verify","body":{"contentType":"HTML","content":"<style>fake 999999</style><script>fake 888888</script><p>Your code: &#48;12345</p>"}});
+        let mail = graph_message(&html).unwrap();
+        assert_eq!(mail.code.as_deref(), Some("012345"));
+        assert!(!mail.body.contains("fake"));
+    }
+    #[tokio::test]
+    async fn outlook_fetches_latest_numeric_sequence_and_preserves_uid_guards() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, server) = tokio::io::duplex(8192);
+            let server = tokio::spawn(async move {
+                let mut server = BufReader::new(server);
+                let mut command = String::new();
+                server.read_line(&mut command).await.unwrap();
+                let tag = command.split_whitespace().next().unwrap().to_owned();
+                server.get_mut().write_all(format!("{tag} OK LOGIN completed\r\n").as_bytes()).await.unwrap();
+                for _ in 0..3 {
+                    command.clear();
+                    server.read_line(&mut command).await.unwrap();
+                    let (tag, query) = command.trim_end().split_once(' ').unwrap();
+                    // Simulate Outlook rejecting a bare wildcard message set.
+                    if query != "FETCH 4 (UID RFC822.SIZE BODY.PEEK[]<0.262144>)" {
+                        server.get_mut().write_all(format!("{tag} BAD The specified message set is invalid.\r\n").as_bytes()).await.unwrap();
+                        continue;
+                    }
+                    let mail = "From: Apple <noreply@apple.com>\r\nTo: demo@outlook.com\r\nSubject: Verify your email address.\r\nContent-Type: text/plain\r\n\r\nYou recently added this additional email address. Enter the code below:\r\n012345\r\n";
+                    let reply = format!("* 4 FETCH (UID 42 RFC822.SIZE {} BODY[]<0> {{{}}}\r\n{mail})\r\n{tag} OK FETCH completed\r\n", mail.len(), mail.len());
+                    server.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                }
+            });
+            let mut session = async_imap::Client::new(client).login("demo", "unused").await.unwrap();
+            assert!(latest_imap_messages(&mut session, 0, 1, 42).await.unwrap().is_empty());
+            let messages = latest_imap_messages(&mut session, 4, 42, 42).await.unwrap();
+            assert_eq!(imap_first_code(messages, "demo@outlook.com"), Ok(Some("012345".into())));
+            assert!(latest_imap_messages(&mut session, 4, 43, 43).await.unwrap().is_empty());
+            assert!(latest_imap_messages(&mut session, 4, 1, 41).await.unwrap().is_empty());
+            server.await.unwrap();
+        }).await.unwrap();
+    }
+
     #[test]
     fn vinted_login_codes_work_directly_and_through_apple_relay() {
         let now = Utc::now();
@@ -646,39 +841,44 @@ mod tests {
     #[tokio::test]
     async fn refresh_uses_oauth_form_and_never_sends_mailbox_password() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (socket, _) = listener.accept().await.unwrap();
-            let mut socket = BufReader::new(socket);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                socket.read_line(&mut line).await.unwrap();
-                if line == "\r\n" {
-                    break;
+        for mode in [0, 1, 2] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
+                        length = value.trim().parse().unwrap();
+                    }
                 }
-                if let Some(value) = line.to_lowercase().strip_prefix("content-length: ") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).await.unwrap();
-            let fields: std::collections::HashMap<_, _> = reqwest::Url::parse(&format!(
-                "http://test/?{}",
-                String::from_utf8(body).unwrap()
-            ))
-            .unwrap()
-            .query_pairs()
-            .map(|(k, v)| (k.into_owned(), v.into_owned()))
-            .collect();
-            assert_eq!(fields["grant_type"], "refresh_token");
-            assert_eq!(fields["refresh_token"], "test-refresh");
-            assert_eq!(fields["scope"], "test-scope");
-            assert!(!fields.contains_key("password"));
-            assert_eq!(fields.len(), 4);
-            let body = r#"{"access_token":"test-access"}"#;
-            socket
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                let fields: std::collections::HashMap<_, _> = reqwest::Url::parse(&format!(
+                    "http://test/?{}",
+                    String::from_utf8(body).unwrap()
+                ))
+                .unwrap()
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+                assert_eq!(fields["grant_type"], "refresh_token");
+                assert_eq!(fields["refresh_token"], "test-refresh");
+                assert_eq!(fields["scope"], "test-scope");
+                assert!(!fields.contains_key("password"));
+                assert_eq!(fields.len(), 4);
+                let body = if mode == 0 {
+                    r#"{"access_token":"test-access"}"#
+                } else {
+                    r#"{"access_token":"test-access","refresh_token":"next-refresh"}"#
+                };
+                socket
                 .get_mut()
                 .write_all(
                     format!(
@@ -689,22 +889,46 @@ mod tests {
                 )
                 .await
                 .unwrap();
-        });
-        let credentials = Credentials {
-            email: "demo@outlook.com".into(),
-            client_id: "00000000-0000-4000-8000-000000000001".into(),
-            refresh_token: Zeroizing::new("test-refresh".into()),
-        };
-        let token = refresh_at(
-            &reqwest::Client::new(),
-            &credentials,
-            "test-scope",
-            &endpoint,
-        )
-        .await
-        .unwrap();
-        assert_eq!(token.as_str(), "test-access");
-        server.await.unwrap();
+            });
+            let saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let saved_in_callback = saved.clone();
+            let mut credentials = Credentials {
+                email: "demo@outlook.com".into(),
+                client_id: "00000000-0000-4000-8000-000000000001".into(),
+                refresh_token: Zeroizing::new("test-refresh".into()),
+                on_refresh: Some(Arc::new(move |old, next| {
+                    assert_eq!(old, "test-refresh");
+                    assert_eq!(next, "next-refresh");
+                    if mode == 2 {
+                        return Err("save failed".into());
+                    }
+                    saved_in_callback.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                })),
+            };
+            let token = refresh_at(
+                &reqwest::Client::new(),
+                &mut credentials,
+                "test-scope",
+                &endpoint,
+            )
+            .await;
+            if mode == 2 {
+                assert_eq!(token.unwrap_err(), "邮箱授权更新保存失败，请重试");
+            } else {
+                assert_eq!(token.unwrap().as_str(), "test-access");
+            }
+            assert_eq!(saved.load(std::sync::atomic::Ordering::SeqCst), mode == 1);
+            assert_eq!(
+                credentials.refresh_token.as_str(),
+                if mode == 1 {
+                    "next-refresh"
+                } else {
+                    "test-refresh"
+                }
+            );
+            server.await.unwrap();
+        }
     }
     #[test]
     fn graph_requires_new_recipient_matched_apple_mail() {

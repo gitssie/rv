@@ -69,6 +69,13 @@ impl WorkspaceStore {
     pub fn needs_backup_state(&self,id:&AppId)->Result<bool,StoreError> {
         Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM app_instances a WHERE a.id=?1 AND a.bundle_id='lt.manodrabuziai.fr' AND a.archived=0 AND NOT EXISTS(SELECT 1 FROM app_states WHERE app_id=a.id))",[id.as_str()],|r|r.get(0))?)
     }
+    /// Incomplete accounts linked to this live catalogue. Complete local accounts
+    /// are never reimported merely because the phone directory changed.
+    pub fn missing_backup_states(&self, device: ConnectionId, bundle: &str) -> Result<Vec<AppId>, StoreError> {
+        let mut stmt = self.db.prepare("SELECT DISTINCT a.id FROM app_instances a JOIN app_backups b ON b.app_id=a.id WHERE b.device_id=?1 AND a.bundle_id=?2 AND a.bundle_id='lt.manodrabuziai.fr' AND a.archived=0 AND b.backup_id='snapshot:'||a.id AND NOT EXISTS(SELECT 1 FROM app_states s WHERE s.app_id=a.id) AND NOT EXISTS(SELECT 1 FROM app_auth auth WHERE auth.app_id=a.id) AND NOT EXISTS(SELECT 1 FROM app_token_sources ts WHERE ts.app_id=a.id) AND NOT EXISTS(SELECT 1 FROM app_execution e WHERE e.app_id=a.id) AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.app_id=a.id) ORDER BY a.id")?;
+        stmt.query_map(params![device.to_string(),bundle], |r| r.get::<_,String>(0))?
+            .map(|row| AppId::from_idfv(&row?).map_err(Into::into)).collect()
+    }
     /// Presentation-only eligibility in one query. Actions still validate live state.
     pub fn rv_takeover_candidates(&self) -> Result<std::collections::HashSet<(AppId, ConnectionId)>, StoreError> {
         self.takeover_candidates_scoped(None)
