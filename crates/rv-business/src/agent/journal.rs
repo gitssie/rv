@@ -6,7 +6,8 @@ pub(crate) fn initialize(db: &Connection) -> std::result::Result<(), StoreError>
     if !has_operation {
         db.execute_batch("ALTER TABLE chat_offer_actions ADD COLUMN agent_operation_id TEXT;")?;
     }
-    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_tool_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL);
+    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_cursors(id TEXT PRIMARY KEY,payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS agent_tool_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1),epoch TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS agent_message_heads(chat_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,message_id TEXT NOT NULL,view TEXT NOT NULL,PRIMARY KEY(chat_id,message_id));
         CREATE TABLE IF NOT EXISTS agent_message_aliases(chat_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,alias TEXT NOT NULL,remote_key TEXT NOT NULL,PRIMARY KEY(chat_id,alias));
         CREATE TABLE IF NOT EXISTS agent_message_changes(seq INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL REFERENCES chat_conversations(id) ON DELETE CASCADE,message_key TEXT NOT NULL,view TEXT NOT NULL,chain_hash TEXT NOT NULL);
@@ -18,6 +19,20 @@ pub(crate) fn initialize(db: &Connection) -> std::result::Result<(), StoreError>
         UPDATE agent_operations SET state=CASE NEW.status WHEN 'pending' THEN 'queued' WHEN 'sending' THEN 'running' WHEN 'cancelled' THEN CASE WHEN state='unknown' THEN 'unknown' ELSE 'failed' END ELSE NEW.status END WHERE id=NEW.id AND state<>'confirmed'; END;
         CREATE TRIGGER IF NOT EXISTS agent_send_removed BEFORE DELETE ON chat_outbox BEGIN
         UPDATE agent_operations SET state=CASE WHEN state='unknown' OR OLD.status IN ('sending','submitted','unknown') THEN 'unknown' ELSE 'failed' END WHERE id=OLD.id AND state<>'confirmed'; END;")?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS agent_list_revision(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL); INSERT OR IGNORE INTO agent_list_revision VALUES(1,0);")?;
+    for table in [
+        "chat_messages",
+        "chat_conversations",
+        "app_instances",
+        "app_auth",
+        "app_states",
+        "app_token_sources",
+        "app_execution",
+    ] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            db.execute_batch(&format!("CREATE TRIGGER IF NOT EXISTS agent_list_{table}_{event} AFTER {event} ON {table} BEGIN UPDATE agent_list_revision SET revision=revision+1 WHERE singleton=1; END;"))?;
+        }
+    }
     let fresh = db.execute(
         "INSERT OR IGNORE INTO agent_tool_meta VALUES(1,?1)",
         [uuid::Uuid::new_v4().to_string()],

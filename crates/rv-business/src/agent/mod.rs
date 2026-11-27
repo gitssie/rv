@@ -1,7 +1,9 @@
 //! Small, bounded business tools. No agent scheduler or consumption state.
+mod batch;
 mod journal;
 mod query;
 mod writes;
+pub use batch::query_refreshed;
 pub(crate) use journal::{confirm_send, initialize, record_conversation};
 pub use query::{ListOptions, query};
 use rv_core::{
@@ -36,7 +38,7 @@ impl ToolError {
         Self::new("invalid_argument", message, 2)
     }
     pub fn envelope(&self) -> Value {
-        json!({"schema_version":1,"ok":false,"error":self})
+        json!({"ok":false,"error":self})
     }
 }
 impl From<StoreError> for ToolError {
@@ -58,8 +60,19 @@ impl From<StoreError> for ToolError {
     }
 }
 pub type Result<T> = std::result::Result<T, ToolError>;
-pub fn success(data: Value, meta: Value) -> Value {
-    json!({"schema_version":1,"ok":true,"data":data,"meta":meta})
+pub fn success(data: Value, mut meta: Value) -> Value {
+    if let Some(fields) = meta.as_object_mut() {
+        fields.retain(|key, value| {
+            !value.is_null()
+                && !(key == "source" && value == "local")
+                && !(key == "has_more" && value == false)
+        });
+    }
+    let mut result = json!({"ok":true,"data":data});
+    if meta.as_object().is_some_and(|fields| !fields.is_empty()) {
+        result["meta"] = meta;
+    }
+    result
 }
 fn app(value: &str) -> Result<AppId> {
     AppId::from_idfv(value).map_err(|_| ToolError::usage("shop 必须为有效 IDFV"))
@@ -73,7 +86,7 @@ fn store(paths: &StorePaths) -> Result<WorkspaceStore> {
         ));
     }
     let mut store = WorkspaceStore::open(paths)?;
-    let initialized=store.business_read(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_tool_meta')",[],|r|r.get::<_,bool>(0)).map_err(Into::into))?;
+    let initialized=store.business_read(|db|db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_list_revision')",[],|r|r.get::<_,bool>(0)).map_err(Into::into))?;
     if !initialized {
         store.business_transaction(crate::chat::tool_schema)?;
     }
@@ -127,24 +140,54 @@ struct Cursor {
     offset: usize,
     limit: usize,
 }
-fn encode(cursor: &Cursor) -> Result<String> {
-    let raw = serde_json::to_vec(cursor).map_err(|_| ToolError::usage("无法编码游标"))?;
-    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+// The client sees only a stable 34-character handle. The validated snapshot stays local.
+fn encode(
+    db: &rusqlite::Connection,
+    cursor: &Cursor,
+    pending: &mut Vec<(String, String)>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let payload = serde_json::to_string(cursor).map_err(|_| ToolError::usage("无法编码游标"))?;
+    let hash = Sha256::digest(payload.as_bytes());
+    let key = format!(
+        "c_{}",
+        uuid::Uuid::from_bytes(hash[..16].try_into().unwrap()).simple()
+    );
+    let exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_cursors WHERE id=?1)",
+            [&key],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)?;
+    if !exists {
+        pending.push((key.clone(), payload));
+    }
+    Ok(key)
 }
-fn decode(raw: &str, epoch: &str, scope: &str, kind: &str) -> Result<Cursor> {
+fn decode(
+    db: &rusqlite::Connection,
+    raw: &str,
+    epoch: &str,
+    scope: &str,
+    kind: &str,
+) -> Result<Cursor> {
+    use rusqlite::OptionalExtension;
     let bad = || ToolError::usage("游标无效、已失效或不属于本次查询");
-    if raw.len() > 8192 || !raw.len().is_multiple_of(2) {
+    if raw.len() != 34 || !raw.starts_with("c_") || !raw[2..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(bad());
     }
-    let bytes = (0..raw.len())
-        .step_by(2)
-        .map(|i| {
-            raw.get(i..i + 2)
-                .and_then(|s| u8::from_str_radix(s, 16).ok())
-                .ok_or_else(bad)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let c: Cursor = serde_json::from_slice(&bytes).map_err(|_| bad())?;
+    let payload: String = db
+        .query_row(
+            "SELECT payload FROM agent_cursors WHERE id=?1",
+            [raw],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or_else(bad)?;
+    let c: Cursor = serde_json::from_str(&payload).map_err(|_| bad())?;
     if c.version != 1
         || c.epoch != epoch
         || c.scope != scope

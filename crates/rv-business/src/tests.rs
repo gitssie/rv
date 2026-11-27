@@ -1125,3 +1125,44 @@ async fn concurrent_requests_wait_for_one_credential_update_and_use_new_token_se
     }
     for request in requests {assert!(request.await.unwrap().unwrap().status().is_success());}
 }
+
+#[tokio::test]
+async fn non_json_response_reports_http_context_without_exposing_payload_or_query() {
+    for (status, content_type, body, expected) in [
+        (403, "text/html; charset=utf-8", "<!doctype html><html>secret-token private-page</html>", "HTML 页面"),
+        (502, "text/plain", "", "空回复"),
+        (200, "application/json", "{broken secret-token", "无效 JSON"),
+        (503, "text/plain", "secret-token private-page", "非 JSON 内容"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut chunk = [0; 1024];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&chunk[..n]);
+                if request.windows(4).any(|v| v == b"\r\n\r\n") { break; }
+            }
+            let response = format!("HTTP/1.1 {status} Response\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let auth = AppAuth { access_token: "secret-token".into(), ..Default::default() };
+        let runner = OfflineRunner::new(None).unwrap();
+        let error = runner.exchange(RequestPlan {
+            method: reqwest::Method::GET,
+            url: format!("http://{addr}/items?token=query-secret"),
+            body: None,
+        }, &auth, Operation::Products).await.unwrap_err();
+        server.await.unwrap();
+        assert!(error.contains(&format!("HTTP {status}")), "{error}");
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(&format!("GET http://{addr}/items")), "{error}");
+        assert!(error.contains(content_type.split(';').next().unwrap()), "{error}");
+        for secret in ["secret-token", "private-page", "query-secret", "?token="] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+}

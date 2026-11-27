@@ -27,8 +27,8 @@ pub async fn synchronize(paths: &StorePaths, shop: &str, chat: Option<&str>) -> 
         )
     })?;
     Ok(success(
-        json!({"scope":if chat.is_some(){"thread"}else{"inbox"},"shop_id":shop,"chat_id":chat,"state":"completed"}),
-        json!({"source":"remote","fetched_at":chrono::Utc::now().timestamp()}),
+        json!({"state":"completed"}),
+        json!({"fetched_at":chrono::Utc::now().timestamp()}),
     ))
 }
 

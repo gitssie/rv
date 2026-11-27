@@ -30,16 +30,16 @@ CLI 不承担 Agent 调度、工作领取、消费确认、会话记忆或自动
 
 | 命令 | 必要参数 | 结果或作用 |
 | --- | --- | --- |
-| `shops list` | 无 | 可用店铺摘要，支持 `--limit` 和 `--cursor` |
+| `shops list` | 无 | RV 控制店铺摘要，支持 `--has-products`（至少一条本地未删除商品）、`--limit` 和 `--cursor` |
 | `shops get` | `--shop` | 指定店铺摘要、凭据可用状态和操作能力，不返回凭据 |
-| `chats list` | `--shop` | 会话摘要，支持 `--unread`、`--limit`、`--cursor` |
+| `chats list` | `--shop` 或 `--all-shops` | 会话摘要，支持 `--unread`、`--has-products`、`--refresh`、`--limit`、`--cursor` |
 | `chats sync` | `--shop` | 显式同步 Inbox，返回同步范围及结果，不宣称所有详情已更新 |
-| `messages list` | `--shop --chat` | 本地最近消息，支持 `--limit`、历史分页 `--cursor` |
+| `messages list` | `--shop --chat` 或 `--all-shops` | 最近消息，支持 `--incoming`、`--has-products`、`--refresh`、`--limit`、`--cursor` |
 | `messages get` | `--shop --chat --message` | 指定消息详情和必要商品／报价上下文 |
 | `messages changes` | `--shop --chat` 及 `--since` 或 `--cursor` | 本地消息的新增或更新，支持 `--limit` |
 | `messages sync` | `--shop --chat` | 显式同步指定会话详情，不改变 GUI 当前会话 |
 | `messages send` | `--shop --chat --request-id` 及正文 | 通过既有 outbox 提交文字发送，返回操作标识及当前状态 |
-| `offers list` | `--shop` | 本地报价摘要，支持 `--chat`、`--status`、`--limit`、`--cursor` |
+| `offers list` | `--shop` 或 `--all-shops` | 报价、买家及商品摘要，支持 `--chat`、`--has-products`、`--refresh`、`--status`、`--limit`、`--cursor` |
 | `offers get` | `--shop --chat --message` | 报价金额、币种、当前状态、可用动作及不可操作原因 |
 | `offers accept` | `--shop --chat --message --request-id` | 复用既有接受报价流程 |
 | `offers reject` | `--shop --chat --message --request-id` | 复用既有拒绝报价流程 |
@@ -53,7 +53,7 @@ CLI 不承担 Agent 调度、工作领取、消费确认、会话记忆或自动
 
 正文使用 `--text`、`--text-file` 或 `--stdin` 三选一。文件按 UTF-8 读取，正文遵守现有非空和最大 16384 字节限制；不自动翻译、改写或附加文字。金额使用十进制字符串，不使用浮点数传递金额。
 
-列表默认最多 20 项，上限 100 项。默认消息正文只给有界预览，并返回 `body_truncated`；完整正文由 `messages get` 取得。字段选择使用 `--select id,kind,body`，只作用于业务数据，不能移除分页游标、截断标记或错误字段。不存在的选择字段返回参数错误，避免无声丢失结果。
+列表默认最多 20 项，上限 100 项。默认消息正文只给有界预览，仅截断时返回 `body_truncated=true`；完整正文由 `messages get` 取得。字段选择使用 `--select id,kind,body`，只作用于业务数据，不能移除分页游标、截断标记或错误字段。不存在的选择字段返回参数错误，避免无声丢失结果。
 
 ### 调用示例
 
@@ -71,34 +71,36 @@ rv-cli operations get --shop "$SHOP" --operation "$OPERATION"
 rv-cli schema messages.send
 ```
 
+批量列表按全局顺序分页，行携带 shop_id，meta.shops 只映射本页有结果的店铺。--refresh 仅用于首页，在 CLI 内同步 Inbox，再刷新有变化、未读、缺少详情或有待处理报价的会话。部分失败返回 meta.partial=true 与 errors；缓存为空不表示查新成功。后续分页不重复刷新，批量读取不增加批量写操作。
+
+```bash
+rv-cli offers list --all-shops --has-products --status pending --refresh
+rv-cli messages list --all-shops --has-products --incoming --limit 10
+```
+
 ## 返回格式
 
-stdout 只输出一个 JSON 对象，日志写 stderr。成功对象采用 `schema_version`、`ok`、`data` 和必要的 `meta`；业务 DTO 只包含工具需要的字段，不直接序列化数据库中的原始 `payload`。
+stdout 只输出一个 JSON 对象，日志写 stderr。成功对象采用 `ok`、`data` 和必要的 `meta`；协议版本通过 schema 的 output.contract_version 查询。业务 DTO 不直接序列化数据库中的原始 payload。
 
 ```json
 {
-  "schema_version": 1,
   "ok": true,
   "data": [
     {
       "id": "message-local-id",
       "kind": "text",
       "direction": "incoming",
-      "body": "最低多少钱？",
-      "body_truncated": false
+      "body": "最低多少钱？"
     }
   ],
   "meta": {
-    "source": "local",
     "fetched_at": 1794816000,
-    "has_more": false,
-    "next_cursor": null,
-    "checkpoint": "opaque-checkpoint"
+    "checkpoint": "c_6a857ee475185b1aae2dc0fe9812f471"
   }
 }
 ```
 
-`fetched_at` 使用 UTC Unix 秒，表示本地已保存的远端同步时间，未知时为 null，不等同于本次命令执行时间。本地数据仍可能落后于 Inbox，不能因为查询成功就声称内容是平台最新状态。显式同步返回实际同步范围及完成时间；主操作已完成而未读数量等后续更新失败时，保留主操作结果并附加结构化 warning，不能诱导重复写入。
+`fetched_at` 使用 UTC Unix 秒，表示本地已保存的远端同步时间，未知时省略，不等同于本次命令执行时间。本地数据仍可能落后于 Inbox，不能因为查询成功就声称内容是平台最新状态。显式同步返回完成状态及同步时间；主操作已完成而未读数量等后续更新失败时，保留主操作结果并附加结构化 warning，不能诱导重复写入。
 
 消息附件默认只返回附件数量和可继续查询的消息 ID，不返回二进制、Base64、自动图片描述或重复的图片 URL 数组。报价返回结构化金额、币种、方向、状态及允许的动作，不要求 Agent 从展示文字中提取这些字段。图片查看、图片发送和面单工具不纳入第一版。
 
@@ -106,7 +108,6 @@ stdout 只输出一个 JSON 对象，日志写 stderr。成功对象采用 `sche
 
 ```json
 {
-  "schema_version": 1,
   "ok": false,
   "error": {
     "code": "operation_unknown",
@@ -125,11 +126,17 @@ stdout 只输出一个 JSON 对象，日志写 stderr。成功对象采用 `sche
 
 节省 Agent token 通过摘要、按 ID 取详情、字段选择、分页和显式增量查询实现。CLI 不保存 consumer、不自动确认消息已处理，也不要求 Agent 接入工作流。
 
-`messages list` 返回最近一页及 `checkpoint`。该 checkpoint 表示读取快照时整个指定会话的本地增量边界，不只是这一页最后一条消息。保存它表示调用方选择从该边界继续；未展示的更早消息可以通过历史分页读取，不会被自动作为新消息重新交付。
+单会话 `messages list` 返回最近一页及 checkpoint；消息详情和报价不返回 checkpoint，跨店铺消息只提供全局分页游标。该 checkpoint 表示读取快照时整个指定会话的本地增量边界，不只是这一页最后一条消息。保存它表示调用方选择从该边界继续；未展示的更早消息可以通过历史分页读取，不会被自动作为新消息重新交付。
 
 随后调用 `messages changes --since CHECKPOINT`，只返回边界之后的消息新增或业务字段更新。同一消息在这段范围内多次变化时合并为查询上界内的最后状态，不把中间快照反复输出给 Agent。没有变化返回空数组及当前 checkpoint。相同游标可重复查询，结果不因之前被读取而消失。调用方在自己的上下文或运行器中保存 checkpoint。
 
 增量分页固定本次查询上界。`next_cursor` 用于继续这一批；读完后才返回可用于下一轮的 checkpoint。分页期间到达的新变化留给下一轮，不能被跳过。游标绑定工作区、店铺、会话、查询范围及格式版本，错误范围或失效游标返回明确错误，不静默退回全量正文。
+
+普通列表在分页期间发生数据或店铺集合变化时返回 cursor_stale，要求重新查询首页；消息增量仍保持固定上界，不因并发新消息失效。
+
+游标使用 c_ 前缀的 34 字符短 ID，完整上下文在 SQLite agent_cursors 保存。仍校验工作区、范围、边界和链哈希，相同快照重读不重复写入。旧长游标需显式重建基线，不静默全量重读。
+
+默认省略空 meta、null、source=local、has_more=false 和 false 截断标记。省略的分页／截断标记视为 false，其余缺失业务字段视为未知。单会话不重复 chat_id；报价不返回重复正文、内部消息类型和附件数量，而直接带买家、商品和结构化报价。
 
 ### 本地增量实现要求
 
@@ -171,7 +178,7 @@ RV 在 SQLite 保存 request ID 与规范化参数及原操作的关联。同工
 
 | 能力 | 现有实现 | CLI 接入要求 |
 | --- | --- | --- |
-| 店铺与会话投影 | `chat::accounts`、`conversations_for_apps` | 第一版沿用消息窗口的 RV 店铺集合，归档／目录记录不混入可操作列表；原始备注和备份内容不输出 |
+| 店铺与会话投影 | `chat::accounts`、`conversations_for_apps` | 默认只列 RV 控制且持有本地凭据或 state 的店铺；手机来源、phone／to_phone 执行状态、归档及纯目录记录均排除，指定 ID 查询或操作同样校验；原始备注和备份内容不输出 |
 | 消息读取 | `chat::thread`、`chat::identity`、`repository::persist_detail` | 增加有界 DTO 和分页查询，不每次构造完整 Thread 返回给 Agent |
 | 消息同步 | `chat::sync`、`chat::workflow` | 复用网络、分页与落库；CLI 同步不修改 `chat_view_state` |
 | 文字发送 | `queue_message`、`ChatSync::SendPending`、`workflow::Send` | 抽取共享入队能力，保留 request ID 关联；CLI 发送不删除 GUI 草稿 |

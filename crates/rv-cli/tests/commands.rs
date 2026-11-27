@@ -15,6 +15,18 @@ fn binary_discovery_and_failures_have_stable_machine_contracts() {
     assert_eq!(code, 0);
     assert_eq!(schema["data"]["arguments"]["amount"]["type"], "string");
     assert_eq!(schema["data"]["arguments"]["request-id"]["required"], true);
+    let (code, schema) = invoke(&["schema", "shops.list"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        schema["data"]["arguments"]["has-products"]["type"],
+        "boolean"
+    );
+    let (code, batch) = invoke(&["schema", "offers.list"]);
+    assert_eq!(code, 0);
+    for flag in ["all-shops", "refresh", "has-products"] {
+        assert_eq!(batch["data"]["arguments"][flag]["type"], "boolean");
+    }
+    assert_eq!(batch["data"]["output"]["contract_version"], 2);
     let (code, error) = invoke(&["messages", "changes", "--shop", "bad", "--chat", "chat"]);
     assert_eq!(code, 2);
     assert_eq!(error["ok"], false);
@@ -66,6 +78,26 @@ fn binary_lists_existing_workspace_without_exposing_notes_or_credentials() {
     assert_eq!(result["data"][0]["id"], id.as_str());
     assert!(!result.to_string().contains("not-for-agent-output"));
     assert!(!result.to_string().contains("private backup content"));
+    let (code, result) = invoke(&[
+        "shops",
+        "list",
+        "--has-products",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert!(result["data"].as_array().unwrap().is_empty());
+    let (code, batch) = invoke(&[
+        "offers",
+        "list",
+        "--all-shops",
+        "--status",
+        "pending",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+    ]);
+    assert_eq!(code, 0);
+    assert_eq!(batch, json!({"ok":true,"data":[]}));
 }
 
 #[test]

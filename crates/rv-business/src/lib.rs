@@ -618,6 +618,7 @@ impl OfflineRunner {
         auth: &AppAuth,
         operation: Operation,
     ) -> Result<(u16, Value), String> {
+        let method = plan.method.to_string();
         let mut request = self
             .client
             .request(plan.method, plan.url);
@@ -632,6 +633,15 @@ impl OfflineRunner {
         }
         let mut response = self.send_authenticated(request,auth,operation==Operation::Refresh).await?;
         let status = response.status().as_u16();
+        let content_type = response.headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && value.len() <= 64
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/+.-".contains(&byte)))
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| "未提供或无效".into());
         let mut endpoint=response.url().clone();
         let _=endpoint.set_username("");let _=endpoint.set_password(None);endpoint.set_query(None);endpoint.set_fragment(None);
         let endpoint=endpoint.to_string();
@@ -646,7 +656,25 @@ impl OfflineRunner {
             }
             body.extend_from_slice(&chunk);
         }
-        let json: Value = serde_json::from_slice(&body).map_err(|_| "业务回复不是 JSON，不能确认结果")?;
+        let json: Value = serde_json::from_slice(&body).map_err(|_| {
+            let prefix = String::from_utf8_lossy(&body[..body.len().min(128)]).trim_start().to_ascii_lowercase();
+            let kind = if body.iter().all(u8::is_ascii_whitespace) {
+                "空回复"
+            } else if content_type == "text/html" || prefix.starts_with("<!doctype html") || prefix.starts_with("<html") {
+                "HTML 页面"
+            } else if content_type == "application/json" || content_type.ends_with("+json") {
+                "无效 JSON"
+            } else {
+                "非 JSON 内容"
+            };
+            // Never log response bodies: error pages can echo credentials or account data.
+            let endpoint = redact_http_detail(endpoint.clone(), auth);
+            let content_type = redact_http_detail(content_type.clone(), auth);
+            let app_id = self.credentials.as_ref().map(|(_, id)| id.as_str());
+            tracing::error!(app_id, operation=operation.key(), %method, %endpoint, status,
+                %content_type, response_kind=kind, body_bytes=body.len(), "HTTP response is not JSON");
+            format!("业务接口返回{kind}，无法解析为 JSON（HTTP {status}；{method} {endpoint}；Content-Type: {content_type}；{} 字节）", body.len())
+        })?;
         // Error summaries may quote submitted credentials. Remove known token
         // values before projecting, persisting, displaying or logging errors.
         let json=if status>=400 {

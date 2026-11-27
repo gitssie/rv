@@ -14,7 +14,7 @@ const COMMANDS: &[Command] = &[
         name: "shops.list",
         description: "列出 RV 店铺摘要",
         required: "",
-        optional: "limit,cursor,select",
+        optional: "has-products,limit,cursor,select",
     },
     Command {
         name: "shops.get",
@@ -25,8 +25,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "chats.list",
         description: "读取本地会话摘要，不标记已读",
-        required: "shop",
-        optional: "unread,limit,cursor,select",
+        required: "",
+        optional: "shop,all-shops,has-products,refresh,unread,limit,cursor,select",
     },
     Command {
         name: "chats.sync",
@@ -37,8 +37,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "messages.list",
         description: "读取本地最近消息及增量 checkpoint",
-        required: "shop,chat",
-        optional: "limit,cursor,select",
+        required: "",
+        optional: "shop,chat,all-shops,has-products,incoming,refresh,limit,cursor,select",
     },
     Command {
         name: "messages.get",
@@ -67,8 +67,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "offers.list",
         description: "读取本地报价及当前动作",
-        required: "shop",
-        optional: "chat,status,limit,cursor,select",
+        required: "",
+        optional: "shop,all-shops,has-products,refresh,chat,status,limit,cursor,select",
     },
     Command {
         name: "offers.get",
@@ -115,11 +115,11 @@ fn schema(path: Option<&str>) -> Result<Value, ToolError> {
     let data = if let Some(path) = path {
         let c = spec(path)?;
         let args=names(c.required).chain(names(c.optional)).map(|name| {
-            (name.to_string(),json!({"type":match name {"limit"=>"integer","unread"|"stdin"=>"boolean",_=>"string"},"required":names(c.required).any(|s|s==name)}))
+            (name.to_string(),json!({"type":match name {"limit"=>"integer","unread"|"stdin"|"has-products"|"all-shops"|"incoming"|"refresh"=>"boolean",_=>"string"},"required":names(c.required).any(|s|s==name)}))
         }).collect::<serde_json::Map<_,_>>();
         json!({"name":c.name,"description":c.description,"arguments":args,"global_arguments":{"data-dir":{"type":"string","required":false}},
-            "constraints":{"text_input":"messages.send: text, text-file, stdin 三选一","incremental":"messages.changes: since, cursor 二选一","limit":"1..100, 默认20"},
-            "output":{"schema_version":1,"ok":"boolean","data":"object or array","meta":"source, fetched_at, has_more, next_cursor, checkpoint; only when applicable","error":"code, message, operation_id?, next_action"},
+            "constraints":{"text_input":"messages.send: text, text-file, stdin 三选一","incremental":"messages.changes: since, cursor 二选一","limit":"1..100, 默认20","batch":"list: shop 或 all-shops 二选一；refresh 仅首页；批量只读不含批量发送或报价变更"},
+            "output":{"contract_version":2,"ok":"boolean","data":"object or array","meta":"optional: fetched_at, has_more=true, next_cursor, checkpoint (messages only), shops (batch ID/name map), checked_shops, refreshed_at, partial=true, errors; absent has_more/truncation flags mean false","error":"code, message, operation_id?, next_action"},
             "exit_codes":{"0":"调用成功，业务状态需检查 data.state","2":"参数错误","3":"对象不存在","4":"前置条件不满足","5":"冲突","6":"明确失败","7":"写结果未知","8":"工作区或调用入口不可用"}})
     } else {
         json!(
@@ -154,7 +154,10 @@ fn parse(args: &[String]) -> Result<Input, ToolError> {
         {
             return Err(ToolError::usage(format!("未知参数 --{flag}")));
         }
-        let value = if matches!(flag, "unread" | "stdin") {
+        let value = if matches!(
+            flag,
+            "unread" | "stdin" | "has-products" | "all-shops" | "incoming" | "refresh"
+        ) {
             "true".to_owned()
         } else {
             i += 1;
@@ -170,6 +173,30 @@ fn parse(args: &[String]) -> Result<Input, ToolError> {
     for required in names(c.required) {
         if !flags.contains_key(required) {
             return Err(ToolError::usage(format!("缺少 --{required}")));
+        }
+    }
+    if matches!(
+        command.as_str(),
+        "chats.list" | "messages.list" | "offers.list"
+    ) {
+        if flags.contains_key("shop") == flags.contains_key("all-shops") {
+            return Err(ToolError::usage(
+                "shop 与 all-shops 必须提供一个且不能同时提供",
+            ));
+        }
+        if flags.contains_key("all-shops") && flags.contains_key("chat") {
+            return Err(ToolError::usage("all-shops 不能同时指定 chat"));
+        }
+        if command == "messages.list"
+            && !flags.contains_key("all-shops")
+            && !flags.contains_key("chat")
+        {
+            return Err(ToolError::usage("单店铺 messages list 需要 chat"));
+        }
+        if flags.contains_key("refresh") && flags.contains_key("cursor") {
+            return Err(ToolError::usage(
+                "refresh 仅用于首页，不能与 cursor 同时提供",
+            ));
         }
     }
     if command == "messages.changes"
@@ -293,21 +320,29 @@ async fn run(args: Vec<String>) -> Result<Value, ToolError> {
         })
         .transpose()?
         .unwrap_or(20);
-    agent::query(
-        &paths,
-        command,
-        get("shop"),
-        get("chat"),
-        get("message"),
-        &ListOptions {
-            limit,
-            cursor: get("cursor").map(str::to_owned),
-            since: get("since").map(str::to_owned),
-            unread: get("unread").is_some(),
-            status: get("status").map(str::to_owned),
-            select: get("select").map(str::to_owned),
-        },
-    )
+    let options = ListOptions {
+        limit,
+        cursor: get("cursor").map(str::to_owned),
+        since: get("since").map(str::to_owned),
+        unread: get("unread").is_some(),
+        has_products: get("has-products").is_some(),
+        all_shops: get("all-shops").is_some(),
+        incoming: get("incoming").is_some(),
+        status: get("status").map(str::to_owned),
+        select: get("select").map(str::to_owned),
+    };
+    if get("refresh").is_some() {
+        agent::query_refreshed(&paths, command, get("shop"), get("chat"), &options).await
+    } else {
+        agent::query(
+            &paths,
+            command,
+            get("shop"),
+            get("chat"),
+            get("message"),
+            &options,
+        )
+    }
 }
 #[tokio::main]
 async fn main() {
@@ -334,6 +369,17 @@ mod tests {
             ],
             vec!["messages", "changes", "--shop", "x", "--chat", "y"],
             vec!["shops", "list", "--unknown"],
+            vec!["offers", "list"],
+            vec!["offers", "list", "--shop", "x", "--all-shops"],
+            vec!["messages", "list", "--all-shops", "--chat", "y"],
+            vec![
+                "offers",
+                "list",
+                "--all-shops",
+                "--refresh",
+                "--cursor",
+                "c_old",
+            ],
         ] {
             let e = run(args.into_iter().map(str::to_owned).collect())
                 .await
