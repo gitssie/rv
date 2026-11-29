@@ -282,6 +282,7 @@ pub fn update_metadata_in_place(
         }
         let mut per_photo = info.clone();
         if let Some(rule) = &mut per_photo.time_adjustment {
+            rule.timezone = info.timezone;
             rule.fallback += chrono::Duration::seconds(fallback_seconds);
         }
         rv_photo::phone_metadata::update_in_place(source, &per_photo)
@@ -318,6 +319,7 @@ mod tests {
             longitude: 2.,
             altitude: 3.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: Some(rule),
         };
         let progress = std::cell::RefCell::new(Vec::new());
@@ -358,6 +360,34 @@ mod tests {
         );
     }
     #[test]
+    fn batch_uses_phone_location_timezone_instead_of_computer_offset() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.png");
+        image::RgbImage::new(8, 6).save(&path).unwrap();
+        let info = rv_photo::phone_metadata::PhoneMetadata {
+            latitude: 1.,
+            longitude: 2.,
+            altitude: 3.,
+            software: "18.7".into(),
+            timezone: rv_photo::photo_time::PhotoTimezone::from_name("Europe/Paris"),
+            time_adjustment: Some(rv_photo::photo_time::TimeAdjustment {
+                fallback: chrono::DateTime::parse_from_rfc3339("2026-01-01T02:13:14+08:00").unwrap(),
+                ..rv_photo::photo_time::TimeAdjustment::default()
+            }),
+        };
+        update_metadata_in_place(&[path.clone()], &info, &AtomicBool::new(false), |_| {}).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(
+            bytes
+                .windows(19)
+                .filter(|v| *v == b"2025:12:31 03:13:14")
+                .count(),
+            3
+        );
+        assert_eq!(bytes.windows(6).filter(|v| *v == b"+01:00").count(), 3);
+    }
+
+    #[test]
     fn failed_photo_does_not_advance_completed_progress() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("invalid.png");
@@ -367,6 +397,7 @@ mod tests {
             longitude: 2.,
             altitude: 3.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: Some(rv_photo::photo_time::TimeAdjustment::default()),
         };
         let progress = std::cell::RefCell::new(Vec::new());

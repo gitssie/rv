@@ -1,6 +1,61 @@
 //! One calendar rule applied independently to existing capture timestamps.
 use crate::{Result, invalid};
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{NaiveDate, NaiveDateTime, Offset, TimeZone};
+
+#[derive(Clone, Copy, Debug)]
+pub enum PhotoTimezone {
+    Named(chrono_tz::Tz),
+    Fixed(chrono::FixedOffset),
+}
+impl PhotoTimezone {
+    pub fn from_name(name: &str) -> Option<Self> {
+        name.parse().ok().map(Self::Named)
+    }
+    pub fn from_seconds(seconds: i32) -> Option<Self> {
+        chrono::FixedOffset::east_opt(seconds).map(Self::Fixed)
+    }
+    fn at_utc(self, utc: NaiveDateTime) -> chrono::DateTime<chrono::FixedOffset> {
+        match self {
+            Self::Named(tz) => tz.from_utc_datetime(&utc).fixed_offset(),
+            Self::Fixed(tz) => tz.from_utc_datetime(&utc),
+        }
+    }
+    fn at_local(self, local: NaiveDateTime) -> Result<chrono::DateTime<chrono::FixedOffset>> {
+        match self {
+            Self::Fixed(tz) => Ok(tz.from_local_datetime(&local).single().unwrap()),
+            Self::Named(tz) => {
+                if let Some(value) = tz.from_local_datetime(&local).earliest() {
+                    return Ok(value.fixed_offset());
+                }
+                // A spring-forward gap: advance by its offset change, preserving minutes/seconds.
+                for minutes in 1..=180 {
+                    let before = local.checked_sub_signed(chrono::Duration::minutes(minutes));
+                    let after = local.checked_add_signed(chrono::Duration::minutes(minutes));
+                    if let Some((before, after)) = before
+                        .and_then(|v| tz.from_local_datetime(&v).latest())
+                        .zip(after.and_then(|v| tz.from_local_datetime(&v).earliest()))
+                    {
+                        let gap = after.offset().fix().local_minus_utc()
+                            - before.offset().fix().local_minus_utc();
+                        if let Some(value) = local
+                            .checked_add_signed(chrono::Duration::seconds(i64::from(gap)))
+                            .and_then(|v| tz.from_local_datetime(&v).earliest())
+                        {
+                            return Ok(value.fixed_offset());
+                        }
+                    }
+                }
+                // Unusual historical transitions: UTC interpretation is deterministic and usable.
+                Ok(tz.from_utc_datetime(&local).fixed_offset())
+            }
+        }
+    }
+}
+pub(crate) fn parse_offset(value: &str) -> Option<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(&format!("2000-01-01T00:00:00{value}"))
+        .ok()
+        .map(|v| *v.offset())
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum DateAdjustment {
@@ -12,6 +67,7 @@ pub struct TimeAdjustment {
     pub date: DateAdjustment,
     pub hours: i32,
     pub fallback: chrono::DateTime<chrono::FixedOffset>,
+    pub timezone: Option<PhotoTimezone>,
 }
 impl Default for TimeAdjustment {
     fn default() -> Self {
@@ -19,6 +75,7 @@ impl Default for TimeAdjustment {
             date: DateAdjustment::RelativeDays(-1),
             hours: 8,
             fallback: chrono::Local::now().fixed_offset(),
+            timezone: None,
         }
     }
 }
@@ -40,28 +97,55 @@ impl TimeAdjustment {
         }
         Ok(result)
     }
+    pub(crate) fn capture(
+        &self,
+        original: Option<NaiveDateTime>,
+        offset: Option<chrono::FixedOffset>,
+    ) -> Result<chrono::DateTime<chrono::FixedOffset>> {
+        match (self.timezone, original) {
+            (Some(zone), Some(original)) => match offset {
+                Some(offset) => {
+                    let utc = offset
+                        .from_local_datetime(&original)
+                        .single()
+                        .unwrap()
+                        .naive_utc();
+                    Ok(zone.at_utc(self.apply(utc)?))
+                }
+                None => zone.at_local(self.apply(original)?),
+            },
+            (Some(zone), None) => Ok(zone.at_utc(self.apply(self.fallback.naive_utc())?)),
+            (None, original) => {
+                let offset = if original.is_some() { offset } else { None }
+                    .unwrap_or_else(|| chrono::FixedOffset::east_opt(0).unwrap());
+                Ok(offset
+                    .from_local_datetime(
+                        &self.apply(original.unwrap_or_else(|| self.fallback.naive_utc()))?,
+                    )
+                    .single()
+                    .unwrap())
+            }
+        }
+    }
+    #[cfg(test)]
     pub(crate) fn exif(&self, stamp: &str) -> Result<String> {
-        let original = NaiveDateTime::parse_from_str(stamp, "%Y:%m:%d %H:%M:%S")
-            .unwrap_or_else(|_| self.fallback.naive_utc());
         Ok(self
-            .apply(original)?
+            .capture(
+                NaiveDateTime::parse_from_str(stamp, "%Y:%m:%d %H:%M:%S").ok(),
+                None,
+            )?
             .format("%Y:%m:%d %H:%M:%S")
             .to_string())
     }
     fn xml_fallback(&self) -> Result<String> {
-        Ok(format!(
-            "{}Z",
-            self.apply(self.fallback.naive_utc())?
-                .format("%Y-%m-%dT%H:%M:%S")
-        ))
+        let stamp = self.capture(None, None)?;
+        Ok(stamp.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
     }
     pub(crate) fn xml(&self, stamp: &str) -> Result<String> {
-        // Keep fraction and UTC offset exactly as stored; this is a wall-clock edit.
         if stamp.len() < 19 || !stamp.is_ascii() {
             return self.xml_fallback();
         }
-        let separator = stamp.as_bytes()[10];
-        let format = match separator {
+        let format = match stamp.as_bytes()[10] {
             b'T' => "%Y-%m-%dT%H:%M:%S",
             b' ' => "%Y-%m-%d %H:%M:%S",
             _ => return self.xml_fallback(),
@@ -71,19 +155,36 @@ impl TimeAdjustment {
         };
         let suffix = &stamp[19..];
         let valid = regex::Regex::new(r"^(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})?$").unwrap();
-        let has_zone = suffix.ends_with('Z') || suffix.contains('+') || suffix.contains('-');
-        let zoned = format!("{}T{}{}", &stamp[..10], &stamp[11..19], suffix);
-        if has_zone && chrono::DateTime::parse_from_rfc3339(&zoned).is_err() {
-            return self.xml_fallback();
-        }
         if !valid.is_match(suffix) {
             return self.xml_fallback();
         }
-        Ok(format!(
-            "{}{}",
-            self.apply(original)?.format(format),
-            suffix
-        ))
+        let has_zone = suffix.ends_with('Z') || suffix.contains('+') || suffix.contains('-');
+        let zoned = format!("{}T{}{}", &stamp[..10], &stamp[11..19], suffix);
+        let offset = if has_zone {
+            match chrono::DateTime::parse_from_rfc3339(&zoned) {
+                Ok(v) => Some(*v.offset()),
+                Err(_) => return self.xml_fallback(),
+            }
+        } else {
+            None
+        };
+        let adjusted = self.capture(Some(original), offset)?;
+        let ending = if self.timezone.is_some() {
+            let fraction = suffix.split(['Z', '+', '-']).next().unwrap_or("");
+            format!("{fraction}{}", adjusted.format("%:z"))
+        } else {
+            suffix.to_string()
+        };
+        Ok(format!("{}{ending}", adjusted.format(format)))
+    }
+    fn xml_gps(&self, stamp: &str) -> Result<String> {
+        let mut utc = *self;
+        utc.timezone = PhotoTimezone::from_seconds(0);
+        let value = utc.xml(stamp)?;
+        Ok(value
+            .strip_suffix("+00:00")
+            .map(|head| format!("{head}Z"))
+            .unwrap_or(value))
     }
 }
 
@@ -103,7 +204,7 @@ pub(crate) fn adjust_xmp(bytes: &[u8], rule: &TimeAdjustment) -> Result<Vec<u8>>
             }
             "http://ns.adobe.com/exif/1.0/" => matches!(
                 local,
-                "DateTimeOriginal" | "DateTimeDigitized" | "GPSDateTime"
+                "DateTimeOriginal" | "DateTimeDigitized" | "GPSDateTime" | "GPSTimeStamp"
             ),
             "http://ns.adobe.com/tiff/1.0/" => local == "DateTime",
             "http://ns.adobe.com/photoshop/1.0/" => local == "DateCreated",
@@ -139,22 +240,45 @@ pub(crate) fn adjust_xmp(bytes: &[u8], rule: &TimeAdjustment) -> Result<Vec<u8>>
                             let value = quick_xml::escape::unescape(raw)
                                 .map(|v| v.into_owned())
                                 .unwrap_or_default();
-                            patches.push((start, start + raw.len(), rule.xml(value.trim())?));
+                            patches.push((
+                                start,
+                                start + raw.len(),
+                                if matches!(local.as_ref(), "GPSDateTime" | "GPSTimeStamp") {
+                                    rule.xml_gps(value.trim())?
+                                } else {
+                                    rule.xml(value.trim())?
+                                },
+                            ));
                         }
                     }
                 }
                 if matches!(event, Event::Start(_)) {
-                    stack.push((target, after));
+                    stack.push((
+                        target,
+                        matches!(local.as_ref(), "GPSDateTime" | "GPSTimeStamp"),
+                        after,
+                    ));
                 } else if target {
                     let name = element.name().as_ref().to_string();
                     let tag = &xml[before..after];
                     if let Some(head) = tag.strip_suffix("/>") {
-                        patches.push((before, after, format!("{head}>{}</{name}>", rule.xml("")?)));
+                        patches.push((
+                            before,
+                            after,
+                            format!(
+                                "{head}>{}</{name}>",
+                                if matches!(local.as_ref(), "GPSDateTime" | "GPSTimeStamp") {
+                                    rule.xml_gps("")?
+                                } else {
+                                    rule.xml("")?
+                                }
+                            ),
+                        ));
                     }
                 }
             }
             Event::End(_) => {
-                if let Some((true, start)) = stack.pop() {
+                if let Some((true, gps, start)) = stack.pop() {
                     let raw = &xml[start..before];
                     let trimmed = raw.trim();
                     let value = if let Some(cdata) = trimmed
@@ -172,7 +296,15 @@ pub(crate) fn adjust_xmp(bytes: &[u8], rule: &TimeAdjustment) -> Result<Vec<u8>>
                         )
                     };
                     if let Some(value) = value {
-                        patches.push((start, before, rule.xml(value.trim())?));
+                        patches.push((
+                            start,
+                            before,
+                            if gps {
+                                rule.xml_gps(value.trim())?
+                            } else {
+                                rule.xml(value.trim())?
+                            },
+                        ));
                     }
                 }
             }
@@ -290,9 +422,21 @@ pub(crate) fn adjust_photoshop(data: &[u8], rule: &TimeAdjustment) -> Result<Vec
                 }
                 Some((date.and_time(time), t[6..].to_string()))
             });
-            let (original, zone) =
-                parsed.unwrap_or_else(|| (rule.fallback.naive_utc(), "+0000".into()));
-            let adjusted = rule.apply(original).ok()?;
+            let (original, zone) = match parsed {
+                Some((time, zone)) => (Some(time), zone),
+                None => (None, "+0000".into()),
+            };
+            let offset = if zone.len() == 5 {
+                parse_offset(&format!("{}:{}", &zone[..3], &zone[3..]))
+            } else {
+                None
+            };
+            let adjusted = rule.capture(original, offset).ok()?;
+            let zone = if rule.timezone.is_some() {
+                adjusted.format("%z").to_string()
+            } else {
+                zone
+            };
             let date = adjusted.format("%Y%m%d").to_string().into_bytes();
             let time = format!("{}{zone}", adjusted.format("%H%M%S")).into_bytes();
             for (tag, value) in [(date_tag, date), (time_tag, time)] {
@@ -459,5 +603,68 @@ mod malformed_iptc_tests {
         let out = adjust_photoshop(&data, &rule).unwrap();
         assert!(out.windows(8).any(|v| v == b"20251231"));
         assert!(out.windows(11).any(|v| v == b"021314+0000"));
+    }
+}
+
+#[cfg(test)]
+mod destination_timezone_tests {
+    use super::*;
+    #[test]
+    fn fallback_converts_computer_utc_then_uses_offsets_at_photo_date() {
+        for (fallback, expected) in [
+            ("2024-01-15T18:12:34Z", "2024-01-15T03:12:34+01:00"),
+            ("2024-07-15T18:12:34Z", "2024-07-15T04:12:34+02:00"),
+        ] {
+            let rule = TimeAdjustment {
+                fallback: chrono::DateTime::parse_from_rfc3339(fallback).unwrap(),
+                timezone: PhotoTimezone::from_name("Europe/Paris"),
+                ..TimeAdjustment::default()
+            };
+            assert_eq!(rule.xml("").unwrap(), expected);
+            assert!(rule.xml_gps("").unwrap().ends_with("02:12:34Z"));
+        }
+    }
+    #[test]
+    fn known_source_offset_is_converted_with_time_and_fraction_preserved() {
+        let rule = TimeAdjustment {
+            timezone: PhotoTimezone::from_name("Europe/Paris"),
+            ..TimeAdjustment::default()
+        };
+        assert_eq!(
+            rule.xml("2024-07-15T12:23:34.123+08:00").unwrap(),
+            "2024-07-14T14:23:34.123+02:00"
+        );
+        assert_eq!(
+            rule.xml_gps("2024-07-15T04:23:34.123Z").unwrap(),
+            "2024-07-14T12:23:34.123Z"
+        );
+        let xmp=br#"<r xmlns:e="http://ns.adobe.com/exif/1.0/" e:GPSTimeStamp="2024-07-15T04:23:34Z"/>"#;
+        let result = String::from_utf8(adjust_xmp(xmp, &rule).unwrap()).unwrap();
+        assert!(result.contains("2024-07-14T12:23:34Z"));
+        let adjusted = rule
+            .capture(
+                Some(
+                    NaiveDateTime::parse_from_str("2024:07:15 12:23:34", "%Y:%m:%d %H:%M:%S")
+                        .unwrap(),
+                ),
+                None,
+            )
+            .unwrap();
+        assert_eq!(adjusted.to_rfc3339(), "2024-07-14T20:23:34+02:00");
+    }
+    #[test]
+    fn dst_gap_and_fold_do_not_abort_and_keep_minutes_seconds() {
+        let rule = TimeAdjustment {
+            timezone: PhotoTimezone::from_name("Europe/Paris"),
+            ..TimeAdjustment::default()
+        };
+        assert_eq!(
+            rule.xml("2024-03-31T18:30:05").unwrap(),
+            "2024-03-31T03:30:05+02:00"
+        );
+        assert_eq!(
+            rule.xml("2024-10-27T18:30:05").unwrap(),
+            "2024-10-27T02:30:05+02:00"
+        );
     }
 }

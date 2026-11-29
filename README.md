@@ -148,11 +148,13 @@ to a temporary remote file and transfers it through TightVNC. PhotoKit access
 requires the TrollVNC RootHide package and a real iOS device.
 Local **Upload to Photos**, drop, and paste enqueue original images directly.
 The **更新照片信息** action updates selected local JPEG/PNG originals in place:
-GPS from the phone’s IP location, terrain altitude from Open-Meteo, and Software
+GPS and destination timezone from the phone’s IP location, terrain altitude from Open-Meteo, and Software
 from the current App’s stored iOS fingerprint. It creates no permanent copies and
 does not upload. The dialog also applies a shared date/hour rule (default: original date −1 day,
 then +8 hours), without user-configurable time controls. Missing timestamps use
-batch-start computer time converted to UTC before adjustment, then advance by
+batch-start computer time converted to UTC before adjustment, then converted to
+the location timezone with date-specific DST. All three EXIF offset tags match
+the adjusted local time; GPS timestamps remain UTC. Fallback times advance by
 a cumulative random 20–60 seconds between photos. The compact dialog uses the
 standard component progress bar. Other capture
 metadata and compressed pixels are preserved.

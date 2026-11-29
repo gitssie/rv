@@ -1,4 +1,4 @@
-//! Update only Software and GPS, keeping existing TIFF payloads at their offsets.
+//! Update metadata while keeping existing TIFF payloads at their byte offsets.
 use crate::{Result, invalid};
 use std::{collections::BTreeMap, io::Write, path::Path};
 
@@ -8,6 +8,7 @@ pub struct PhoneMetadata {
     pub longitude: f64,
     pub altitude: f64,
     pub software: String,
+    pub timezone: Option<crate::photo_time::PhotoTimezone>,
     pub time_adjustment: Option<crate::photo_time::TimeAdjustment>,
 }
 impl PhoneMetadata {
@@ -173,7 +174,7 @@ pub(crate) fn enrich_tiff(bytes: &[u8], info: &PhoneMetadata) -> Result<Vec<u8>>
     };
     let mut time_values = Vec::new();
     let mut gps_time = None;
-    let mut fallback_offsets = Vec::new();
+    let mut time_offsets = Vec::new();
     if let Some(rule) = &info.time_adjustment {
         for (group, entries, tags) in [
             (0, &root, vec![306]),
@@ -188,17 +189,25 @@ pub(crate) fn enrich_tiff(bytes: &[u8], info: &PhoneMetadata) -> Result<Vec<u8>>
                     .get(&tag)
                     .and_then(|entry| ascii(entry).ok())
                     .unwrap_or_default();
-                if chrono::NaiveDateTime::parse_from_str(&original, "%Y:%m:%d %H:%M:%S").is_err() {
-                    if let Some(offset) = match (group, tag) {
-                        (0, 306) => Some(36880),
-                        (1, 36867) => Some(36881),
-                        (1, 36868) => Some(36882),
-                        _ => None,
-                    } {
-                        fallback_offsets.push(offset);
-                    }
+                let offset_tag = match (group, tag) {
+                    (0, 306) => Some(36880),
+                    (1, 36867) => Some(36881),
+                    (1, 36868) => Some(36882),
+                    _ => None,
+                };
+                let source_offset = offset_tag
+                    .or_else(|| (group == 2).then_some(36880))
+                    .and_then(|tag| exif.get(&tag))
+                    .and_then(|e| ascii(e).ok())
+                    .and_then(|v| crate::photo_time::parse_offset(&v));
+                let adjusted = rule.capture(
+                    chrono::NaiveDateTime::parse_from_str(&original, "%Y:%m:%d %H:%M:%S").ok(),
+                    source_offset,
+                )?;
+                if let Some(tag) = offset_tag {
+                    time_offsets.push((tag, adjusted.format("%:z").to_string()));
                 }
-                time_values.push((group, tag, rule.exif(&original)?));
+                time_values.push((group, tag, adjusted.format("%Y:%m:%d %H:%M:%S").to_string()));
             }
         }
         let original_gps = (|| -> Option<(chrono::NaiveDateTime, Vec<u8>)> {
@@ -342,8 +351,10 @@ pub(crate) fn enrich_tiff(bytes: &[u8], info: &PhoneMetadata) -> Result<Vec<u8>>
                 }
             }
         }
-        for tag in fallback_offsets {
-            exif.insert(tag, field(&mut out, tag, 2, 7, b"+00:00\0".to_vec()));
+        for (tag, offset) in time_offsets {
+            let mut data = offset.into_bytes();
+            data.push(0);
+            exif.insert(tag, field(&mut out, tag, 2, data.len() as u32, data));
         }
         if let Some((date, time)) = gps_time {
             let mut date = date.into_bytes();
@@ -389,6 +400,7 @@ mod tests {
             longitude: 2.,
             altitude: 120.,
             software: "18.7.8".into(),
+            timezone: None,
             time_adjustment: None,
         };
         update_in_place(&path, &info).unwrap();
@@ -407,6 +419,7 @@ mod tests {
             longitude: -2.,
             altitude: 3.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: None,
         };
         let updated = enrich_tiff(bytes, &info).unwrap();

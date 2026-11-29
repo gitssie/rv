@@ -706,6 +706,61 @@ fn adjust_container_times(
 mod tests {
     use super::*;
     #[test]
+    fn location_timezone_writes_all_three_offsets_and_keeps_gps_utc() {
+        for (date, expected, offset) in [
+            ("2024:01:15", "2024:01:14 21:12:34", "+01:00"),
+            ("2024:07:15", "2024:07:14 22:12:34", "+02:00"),
+        ] {
+            let timezone = crate::photo_time::PhotoTimezone::from_name("Europe/Paris");
+            let mut t = Tiff::default();
+            t.root.insert(306, text(&format!("{date} 20:12:34")));
+            for tag in [36867, 36868] {
+                t.exif.insert(tag, text(&format!("{date} 20:12:34")));
+            }
+            for tag in [36880, 36881, 36882] {
+                t.exif.insert(tag, text("+08:00"));
+            }
+            t.gps.insert(29, text(date));
+            t.gps.insert(
+                7,
+                Field {
+                    kind: 5,
+                    count: 3,
+                    data: [
+                        rational(12, 1).data,
+                        rational(12, 1).data,
+                        rational(34, 1).data,
+                    ]
+                    .concat(),
+                },
+            );
+            let info = crate::phone_metadata::PhoneMetadata {
+                latitude: 48.,
+                longitude: 2.,
+                altitude: 20.,
+                software: "18.7".into(),
+                timezone,
+                time_adjustment: Some(crate::photo_time::TimeAdjustment {
+                    timezone,
+                    ..crate::photo_time::TimeAdjustment::default()
+                }),
+            };
+            let parsed = Tiff::read(
+                &crate::phone_metadata::enrich_tiff(&t.encode(), &info).unwrap(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(parsed.root[&306].data, format!("{expected}\0").as_bytes());
+            for tag in [36867, 36868] {
+                assert_eq!(parsed.exif[&tag].data, format!("{expected}\0").as_bytes());
+            }
+            for tag in [36880, 36881, 36882] {
+                assert_eq!(parsed.exif[&tag].data, format!("{offset}\0").as_bytes());
+            }
+            assert_eq!(&parsed.gps[&7].data[..8], rational(20, 1).data);
+        }
+    }
+    #[test]
     fn png_compressed_xmp_and_modification_time_follow_rule_without_pixel_changes() {
         use std::io::{Read, Write};
         let dir = tempfile::tempdir().unwrap();
@@ -738,6 +793,7 @@ mod tests {
             longitude: 2.,
             altitude: 3.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: Some(crate::photo_time::TimeAdjustment::default()),
         };
         let output = enrich(&original, &info).unwrap();
@@ -780,6 +836,7 @@ mod tests {
             longitude: 2.,
             altitude: 100.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: Some(rule),
         };
         let mut t = Tiff::default();
@@ -846,6 +903,7 @@ mod tests {
             longitude: 2.,
             altitude: 3.,
             software: "18.7".into(),
+            timezone: None,
             time_adjustment: Some(crate::photo_time::TimeAdjustment::default()),
         };
         let parsed = Tiff::read(
@@ -886,6 +944,7 @@ mod tests {
             longitude: 151.2,
             altitude: -12.34,
             software: "18.7.8".into(),
+            timezone: None,
             time_adjustment: None,
         };
         let updated = crate::phone_metadata::enrich_tiff(&old, &info).unwrap();

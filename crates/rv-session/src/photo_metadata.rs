@@ -20,6 +20,29 @@ fn location(reply: &Value) -> Result<(f64, f64), String> {
     };
     Ok((number("latitude", 90.)?, number("longitude", 180.)?))
 }
+fn timezone(reply: &Value) -> Option<rv_photo::photo_time::PhotoTimezone> {
+    use rv_photo::photo_time::PhotoTimezone;
+    let zone = &reply["timezone"];
+    zone["id"]
+        .as_str()
+        .and_then(PhotoTimezone::from_name)
+        .or_else(|| {
+            zone["offset"]
+                .as_i64()
+                .and_then(|s| i32::try_from(s).ok())
+                .filter(|s| s % 60 == 0)
+                .and_then(PhotoTimezone::from_seconds)
+        })
+        .or_else(|| {
+            zone["utc"]
+                .as_str()
+                .and_then(|value| {
+                    chrono::DateTime::parse_from_rfc3339(&format!("2000-01-01T00:00:00{value}"))
+                        .ok()
+                })
+                .and_then(|value| PhotoTimezone::from_seconds(value.offset().local_minus_utc()))
+        })
+}
 fn software(reply: &Value, bundle: &str) -> Result<String, String> {
     if reply["bundle_id"] != bundle
         || reply["source"] != "stored_settings"
@@ -59,6 +82,7 @@ pub async fn read(client: &PhoneHttpClient, bundle: &str) -> Result<PhoneMetadat
             .await
             .map_err(|_| "手机 IP 定位查询失败")?;
         let (latitude, longitude) = location(&reply)?;
+        let timezone = timezone(&reply);
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
@@ -88,6 +112,7 @@ pub async fn read(client: &PhoneHttpClient, bundle: &str) -> Result<PhoneMetadat
             longitude,
             altitude,
             software,
+            timezone,
             time_adjustment: None,
         })
     })
@@ -107,6 +132,28 @@ fn elevation(reply: &Value) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn location_timezone_prefers_iana_for_date_specific_dst_and_accepts_fixed_fallbacks() {
+        use rv_photo::photo_time::PhotoTimezone;
+        assert!(matches!(
+            timezone(&json!({"timezone":{"id":"Europe/Paris","offset":7200}})),
+            Some(PhotoTimezone::Named(_))
+        ));
+        assert!(
+            matches!(timezone(&json!({"timezone":{"id":"invalid","offset":20700}})),Some(PhotoTimezone::Fixed(v)) if v.local_minus_utc()==20700)
+        );
+        assert!(
+            matches!(timezone(&json!({"timezone":{"utc":"-03:30"}})),Some(PhotoTimezone::Fixed(v)) if v.local_minus_utc()==-12600)
+        );
+        for value in [
+            json!({}),
+            json!({"timezone":{"offset":true}}),
+            json!({"timezone":{"offset":999999}}),
+            json!({"timezone":{"utc":"+99:99"}}),
+        ] {
+            assert!(timezone(&value).is_none());
+        }
+    }
     #[test]
     fn rejects_invalid_coordinates_and_nodata() {
         assert!(location(&json!({"success":true,"latitude":true,"longitude":1})).is_err());
