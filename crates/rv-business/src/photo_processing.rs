@@ -267,10 +267,31 @@ fn discard_id(paths: &StorePaths, id: &str) -> Result<(), String> {
 }
 
 /// Edits local originals only. Completed files remain updated if a later file fails.
-pub fn update_metadata_in_place(sources: &[PathBuf], info: &rv_photo::phone_metadata::PhoneMetadata, cancel: &AtomicBool) -> Result<usize,String> {
-    for (done,source) in sources.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {return Err(format!("已停止，已更新 {done} 张；已完成的修改不会撤销"));}
-        rv_photo::phone_metadata::update_in_place(source,info).map_err(|e| format!("已更新 {done} 张；{}：{e}",source.display()))?;
+pub fn update_metadata_in_place(
+    sources: &[PathBuf],
+    info: &rv_photo::phone_metadata::PhoneMetadata,
+    cancel: &AtomicBool,
+    progress: impl Fn(usize),
+) -> Result<usize, String> {
+    // Freeze one batch clock; only fallback timestamps advance, never real capture times.
+    let mut fallback_seconds = 0i64;
+    progress(0);
+    for (done, source) in sources.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(format!("已停止，已更新 {done} 张"));
+        }
+        let mut per_photo = info.clone();
+        if let Some(rule) = &mut per_photo.time_adjustment {
+            rule.fallback += chrono::Duration::seconds(fallback_seconds);
+        }
+        rv_photo::phone_metadata::update_in_place(source, &per_photo)
+            .map_err(|e| format!("已更新 {done} 张；{}：{e}", source.display()))?;
+        progress(done + 1);
+        // Match the established capture interval: a fresh 20–60 seconds between photos.
+        if done + 1 < sources.len() {
+            let random = uuid::Uuid::new_v4();
+            fallback_seconds += 20 + (random.as_u128() % 41) as i64;
+        }
     }
     Ok(sources.len())
 }
@@ -278,6 +299,87 @@ pub fn update_metadata_in_place(sources: &[PathBuf], info: &rv_photo::phone_meta
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fallback_batch_times_increase_and_progress_tracks_committed_originals() {
+        let directory = tempfile::tempdir().unwrap();
+        let sources = (0..4)
+            .map(|i| {
+                let path = directory.path().join(format!("photo-{i}.png"));
+                image::RgbImage::new(8, 6).save(&path).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let rule = rv_photo::photo_time::TimeAdjustment {
+            fallback: chrono::DateTime::parse_from_rfc3339("2026-01-01T02:13:14+08:00").unwrap(),
+            ..rv_photo::photo_time::TimeAdjustment::default()
+        };
+        let info = rv_photo::phone_metadata::PhoneMetadata {
+            latitude: 1.,
+            longitude: 2.,
+            altitude: 3.,
+            software: "18.7".into(),
+            time_adjustment: Some(rule),
+        };
+        let progress = std::cell::RefCell::new(Vec::new());
+        assert_eq!(
+            update_metadata_in_place(&sources, &info, &AtomicBool::new(false), |done| progress
+                .borrow_mut()
+                .push(done))
+            .unwrap(),
+            4
+        );
+        assert_eq!(*progress.borrow(), vec![0, 1, 2, 3, 4]);
+        let stamps = sources
+            .iter()
+            .map(|path| {
+                let data = std::fs::read(path).unwrap();
+                let timestamps = data
+                    .windows(19)
+                    .filter_map(|value| std::str::from_utf8(value).ok())
+                    .filter_map(|value| {
+                        chrono::NaiveDateTime::parse_from_str(value, "%Y:%m:%d %H:%M:%S").ok()
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(
+                    timestamps.len(),
+                    1,
+                    "all fallback EXIF timestamps in one photo must agree"
+                );
+                *timestamps.first().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(stamps[0].to_string(), "2025-12-31 02:13:14");
+        for pair in stamps.windows(2) {
+            assert!((20..=60).contains(&(pair[1] - pair[0]).num_seconds()));
+        }
+        assert_eq!(
+            std::fs::read_dir(directory.path()).unwrap().count(),
+            sources.len()
+        );
+    }
+    #[test]
+    fn failed_photo_does_not_advance_completed_progress() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid.png");
+        std::fs::write(&path, b"invalid image").unwrap();
+        let info = rv_photo::phone_metadata::PhoneMetadata {
+            latitude: 1.,
+            longitude: 2.,
+            altitude: 3.,
+            software: "18.7".into(),
+            time_adjustment: Some(rv_photo::photo_time::TimeAdjustment::default()),
+        };
+        let progress = std::cell::RefCell::new(Vec::new());
+        assert!(
+            update_metadata_in_place(&[path.clone()], &info, &AtomicBool::new(false), |done| {
+                progress.borrow_mut().push(done)
+            })
+            .is_err()
+        );
+        assert_eq!(*progress.borrow(), vec![0]);
+        assert_eq!(std::fs::read(path).unwrap(), b"invalid image");
+    }
+
     fn identity() -> Result<Identity, String> {
         Ok(Identity {
             idfv: "test-environment".into(),

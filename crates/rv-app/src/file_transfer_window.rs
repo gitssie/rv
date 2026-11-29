@@ -3322,12 +3322,12 @@ impl FileTransferView {
                     .on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
                     .into_any_element()
             })
-            .child(Button::new("update-photo-metadata")
-                .ghost().label("更新照片信息")
+            .child(crate::ui::icon_button("update-photo-metadata", crate::assets::FunctionIcon::Edit, "更新照片信息")
+                .tooltip("更新照片信息")
                 .disabled(!selected_local.iter().any(|p| Self::can_update_photo_metadata(p)) || transfer_busy || self.photo_batch.is_some())
-                .on_click(cx.listener(|this,_,window,cx| {
+                .on_click(cx.listener(|this,_,_,cx| {
                     let paths=if this.local_selected_paths.is_empty() {this.local_selected.clone().into_iter().collect()} else {this.local_selected_paths.clone()};
-                    this.begin_photo_batch(paths,window,cx);
+                    this.begin_photo_batch(paths,cx);
                 })))
             .child(if self.photo_mode {
                 Button::new("download-photo")

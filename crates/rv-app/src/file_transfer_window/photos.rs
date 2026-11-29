@@ -1,12 +1,10 @@
 //! In-place local metadata editing; upload remains a separate action.
 use super::*;
 use gpui_component::{
-    checkbox::Checkbox,
     dialog::{Dialog, DialogFooter},
-    form::{Field, Form},
-    radio::{Radio, RadioGroup},
+    progress::Progress,
 };
-use rv_photo::photo_time::{DateAdjustment, TimeAdjustment};
+use rv_photo::photo_time::TimeAdjustment;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
@@ -17,11 +15,8 @@ pub(super) struct PhotoBatchUi {
     cancel: Arc<AtomicBool>,
     error: Option<String>,
     completed: Option<usize>,
-    adjust_time: bool,
-    specified_date: bool,
-    days: Entity<InputState>,
-    date: Entity<InputState>,
-    hours: Entity<InputState>,
+    progress: Option<mpsc::Receiver<usize>>,
+    processed: Option<usize>,
 }
 impl PhotoBatchUi {
     pub(super) fn cancel(&self) {
@@ -62,12 +57,7 @@ impl FileTransferView {
         self.prepare_queue(jobs, cx);
     }
 
-    pub(super) fn begin_photo_batch(
-        &mut self,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn begin_photo_batch(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.photo_batch.is_some() {
             return;
         }
@@ -79,24 +69,26 @@ impl FileTransferView {
         if sources.is_empty() {
             return;
         }
-        let days = cx.new(|cx| InputState::new(window, cx).default_value("-1"));
-        let date = cx.new(|cx| InputState::new(window, cx).placeholder("YYYY-MM-DD"));
-        let hours = cx.new(|cx| InputState::new(window, cx).default_value("8"));
         self.photo_batch = Some(PhotoBatchUi {
             sources,
             work: None,
             cancel: Arc::new(AtomicBool::new(false)),
             error: None,
             completed: None,
-            adjust_time: true,
-            specified_date: false,
-            days,
-            date,
-            hours,
+            progress: None,
+            processed: None,
         });
         cx.notify();
     }
     pub(super) fn poll_photo_batch(&mut self, cx: &mut Context<Self>) {
+        if let Some(batch) = &mut self.photo_batch {
+            if let Some(rx) = &batch.progress {
+                for done in rx.try_iter() {
+                    batch.processed = Some(done);
+                    cx.notify();
+                }
+            }
+        }
         let result = self
             .photo_batch
             .as_ref()
@@ -114,6 +106,8 @@ impl FileTransferView {
                     if let Some(b) = &mut self.photo_batch {
                         b.work = None;
                         b.completed = Some(count);
+                        b.processed = Some(count);
+                        b.progress = None;
                     }
                     self.reload_local(cx);
                 }
@@ -121,6 +115,7 @@ impl FileTransferView {
                     if let Some(b) = &mut self.photo_batch {
                         b.work = None;
                         b.error = Some(error);
+                        b.progress = None;
                     }
                 }
             }
@@ -131,7 +126,7 @@ impl FileTransferView {
         let Some(batch) = &mut self.photo_batch else {
             return;
         };
-        if batch.work.is_some() || batch.completed.is_some() {
+        if batch.work.is_some() || batch.completed.is_some() || batch.error.is_some() {
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -139,59 +134,13 @@ impl FileTransferView {
             cx.notify();
             return;
         };
-        let time_adjustment = if batch.adjust_time {
-            let parsed = (|| -> Result<TimeAdjustment, String> {
-                let hours = batch
-                    .hours
-                    .read(cx)
-                    .value()
-                    .trim()
-                    .parse::<i32>()
-                    .map_err(|_| "小时偏移须为整数")?;
-                if !(-48..=48).contains(&hours) {
-                    return Err("小时偏移须在 -48 至 48 之间".into());
-                }
-                let date = if batch.specified_date {
-                    DateAdjustment::Specified(
-                        chrono::NaiveDate::parse_from_str(
-                            batch.date.read(cx).value().trim(),
-                            "%Y-%m-%d",
-                        )
-                        .map_err(|_| "指定日期格式为 YYYY-MM-DD")?,
-                    )
-                } else {
-                    let days = batch
-                        .days
-                        .read(cx)
-                        .value()
-                        .trim()
-                        .parse::<i32>()
-                        .map_err(|_| "日期偏移须为整数")?;
-                    if !(-36500..=36500).contains(&days) {
-                        return Err("日期偏移超出范围".into());
-                    }
-                    DateAdjustment::RelativeDays(days)
-                };
-                Ok(TimeAdjustment {
-                    date,
-                    hours,
-                    ..TimeAdjustment::default()
-                })
-            })();
-            match parsed {
-                Ok(rule) => Some(rule),
-                Err(error) => {
-                    batch.error = Some(error);
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        let time_adjustment = Some(TimeAdjustment::default());
         let sources = batch.sources.clone();
         let cancel = batch.cancel.clone();
         let (tx, rx) = mpsc::channel();
+        let (ptx, prx) = mpsc::channel();
+        batch.progress = Some(prx);
+        batch.processed = None;
         batch.work = Some(rx);
         batch.error = None;
         std::thread::spawn(move || {
@@ -207,7 +156,14 @@ impl FileTransferView {
                     .recv_timeout(Duration::from_secs(75))
                     .map_err(|_| "读取手机信息超时，未修改照片")??;
                 info.time_adjustment = time_adjustment;
-                rv_business::photo_processing::update_metadata_in_place(&sources, &info, &cancel)
+                rv_business::photo_processing::update_metadata_in_place(
+                    &sources,
+                    &info,
+                    &cancel,
+                    |done| {
+                        let _ = ptx.send(done);
+                    },
+                )
             })();
             let _ = tx.send(result);
         });
@@ -216,9 +172,18 @@ impl FileTransferView {
     pub(super) fn configure_photo_dialog(&self, dialog: Dialog, cx: &mut Context<Self>) -> Dialog {
         let close = cx.entity();
         let cancel = close.clone();
+        let Some(batch) = &self.photo_batch else {
+            return dialog;
+        };
+        let busy = batch.work.is_some();
+        let title = if let Some(count) = batch.completed {
+            format!("已更新 {count} 张照片")
+        } else {
+            format!("更新 {} 张照片的信息", batch.sources.len())
+        };
         let dialog = dialog
-            .title("更新照片信息")
-            .w(px(480.))
+            .title(title)
+            .w(px(320.))
             .on_close(move |_, _, cx| {
                 close.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
             })
@@ -226,52 +191,24 @@ impl FileTransferView {
                 cancel.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
                 true
             });
-        let Some(batch) = &self.photo_batch else {
-            return dialog;
-        };
-        let busy = batch.work.is_some();
-        let mut body=v_flex().gap_3()
-            .child(crate::typography::caption(format!("已选择 {} 张 JPEG/PNG 照片",batch.sources.len()),cx))
-            .child(crate::typography::label("直接更新原文件的 GPS、海拔、系统版本及下方选择的时间字段。保留其他拍摄信息及画面，不生成副本、不上传。",cx))
-            .child(crate::typography::caption("位置来自手机出口 IP；海拔为 Open-Meteo 地形估算；系统版本来自当前 App 的指纹配置。逐张写入，已完成的修改不会因停止或后续失败而撤销。",cx));
-        let time_locked = busy || batch.completed.is_some();
-        body = body.child(
-            Checkbox::new("photo-adjust-time")
-                .label("统一调整照片时间")
-                .checked(batch.adjust_time)
-                .disabled(time_locked)
-                .on_click(cx.listener(|this, value: &bool, _, cx| {
-                    if let Some(b) = &mut this.photo_batch {
-                        b.adjust_time = *value;
-                    }
-                    cx.notify();
-                })),
-        );
-        if batch.adjust_time {
-            body=body.child(Form::horizontal()
-                .child(Field::new().label("日期规则").child(RadioGroup::horizontal("photo-date-mode")
-                    .selected_index(Some(usize::from(batch.specified_date))).disabled(time_locked)
-                    .children([Radio::new("photo-date-relative").label("原日期偏移"),Radio::new("photo-date-specified").label("指定日期")])
-                    .on_click(cx.listener(|this,index:&usize,_,cx| {if let Some(b)=&mut this.photo_batch {b.specified_date=*index==1;}cx.notify();}))))
-                .child(if batch.specified_date {
-                    Field::new().label("指定日期").child(Input::new(&batch.date).disabled(time_locked))
-                } else {
-                    Field::new().label("日期偏移（天）").child(Input::new(&batch.days).disabled(time_locked))
-                })
-                .child(Field::new().label("小时偏移").child(Input::new(&batch.hours).disabled(time_locked))))
-                .child(crate::typography::caption("先调整日期，再调整小时，保留分秒并正常跨日。缺失或无效的时间使用本批开始时的电脑 UTC+0 时间补齐。",cx));
-        }
-        if let Some(count) = batch.completed {
-            body = body.child(gpui_component::alert::Alert::info(
-                "photo-metadata-done",
-                format!("已更新 {count} 张原文件"),
-            ));
-        }
+        let mut body = v_flex().gap_2();
         if busy {
-            body = body.child(crate::typography::caption(
-                "正在读取手机信息并更新照片…",
-                cx,
-            ));
+            body = body
+                .child(
+                    Progress::new("photo-metadata-progress")
+                        .loading(batch.processed.is_none())
+                        .value(
+                            batch.processed.unwrap_or(0) as f32 * 100. / batch.sources.len() as f32,
+                        )
+                        .accessibility_label("照片处理进度"),
+                )
+                .child(crate::typography::caption(
+                    match batch.processed {
+                        None => "读取手机信息…".to_string(),
+                        Some(done) => format!("{done} / {}", batch.sources.len()),
+                    },
+                    cx,
+                ));
         }
         if let Some(error) = &batch.error {
             body = body.child(gpui_component::alert::Alert::error(
@@ -279,22 +216,26 @@ impl FileTransferView {
                 error.clone(),
             ));
         }
-        dialog.child(body).footer(
-            DialogFooter::new()
-                .child(
-                    Button::new("photo-metadata-cancel")
-                        .label(if busy { "停止后续处理" } else { "取消" })
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.dismiss_component_dialog(7, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("photo-metadata-write")
-                        .primary()
-                        .label("更新原文件")
-                        .disabled(busy || batch.completed.is_some())
-                        .on_click(cx.listener(|this, _, _, cx| this.submit_photo_batch(cx))),
-                ),
-        )
+        let mut footer = DialogFooter::new().child(
+            Button::new("photo-metadata-cancel")
+                .label(if busy {
+                    "停止"
+                } else if batch.completed.is_some() || batch.error.is_some() {
+                    "关闭"
+                } else {
+                    "取消"
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.dismiss_component_dialog(7, cx))),
+        );
+        if batch.completed.is_none() && batch.error.is_none() {
+            footer = footer.child(
+                Button::new("photo-metadata-write")
+                    .primary()
+                    .label("更新")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit_photo_batch(cx))),
+            );
+        }
+        dialog.child(body).footer(footer)
     }
 }
