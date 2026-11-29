@@ -6511,8 +6511,12 @@ dependencies = [
 name = "rv-photo"
 version = "0.2.0"
 dependencies = [
+ "chrono",
  "crc32fast",
+ "flate2",
  "image",
+ "quick-xml 0.42.0",
+ "regex",
  "serde",
  "tempfile",
  "thiserror 2.0.20",
@@ -6573,6 +6577,7 @@ dependencies = [
  "rustls",
  "rv-automation",
  "rv-core",
+ "rv-photo",
  "serde",
  "serde_json",
  "tar",

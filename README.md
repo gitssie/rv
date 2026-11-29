@@ -147,9 +147,14 @@ can import an existing file. Imported assets retain their source filenames.
 to a temporary remote file and transfers it through TightVNC. PhotoKit access
 requires the TrollVNC RootHide package and a real iOS device.
 Local **Upload to Photos**, drop, and paste enqueue original images directly.
-The batch-processing panel, image processing modules, and SQLite settings are
-retained in source but are not connected to the upload flow.
-See [batch photo processing](docs/photo-processing.md).
+The **更新照片信息** action updates selected local JPEG/PNG originals in place:
+GPS from the phone’s IP location, terrain altitude from Open-Meteo, and Software
+from the current App’s stored iOS fingerprint. It creates no permanent copies and
+does not upload. The dialog also applies a shared date/hour rule (default: original date −1 day,
+then +8 hours), with a specified-date option. Missing timestamps use one
+batch-start computer time converted to UTC before adjustment. Other capture
+metadata and compressed pixels are preserved.
+See [photo metadata updates](docs/photo-processing.md).
 
 The Photos context menu labels this action **Download** and offers **Delete…**
 when the server advertises photo deletion. Deletion uses PhotoKit, moves the

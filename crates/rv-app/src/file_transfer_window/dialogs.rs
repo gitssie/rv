@@ -53,7 +53,6 @@ impl FileTransferView {
         cx.notify();
     }
     pub(super) fn sync_component_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_photo_form(window, cx);
         let kind = if self.photo_batch.is_some() {
             Some(7)
         } else if self.pending_batch_delete.is_some() {

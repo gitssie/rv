@@ -1,5 +1,7 @@
 //! Local photo transformations. No UI, network, database, or device access.
 mod metadata;
+pub mod phone_metadata;
+pub mod photo_time;
 mod transform;
 use serde::{Deserialize, Serialize};
 use std::path::Path;

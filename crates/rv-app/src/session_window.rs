@@ -503,7 +503,6 @@ impl SessionView {
         let client = self.handle.file_client();
         let allow_upload = !self.view_only();
         let memory = file_transfer_window::TransferMemory {
-            store_paths: self.store_paths.clone(),
             folders: self.transfer_folders.clone(),
             address_book: self.address_book.clone(),
             connection_id: self.req.connection_id,

@@ -32,6 +32,7 @@ mod file_transfer;
 mod notifications;
 pub mod paste_touch;
 pub mod photo_identity;
+pub mod photo_metadata;
 mod pointer_timing;
 mod safari_downloads;
 mod session;

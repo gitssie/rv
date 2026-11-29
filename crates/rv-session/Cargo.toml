@@ -15,6 +15,7 @@ test-support = []
 [dependencies]
 zxtouch.workspace = true
 rv-core.workspace = true
+rv-photo.workspace = true
 rv-automation.workspace = true
 image.workspace = true
 rustls.workspace = true

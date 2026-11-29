@@ -164,7 +164,6 @@ enum CollisionPolicy {
 
 #[derive(Clone)]
 pub struct TransferMemory {
-    pub store_paths: Option<rv_core::StorePaths>,
     pub folders: Rc<RefCell<TransferFolders>>,
     pub address_book: Option<WeakEntity<AddressBookApp>>,
     pub connection_id: Option<ConnectionId>,
@@ -3323,6 +3322,13 @@ impl FileTransferView {
                     .on_click(cx.listener(|this, _, _, cx| this.upload(cx)))
                     .into_any_element()
             })
+            .child(Button::new("update-photo-metadata")
+                .ghost().label("更新照片信息")
+                .disabled(!selected_local.iter().any(|p| Self::can_update_photo_metadata(p)) || transfer_busy || self.photo_batch.is_some())
+                .on_click(cx.listener(|this,_,window,cx| {
+                    let paths=if this.local_selected_paths.is_empty() {this.local_selected.clone().into_iter().collect()} else {this.local_selected_paths.clone()};
+                    this.begin_photo_batch(paths,window,cx);
+                })))
             .child(if self.photo_mode {
                 Button::new("download-photo")
                     .ghost()
@@ -4134,7 +4140,6 @@ mod tests {
 
     fn test_memory() -> TransferMemory {
         TransferMemory {
-            store_paths: None,
             folders: Rc::new(RefCell::new(TransferFolders::default())),
             address_book: None,
             connection_id: None,
@@ -5164,7 +5169,6 @@ mod tests {
                 directory.path().join("second.jpg"),
             ];
             view.local_selected = view.local_selected_paths.last().cloned();
-            view.memory.store_paths=Some(rv_core::StorePaths::in_dir(directory.path().join("workspace")));
             view.upload_to_photos(cx);
             assert!(view.photo_batch.is_none(), "Photos upload bypasses the retained processing panel");
             assert_eq!(view.queue.len(), 4);

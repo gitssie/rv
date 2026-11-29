@@ -654,7 +654,13 @@ async fn apply_command(
             Ok(true)
         }
         SessionCommand::File(command) => {
-            if let FileCommand::PhotoIdentity {bundle,reply} = command {
+            if let FileCommand::PhotoMetadata {bundle,reply} = command {
+                let http = apps.http_client();
+                tokio::spawn(async move {
+                    let result = match http { Some(http) => crate::photo_metadata::read(&http,&bundle).await, None => Err("ZXTouch 尚未认证".into()) };
+                    let _ = reply.send(result);
+                });
+            } else if let FileCommand::PhotoIdentity {bundle,reply} = command {
                 let http = apps.http_client();
                 tokio::spawn(async move {
                     let result = match http { Some(http) => crate::photo_identity::read(&http,&bundle).await, None => Err("ZXTouch 尚未认证，无法读取当前环境".into()) };
@@ -1434,6 +1440,7 @@ impl FileRuntime {
         );
         match command {
             FileCommand::SafariDownloads => self.start_safari_lookup(None),
+            FileCommand::PhotoMetadata {reply,..} => { let _ = reply.send(Err("ZXTouch 上下文不可用".into())); },
             FileCommand::PhotoIdentity {reply,..} => { let _ = reply.send(Err("ZXTouch 上下文不可用".into())); },
             FileCommand::List(path) => {
                 if !caps.list || !valid_remote_path(&path) {

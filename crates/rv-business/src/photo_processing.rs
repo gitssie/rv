@@ -266,6 +266,15 @@ fn discard_id(paths: &StorePaths, id: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Edits local originals only. Completed files remain updated if a later file fails.
+pub fn update_metadata_in_place(sources: &[PathBuf], info: &rv_photo::phone_metadata::PhoneMetadata, cancel: &AtomicBool) -> Result<usize,String> {
+    for (done,source) in sources.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {return Err(format!("已停止，已更新 {done} 张；已完成的修改不会撤销"));}
+        rv_photo::phone_metadata::update_in_place(source,info).map_err(|e| format!("已更新 {done} 张；{}：{e}",source.display()))?;
+    }
+    Ok(sources.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
