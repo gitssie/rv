@@ -4,21 +4,39 @@ use gpui_component::{
     dialog::{Dialog, DialogFooter},
     progress::Progress,
 };
-use rv_photo::photo_time::TimeAdjustment;
+use rv_photo::{phone_metadata::PhoneMetadata, photo_time::TimeAdjustment};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
+enum PhotoProgress {
+    Metadata(PhoneMetadata),
+    Written(usize),
+}
 pub(super) struct PhotoBatchUi {
     sources: Vec<PathBuf>,
     work: Option<mpsc::Receiver<Result<usize, String>>>,
     cancel: Arc<AtomicBool>,
     error: Option<String>,
     completed: Option<usize>,
-    progress: Option<mpsc::Receiver<usize>>,
+    progress: Option<mpsc::Receiver<PhotoProgress>>,
+    metadata: Option<PhoneMetadata>,
     processed: Option<usize>,
 }
 impl PhotoBatchUi {
+    fn drain_progress(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(rx) = &self.progress {
+            for event in rx.try_iter() {
+                match event {
+                    PhotoProgress::Metadata(info) => self.metadata = Some(info),
+                    PhotoProgress::Written(done) => self.processed = Some(done),
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
     pub(super) fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -76,17 +94,15 @@ impl FileTransferView {
             error: None,
             completed: None,
             progress: None,
+            metadata: None,
             processed: None,
         });
         cx.notify();
     }
     pub(super) fn poll_photo_batch(&mut self, cx: &mut Context<Self>) {
         if let Some(batch) = &mut self.photo_batch {
-            if let Some(rx) = &batch.progress {
-                for done in rx.try_iter() {
-                    batch.processed = Some(done);
-                    cx.notify();
-                }
+            if batch.drain_progress() {
+                cx.notify();
             }
         }
         let result = self
@@ -101,6 +117,11 @@ impl FileTransferView {
                 _ => None,
             });
         if let Some(result) = result {
+            // The worker may finish between the first progress drain and result read.
+            // Consume its metadata before releasing the channel, including tiny batches.
+            if let Some(batch) = &mut self.photo_batch {
+                batch.drain_progress();
+            }
             match result {
                 Ok(count) => {
                     if let Some(b) = &mut self.photo_batch {
@@ -156,12 +177,13 @@ impl FileTransferView {
                     .recv_timeout(Duration::from_secs(75))
                     .map_err(|_| "读取手机信息超时，未修改照片")??;
                 info.time_adjustment = time_adjustment;
+                let _ = ptx.send(PhotoProgress::Metadata(info.clone()));
                 rv_business::photo_processing::update_metadata_in_place(
                     &sources,
                     &info,
                     &cancel,
                     |done| {
-                        let _ = ptx.send(done);
+                        let _ = ptx.send(PhotoProgress::Written(done));
                     },
                 )
             })();
@@ -185,7 +207,8 @@ impl FileTransferView {
         let dialog = crate::ui::compact_dialog(
             dialog,
             window,
-            if batch.error.is_some() { 240. } else { 180. },
+            (if batch.error.is_some() { 240. } else { 180. })
+                + if batch.metadata.is_some() { 64. } else { 0. },
         )
         .title("更新照片信息")
         .max_h(relative(0.8))
@@ -197,6 +220,18 @@ impl FileTransferView {
             true
         });
         let mut body = v_flex().gap_3();
+        if let Some(info) = &batch.metadata {
+            body = body.child(
+                v_flex()
+                    .gap_2()
+                    .child(info_row(cx, "系统版本", format!("iOS {}", info.software)))
+                    .child(info_row(
+                        cx,
+                        "GPS",
+                        format!("{:.6}, {:.6}", info.latitude, info.longitude),
+                    )),
+            );
+        }
         if busy {
             let done = batch.processed.unwrap_or(0);
             body = body
