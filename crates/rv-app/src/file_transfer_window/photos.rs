@@ -169,70 +169,107 @@ impl FileTransferView {
         });
         cx.notify();
     }
-    pub(super) fn configure_photo_dialog(&self, dialog: Dialog, cx: &mut Context<Self>) -> Dialog {
+    pub(super) fn configure_photo_dialog(
+        &self,
+        dialog: Dialog,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Dialog {
         let close = cx.entity();
         let cancel = close.clone();
         let Some(batch) = &self.photo_batch else {
             return dialog;
         };
         let busy = batch.work.is_some();
-        let title = if let Some(count) = batch.completed {
-            format!("已更新 {count} 张照片")
-        } else {
-            format!("更新 {} 张照片的信息", batch.sources.len())
-        };
-        let dialog = dialog
-            .title(title)
-            .w(px(320.))
-            .on_close(move |_, _, cx| {
-                close.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
-            })
-            .on_cancel(move |_, _, cx| {
-                cancel.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
-                true
-            });
-        let mut body = v_flex().gap_2();
+        let finished = batch.completed.is_some() || batch.error.is_some();
+        let dialog = crate::ui::compact_dialog(
+            dialog,
+            window,
+            if batch.error.is_some() { 240. } else { 180. },
+        )
+        .title("更新照片信息")
+        .max_h(relative(0.8))
+        .on_close(move |_, _, cx| {
+            close.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
+        })
+        .on_cancel(move |_, _, cx| {
+            cancel.update(cx, |this, cx| this.dismiss_component_dialog(7, cx));
+            true
+        });
+        let mut body = v_flex().gap_3();
         if busy {
+            let done = batch.processed.unwrap_or(0);
             body = body
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(crate::typography::label(
+                            if batch.processed.is_none() {
+                                "读取手机信息"
+                            } else {
+                                "正在更新"
+                            },
+                            cx,
+                        ))
+                        .child(crate::typography::caption(
+                            format!("{done} / {}", batch.sources.len()),
+                            cx,
+                        )),
+                )
                 .child(
                     Progress::new("photo-metadata-progress")
                         .loading(batch.processed.is_none())
-                        .value(
-                            batch.processed.unwrap_or(0) as f32 * 100. / batch.sources.len() as f32,
-                        )
+                        .value(done as f32 * 100. / batch.sources.len() as f32)
                         .accessibility_label("照片处理进度"),
-                )
-                .child(crate::typography::caption(
-                    match batch.processed {
-                        None => "读取手机信息…".to_string(),
-                        Some(done) => format!("{done} / {}", batch.sources.len()),
-                    },
-                    cx,
-                ));
-        }
-        if let Some(error) = &batch.error {
+                );
+        } else if let Some(count) = batch.completed {
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::CircleCheck).text_color(theme::success(cx)))
+                    .child(crate::typography::label("更新完成", cx))
+                    .child(div().flex_1())
+                    .child(crate::typography::caption(format!("{count} 张照片"), cx)),
+            );
+        } else if let Some(error) = &batch.error {
             body = body.child(gpui_component::alert::Alert::error(
                 "photo-metadata-error",
                 error.clone(),
             ));
+        } else {
+            body = body.child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(crate::assets::AppActionIcon::Camera)
+                            .text_color(theme::muted(cx)),
+                    )
+                    .child(crate::typography::label(
+                        format!("{} 张照片", batch.sources.len()),
+                        cx,
+                    )),
+            );
         }
-        let mut footer = DialogFooter::new().child(
-            Button::new("photo-metadata-cancel")
-                .label(if busy {
-                    "停止"
-                } else if batch.completed.is_some() || batch.error.is_some() {
-                    "关闭"
-                } else {
-                    "取消"
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.dismiss_component_dialog(7, cx))),
-        );
-        if batch.completed.is_none() && batch.error.is_none() {
+        let close_button = Button::new("photo-metadata-cancel")
+            .label(if busy {
+                "停止"
+            } else if finished {
+                "关闭"
+            } else {
+                "取消"
+            })
+            .when(finished, |button| button.primary())
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_component_dialog(7, cx)));
+        let mut footer = DialogFooter::new().child(close_button);
+        if !busy && !finished {
             footer = footer.child(
                 Button::new("photo-metadata-write")
                     .primary()
                     .label("更新")
-                    .disabled(busy)
                     .on_click(cx.listener(|this, _, _, cx| this.submit_photo_batch(cx))),
             );
         }

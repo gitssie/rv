@@ -141,9 +141,9 @@ impl FileTransferView {
                 })
             });
         } else {
-            window.open_dialog(cx, move |dialog, _, cx| {
+            window.open_dialog(cx, move |dialog, window, cx| {
                 owner.update(cx, |this, cx| {
-                    this.configure_transfer_dialog(dialog, kind, cx)
+                    this.configure_transfer_dialog(dialog, kind, window, cx)
                 })
             });
             if kind == 3 || kind == 4 {
@@ -156,9 +156,10 @@ impl FileTransferView {
         &self,
         dialog: Dialog,
         kind: u8,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Dialog {
-        if kind == 7 { return self.configure_photo_dialog(dialog, cx); }
+        if kind == 7 { return self.configure_photo_dialog(dialog, window, cx); }
         let owner = cx.entity();
         let confirm = owner.clone();
         let close = owner.clone();
