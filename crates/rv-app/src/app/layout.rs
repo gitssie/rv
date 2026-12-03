@@ -71,8 +71,14 @@ impl Render for AddressBookApp {
                                 .px_4()
                                 .pt_3()
                                 .gap_4()
-                                .when(self.registration.open, |el| el.child(self.render_registration(cx)))
-                                .when(!self.registration.open, |el| el.child(self.render_home(content_width, cx))),
+                                .when(self.registration.open, |el| {
+                                    el.min_h_0()
+                                        .overflow_hidden()
+                                        .child(self.render_registration(content_width, cx))
+                                })
+                                .when(!self.registration.open, |el| {
+                                    el.child(self.render_home(content_width, cx))
+                                }),
                         ),
                 )
             })

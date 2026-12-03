@@ -115,6 +115,35 @@ async fn next(events: &mut mpsc::Receiver<FunctionEvent>) -> FunctionEvent {
 }
 
 #[tokio::test]
+async fn successful_icloud_login_triggers_the_existing_account_query() {
+    for (method, status, outcome, error, expected) in [
+        ("enableICloud", "completed", "succeeded", false, true),
+        ("enableICloud", "running", "succeeded", false, false),
+        ("enableICloud", "completed", "failed", false, false),
+        ("enableICloud", "completed", "unknown", false, false),
+        ("enableICloud", "completed", "succeeded", true, false),
+        ("signInAppStore", "completed", "succeeded", false, false),
+    ] {
+        let mut runtime = FunctionRuntime::new("127.0.0.1".into(), Some(6000), true);
+        runtime.endpoint = Some(ControlEndpoint { version: 2, port: 6000, token: "a".repeat(64) });
+        runtime.http_client = Some(crate::phone_http::PhoneHttpClient::new("127.0.0.1", 6000, "test".into()).unwrap());
+        runtime.account_refresh_pending = true;
+        let (sender, mut commands) = mpsc::channel(8);
+        runtime.workers.insert("apple-query".into(), sender);
+        let mut record = json!({"operation_id":"login", "method":method, "status":status, "result":{"outcome":outcome}});
+        if error { record["error"] = json!({"code":8}); }
+        runtime.events.try_send(FunctionEvent::ForOperation { id:"cloud-login".into(), event:Box::new(FunctionEvent::State {task:31,record}) }).unwrap();
+        let published = std::cell::RefCell::new(Vec::new());
+        runtime.advance(&|event| published.borrow_mut().push(event));
+        assert_eq!(published.borrow().len(), 1);
+        if expected {
+            assert!(matches!(commands.try_recv().unwrap(), FunctionCommand::Invoke {id,text} if id=="apple-query" && text.is_empty()));
+        }
+        assert!(commands.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn apple_query_persists_profile_before_publishing_result_and_reports_local_failures() {
     let dir = tempfile::tempdir().unwrap();
     let paths = rv_core::StorePaths::in_dir(dir.path().into());
@@ -1274,7 +1303,7 @@ async fn managed_login_without_password_change_authenticates_and_keeps_original_
     let (_,login) = packet(&mut socket).await;
     assert_eq!(login["method"],"signInAppStore");
     assert!(login["params"].get("auto_change_password").is_none());
-    reply(&mut socket,json!({"operation_id":"login-only","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":true}})).await;
+    reply(&mut socket,json!({"operation_id":"login-only","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":1}})).await;
     loop {
         match next(&mut states).await {
             FunctionEvent::State{record,..} if record["status"]=="completed"=>break,
@@ -1328,7 +1357,7 @@ async fn managed_first_login_persists_candidate_before_ios_change_and_reuses_new
     let (_, login) = packet(&mut socket).await;
     assert_eq!(login["method"], "signInAppStore");
     assert_eq!(login["params"]["password"], "Original123");
-    reply(&mut socket,json!({"operation_id":"login-1","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":true}})).await;
+    reply(&mut socket,json!({"operation_id":"login-1","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":1}})).await;
     assert_eq!(packet(&mut socket).await.0, 33);
     reply(&mut socket, json!({"ok":true,"apple_password_change":1})).await;
     let (_, change) = packet(&mut socket).await;
@@ -1345,13 +1374,13 @@ async fn managed_first_login_persists_candidate_before_ios_change_and_reuses_new
     assert_eq!(pending.pending_password.as_deref(), Some(password.as_str()));
     assert_eq!(pending.password, "Original123");
     assert_eq!(pending.original_password, "Original123");
-    reply(&mut socket,json!({"operation_id":"password-1","method":"changePassword","status":"completed","result":{"outcome":"succeeded","password_changed":true}})).await;
+    reply(&mut socket,json!({"operation_id":"password-1","method":"changePassword","status":"completed","result":{"outcome":"succeeded","password_changed":1}})).await;
     assert_eq!(packet(&mut socket).await.0, 33);
     reply(&mut socket, json!({"ok":true,"apple_password_change":1})).await;
     let (_, confirm) = packet(&mut socket).await;
     assert_eq!(confirm["method"], "signInAppStore");
     assert_eq!(confirm["params"]["password"], password);
-    reply(&mut socket,json!({"operation_id":"login-2","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":true}})).await;
+    reply(&mut socket,json!({"operation_id":"login-2","method":"signInAppStore","status":"completed","result":{"outcome":"succeeded","authenticated":1}})).await;
     loop {
         if let FunctionEvent::State { record, .. } = next(&mut states).await {
             if record["status"] == "completed" {

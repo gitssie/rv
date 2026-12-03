@@ -116,8 +116,75 @@ fn stage_project(paths: &StorePaths, env: &Environment, cancel: &AtomicBool) -> 
     Ok(())
 }
 
+fn ensure_current_sources(paths: &StorePaths, env: &Environment) -> Result<(), String> {
+    fn collect(
+        from: &Path,
+        to: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+        prefix: &Path,
+    ) -> Result<(), String> {
+        for entry in std::fs::read_dir(from).map_err(|_| "注册源码不完整，请重新准备并校验环境")?
+        {
+            let entry = entry.map_err(|_| "无法核对注册源码")?;
+            let kind = entry.file_type().map_err(|_| "无法核对注册源码类型")?;
+            if kind.is_symlink() {
+                return Err("注册源码包含符号链接，请重新选择源码目录".into());
+            }
+            if entry.file_name() == "__pycache__" {
+                continue;
+            }
+            let key = prefix.join(entry.file_name());
+            if kind.is_dir() {
+                collect(&entry.path(), to, &key)?;
+            } else if entry.path().extension().is_some_and(|ext| ext == "py") {
+                to.insert(
+                    key,
+                    std::fs::read(entry.path()).map_err(|_| "无法读取注册源码")?,
+                );
+            }
+        }
+        Ok(())
+    }
+    let source = project(env);
+    let source_root = source.parent().ok_or("注册源码目录无效")?;
+    let target_root = paths.root.join("runtime/project");
+    let mut expected = std::collections::BTreeMap::new();
+    let mut actual = std::collections::BTreeMap::new();
+    for (name, source_dir) in [
+        ("vinted", source.clone()),
+        ("zxtouch", source_root.join("zxtouch")),
+    ] {
+        collect(&source_dir.join(name), &mut expected, Path::new(name))?;
+        collect(
+            &target_root.join(name).join(name),
+            &mut actual,
+            Path::new(name),
+        )?;
+    }
+    for (file, original) in [
+        ("vinted/pyproject.toml", source.join("pyproject.toml")),
+        ("vinted/uv.lock", source.join("uv.lock")),
+        (
+            "zxtouch/pyproject.toml",
+            source_root.join("zxtouch/pyproject.toml"),
+        ),
+    ] {
+        expected.insert(
+            PathBuf::from(file),
+            std::fs::read(original).map_err(|_| "注册源码配置不完整")?,
+        );
+        actual.insert(
+            PathBuf::from(file),
+            std::fs::read(target_root.join(file)).map_err(|_| "请重新准备并校验 Python 环境")?,
+        );
+    }
+    if expected != actual {
+        return Err("注册源码已更新，请重新准备并校验 Python 环境".into());
+    }
+    Ok(())
+}
+
 pub fn detect_uv(paths: &StorePaths, env: &Environment) -> PathBuf {
-    if !env.uv.trim().is_empty() {
+    if !env.uv.trim().is_empty() && Path::new(&env.uv).is_file() {
         return PathBuf::from(&env.uv);
     }
     let name = if cfg!(windows) { "uv.exe" } else { "uv" };
@@ -133,10 +200,22 @@ pub fn detect_uv(paths: &StorePaths, env: &Environment) -> PathBuf {
             candidates.push(Path::new(&home).join(dir).join(name));
         }
     }
+    #[cfg(unix)]
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/bin/uv"),
+        PathBuf::from("/usr/local/bin/uv"),
+    ]);
     candidates
         .into_iter()
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Read-only probe for the configuration view; never installs or saves anything.
+pub fn detect_uv_version(paths: &StorePaths, env: &Environment) -> Result<String, String> {
+    std::fs::create_dir_all(paths.root.join("runtime/tmp"))
+        .map_err(|_| "无法创建运行环境临时目录")?;
+    validate(paths, &detect_uv(paths, env), &AtomicBool::new(false))
 }
 
 #[derive(Clone, Debug)]
@@ -446,9 +525,10 @@ pub fn inspect(paths: &StorePaths, env: &Environment) -> Result<Value, String> {
 }
 fn inspect_with(
     paths: &StorePaths,
-    _env: &Environment,
+    env: &Environment,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    ensure_current_sources(paths, env)?;
     std::fs::create_dir_all(paths.root.join("runtime/tmp"))
         .map_err(|_| "无法创建运行环境临时目录")?;
     let mut command = Command::new(python(paths));
@@ -458,6 +538,12 @@ fn inspect_with(
     contained(&mut command, paths);
     let output = process::run(&mut command, cancel, Duration::from_secs(15), |_| {})?;
     let graph: Value = serde_json::from_slice(&output).map_err(|_| "注册图结构无效")?;
+    validate_graph(graph)
+}
+fn validate_graph(graph: Value) -> Result<Value, String> {
+    if graph["capabilities"]["current_network"] != true {
+        return Err("注册模块版本较旧，请重新准备并校验 Python 环境".into());
+    }
     if !graph["nodes"].is_array() || !graph["edges"].is_array() {
         return Err("注册模块未提供图结构".into());
     }
@@ -530,6 +616,57 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn updated_or_removed_upstream_source_requires_preparation() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().join("data"));
+        let root = dir.path().join("source");
+        for name in ["vinted", "zxtouch"] {
+            std::fs::create_dir_all(
+                root.join(if name == "vinted" { "workflow" } else { name })
+                    .join(name),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(if name == "vinted" { "workflow" } else { name })
+                    .join("pyproject.toml"),
+                "[project]\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(if name == "vinted" { "workflow" } else { name })
+                    .join(name)
+                    .join("__init__.py"),
+                "version=1\n",
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("workflow/uv.lock"), "version=1\n").unwrap();
+        let env = Environment {
+            project: root.join("workflow").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        stage_project(&paths, &env, &stop).unwrap();
+        assert!(ensure_current_sources(&paths, &env).is_ok());
+        let file = root.join("workflow/vinted/new.py");
+        std::fs::write(&file, "value=1\n").unwrap();
+        assert!(ensure_current_sources(&paths, &env).is_err());
+        stage_project(&paths, &env, &stop).unwrap();
+        assert!(ensure_current_sources(&paths, &env).is_ok());
+        std::fs::remove_file(file).unwrap();
+        assert!(ensure_current_sources(&paths, &env).is_err());
+    }
+    #[test]
+    fn old_runtime_requires_preparation_before_registration() {
+        assert!(validate_graph(serde_json::json!({"nodes":[],"edges":[]})).is_err());
+        assert!(
+            validate_graph(
+                serde_json::json!({"nodes":[],"edges":[],"capabilities":{"current_network":true}})
+            )
+            .is_ok()
+        );
+    }
     #[test]
     #[ignore = "downloads an isolated Python environment; run explicitly"]
     fn fresh_environment_prepares_real_locked_runtime() {
@@ -665,12 +802,33 @@ mod tests {
         assert!(stage_project(&paths, &env, &AtomicBool::new(false)).is_err());
         assert!(sentinel.is_file());
     }
+    #[cfg(unix)]
+    #[test]
+    fn stale_uv_path_falls_back_to_existing_tool_without_installing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        let tool = paths.root.join("runtime/uv/uv");
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::write(&tool, "#!/bin/sh\nprintf 'uv 0.9.0\\n'\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let env = Environment {
+            uv: dir.path().join("missing/uv").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(detect_uv(&paths, &env), tool);
+        assert_eq!(detect_uv_version(&paths, &env).unwrap(), "uv 0.9.0");
+        assert!(!paths.database.exists());
+    }
     #[test]
     fn all_managed_directories_stay_under_existing_data_root() {
         let p = StorePaths::in_dir(PathBuf::from("/rv-data"));
         let mut env = Environment::default();
-        env.uv = "/chosen/uv".into();
-        assert_eq!(detect_uv(&p, &env), PathBuf::from("/chosen/uv"));
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("uv");
+        std::fs::write(&selected, "").unwrap();
+        env.uv = selected.to_string_lossy().into_owned();
+        assert_eq!(detect_uv(&p, &env), selected);
         let command = uv_command(&p, &env);
         for (key, value) in command.get_envs() {
             if key != "UV_COLOR" {

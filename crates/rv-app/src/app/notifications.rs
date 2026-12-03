@@ -14,9 +14,27 @@ impl AddressBookApp {
     }
 
     pub(super) fn notify_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(chat)=self.chat.window {
-            if chat.window_id()!=window.window_handle().window_id() && chat.is_active(cx)==Some(true){return;}
-            if chat.window_id()==window.window_handle().window_id() && !window.is_window_active(){return;}
+        if let Some(handle) = self.registration.window {
+            if !self.is_registration_window(window) && handle.is_active(cx) == Some(true) {
+                return;
+            }
+            if self.is_registration_window(window) && !window.is_window_active() {
+                return;
+            }
+        }
+        if let Some(error) = self.registration.error.take() {
+            self.set_error_status(error, cx);
+        }
+        if let Some(chat) = self.chat.window {
+            if chat.window_id() != window.window_handle().window_id()
+                && chat.is_active(cx) == Some(true)
+            {
+                return;
+            }
+            if chat.window_id() == window.window_handle().window_id() && !window.is_window_active()
+            {
+                return;
+            }
         }
         if self.notified_status.as_ref() == Some(&self.status) {
             return;

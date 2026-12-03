@@ -132,12 +132,19 @@ impl AddressBookApp {
                 cx,
             )
         });
-        let bundles = self
+        let mut bundles: Vec<String> = self
             .home
             .apps
             .iter()
             .map(|app| app.bundle_id.clone())
             .collect();
+        if (self.registration.open || self.registration.window.is_some())
+            && !bundles
+                .iter()
+                .any(|bundle| bundle == crate::app::registration::BUNDLE_ID)
+        {
+            bundles.push(crate::app::registration::BUNDLE_ID.into());
+        }
         view.update(cx, |view, cx| view.request_home_app_icons(bundles, cx));
         let updates = cx.observe(&view, |_, _, cx| cx.notify());
         let mut control = PhoneControl::new(view, device);

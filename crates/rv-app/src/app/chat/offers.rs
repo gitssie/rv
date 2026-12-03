@@ -168,7 +168,7 @@ impl AddressBookApp {
                 this.reload_chat_data([false, true, false], false, cx);
                 match result {
                     Ok(OfferSubmission::Submitted) => this.set_status(format!("{label}已提交"), cx),
-                    Ok(OfferSubmission::Recovering) => {},
+                    Ok(OfferSubmission::Recovering) => {}
                     Err(error) => this.chat_error(error, cx),
                 }
                 cx.notify();

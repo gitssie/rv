@@ -15,7 +15,7 @@ def _cleanup_error(phase,error):
 
 @contextmanager
 def registration_process(device):
-    """Wrap the entire batch; lock once before disconnect, including on SIGINT/TERM."""
+    """Disconnect once when the entire batch exits, including on SIGINT/TERM."""
     closed=False
     handlers={}
 
@@ -24,12 +24,9 @@ def registration_process(device):
         if closed:return
         closed=True
         try:
-            device.device.lock()
+            device.disconnect()
         except Exception as error:
-            _cleanup_error("lock",error)
-        finally:
-            try:device.disconnect()
-            except Exception as error:_cleanup_error("disconnect",error)
+            _cleanup_error("disconnect",error)
 
     def interrupted(signum,frame):
         if signum==signal.SIGINT:raise KeyboardInterrupt
@@ -43,7 +40,7 @@ def registration_process(device):
                 signal.signal(signum,interrupted)
         yield device
     finally:
-        # A second termination signal must not interrupt the lock request.
+        # A second termination signal must not interrupt disconnect.
         for signum in handlers:signal.signal(signum,signal.SIG_IGN)
         try:close()
         finally:

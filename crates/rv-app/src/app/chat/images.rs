@@ -60,10 +60,15 @@ impl AddressBookApp {
                 }
                 match result {
                     Ok(Some(image)) => {
-                        let preview=Arc::new(Image::from_bytes(ImageFormat::Jpeg,image.bytes().to_vec()));
-                        this.chat.image_drafts.insert(c.id.clone(),ImageDraft{image,preview});
-                        this.chat.composer.update(cx,|input,cx|input.focus(window,cx));
-                    },
+                        let preview =
+                            Arc::new(Image::from_bytes(ImageFormat::Jpeg, image.bytes().to_vec()));
+                        this.chat
+                            .image_drafts
+                            .insert(c.id.clone(), ImageDraft { image, preview });
+                        this.chat
+                            .composer
+                            .update(cx, |input, cx| input.focus(window, cx));
+                    }
                     Ok(None) => {}
                     Err(error) => this.chat_error(error, cx),
                 }
@@ -72,27 +77,55 @@ impl AddressBookApp {
         })
         .detach();
     }
-    pub(super) fn remove_chat_image(&mut self,conversation:&str,window:&mut Window,cx:&mut Context<Self>) {
+    pub(super) fn remove_chat_image(
+        &mut self,
+        conversation: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.chat.image_drafts.remove(conversation);
-        if self.chat.selected.as_deref()==Some(conversation) && self.is_chat_window(window) {
-            self.chat.composer.update(cx,|input,cx|input.focus(window,cx));
+        if self.chat.selected.as_deref() == Some(conversation) && self.is_chat_window(window) {
+            self.chat
+                .composer
+                .update(cx, |input, cx| input.focus(window, cx));
         }
         cx.notify();
     }
-    pub(super) fn send_chat_image(&mut self,c:&Conversation,window:&mut Window,cx:&mut Context<Self>)->bool {
-        let Some(draft)=self.chat.image_drafts.get(&c.id).cloned() else {return false;};
-        if !self.can_send_chat_image(c) || self.chat.image_preparing {return true;}
-        let text=self.chat.composer.read(cx).value().to_string();
-        match rv_business::chat::images::queue_with_text(self.book.paths(),&c.app_id,&c.id,&draft.image,&text) {
-            Ok(_)=>{
-                self.chat.image_drafts.remove(&c.id);
-                self.chat.clear_composer=Some((c.id.clone(),text));
-                self.apply_chat_input_result(window,cx);
-                self.reload_chat_thread(cx);
-                self.run_chat_sync(c.app_id.clone(),ChatSync::SendPending(c.id.clone()),false,cx);
-            },
-            Err(error)=>self.chat_error(error,cx),
+    pub(super) fn send_chat_image(
+        &mut self,
+        c: &Conversation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(draft) = self.chat.image_drafts.get(&c.id).cloned() else {
+            return false;
+        };
+        if !self.can_send_chat_image(c) || self.chat.image_preparing {
+            return true;
         }
-        cx.notify();true
+        let text = self.chat.composer.read(cx).value().to_string();
+        match rv_business::chat::images::queue_with_text(
+            self.book.paths(),
+            &c.app_id,
+            &c.id,
+            &draft.image,
+            &text,
+        ) {
+            Ok(_) => {
+                self.chat.image_drafts.remove(&c.id);
+                self.chat.clear_composer = Some((c.id.clone(), text));
+                self.apply_chat_input_result(window, cx);
+                self.reload_chat_thread(cx);
+                self.run_chat_sync(
+                    c.app_id.clone(),
+                    ChatSync::SendPending(c.id.clone()),
+                    false,
+                    cx,
+                );
+            }
+            Err(error) => self.chat_error(error, cx),
+        }
+        cx.notify();
+        true
     }
 }

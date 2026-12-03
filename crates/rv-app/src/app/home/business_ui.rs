@@ -75,10 +75,10 @@ impl AddressBookApp {
                     operation.label()
                 })
                 .accessibility_label(operation.label())
-                .loading(self.home.manual_syncs.contains(&(id.clone(),operation)))
+                .loading(self.home.manual_syncs.contains(&(id.clone(), operation)))
                 .disabled(
                     (self.read_only && operation != rv_business::Operation::Inbox)
-                        || self.home.manual_syncs.contains(&(id.clone(),operation)),
+                        || self.home.manual_syncs.contains(&(id.clone(), operation)),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if operation == rv_business::Operation::Inbox {
@@ -144,12 +144,20 @@ impl AddressBookApp {
             })
         };
         let home_domains = [Apps, Credentials, Execution, Products, Tasks];
-        let home_changes: Vec<_> = changes.iter().filter(|change|home_domains.contains(&change.domain)).collect();
-        if home_changes.iter().any(|change|change.app_id.is_none()) {
+        let home_changes: Vec<_> = changes
+            .iter()
+            .filter(|change| home_domains.contains(&change.domain))
+            .collect();
+        if home_changes.iter().any(|change| change.app_id.is_none()) {
             self.request_home_refresh(cx);
         } else if !home_changes.is_empty() {
-            let ids = home_changes.iter().filter_map(|change|change.app_id.as_deref().and_then(|id|AppId::from_idfv(id).ok()));
-            self.refresh_home_rows(ids,has(&[Apps]),cx);
+            let ids = home_changes.iter().filter_map(|change| {
+                change
+                    .app_id
+                    .as_deref()
+                    .and_then(|id| AppId::from_idfv(id).ok())
+            });
+            self.refresh_home_rows(ids, has(&[Apps]), cx);
         }
         if shop_changed(&[Apps, Credentials, Execution]) {
             if let Some(id) = &editing {
@@ -311,10 +319,20 @@ impl AddressBookApp {
                     .child(div().text_xs().child(tab.label()))
                     .aria_label(tab.label())
                     .when(count > 0, |tab| {
-                        tab.suffix(h_flex().w_8().h_6().pt_2().items_center().flex_shrink_0().child(
-                            Badge::new().count(count).color(theme::accent(cx))
-                                .child(div().w_4().h_4()),
-                        ))
+                        tab.suffix(
+                            h_flex()
+                                .w_8()
+                                .h_6()
+                                .pt_2()
+                                .items_center()
+                                .flex_shrink_0()
+                                .child(
+                                    Badge::new()
+                                        .count(count)
+                                        .color(theme::accent(cx))
+                                        .child(div().w_4().h_4()),
+                                ),
+                        )
                     })
             }))
             .child(
@@ -330,19 +348,27 @@ impl AddressBookApp {
             .flex_shrink_0()
             .child(tabs)
             .child(div().flex_1())
-            .when(!view.show_tasks,|bar| {
-                let operation=dataset.operation();
-                let id=app.id.clone();
-                let busy=self.home.manual_syncs.contains(&(id.clone(),operation));
-                bar.child(Button::new("shop-data-refresh")
-                    .ghost()
-                    .icon(FunctionIcon::Refresh)
-                    .tooltip(if busy {"正在同步"}else{operation.label()})
-                    .accessibility_label(operation.label())
-                    .debug_selector(||"shop-data-refresh".into())
-                    .loading(busy)
-                    .disabled(self.read_only || busy)
-                    .on_click(cx.listener(move |this,_,_,cx|this.run_shop_sync(id.clone(),operation,cx))))
+            .when(!view.show_tasks, |bar| {
+                let operation = dataset.operation();
+                let id = app.id.clone();
+                let busy = self.home.manual_syncs.contains(&(id.clone(), operation));
+                bar.child(
+                    Button::new("shop-data-refresh")
+                        .ghost()
+                        .icon(FunctionIcon::Refresh)
+                        .tooltip(if busy {
+                            "正在同步"
+                        } else {
+                            operation.label()
+                        })
+                        .accessibility_label(operation.label())
+                        .debug_selector(|| "shop-data-refresh".into())
+                        .loading(busy)
+                        .disabled(self.read_only || busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run_shop_sync(id.clone(), operation, cx)
+                        })),
+                )
             })
             .when(view.show_tasks, |bar| {
                 bar.child(
@@ -376,7 +402,10 @@ impl AddressBookApp {
             body.flex()
                 .items_center()
                 .justify_center()
-                .child(gpui_component::alert::Alert::error("shop-data-error", error.clone()))
+                .child(gpui_component::alert::Alert::error(
+                    "shop-data-error",
+                    error.clone(),
+                ))
         } else if view.loading {
             body.flex().items_center().justify_center().child(
                 div()
@@ -410,18 +439,31 @@ impl AddressBookApp {
                                     .dropdown_menu({
                                         let owner = cx.entity();
                                         let product = row.id.clone();
-                                        let target = self.home.editing.as_ref().map(|app| app.id.clone());
+                                        let target =
+                                            self.home.editing.as_ref().map(|app| app.id.clone());
                                         move |menu, _, _| {
                                             let owner = owner.clone();
                                             let product = product.clone();
                                             let target = target.clone();
-                                            menu.item(PopupMenuItem::new("报价规则…").on_click(move |_, window, cx| {
-                                                owner.update(cx, |this, cx| {
-                                                    if this.home.editing.as_ref().map(|app| &app.id) == target.as_ref() {
-                                                        this.edit_offer_rule(Some(product.clone()), window, cx);
-                                                    }
-                                                });
-                                            }))
+                                            menu.item(PopupMenuItem::new("报价规则…").on_click(
+                                                move |_, window, cx| {
+                                                    owner.update(cx, |this, cx| {
+                                                        if this
+                                                            .home
+                                                            .editing
+                                                            .as_ref()
+                                                            .map(|app| &app.id)
+                                                            == target.as_ref()
+                                                        {
+                                                            this.edit_offer_rule(
+                                                                Some(product.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    });
+                                                },
+                                            ))
                                         }
                                     }),
                             )

@@ -3,6 +3,7 @@
 //! and is never rolled back when work fails or a lease is cancelled.
 pub mod engine;
 mod rotation;
+pub use rotation::request_change_url;
 use crate::network;
 use rv_core::{
     StorePaths,

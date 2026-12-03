@@ -29,7 +29,27 @@ env:
   CARGO_PROFILE_RELEASE_DEBUG: "0"
 
 jobs:
+  registration-resource:
+    name: Registration dependency resource
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and package the versioned Python resource
+        run: |
+          python3 -m unittest discover -s scripts -p test_registration_resource.py
+          python3 scripts/package-registration-runtime.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: registration-runtime
+          path: |
+            dist/rv-registration-*.zip
+            dist/rv-registration-*.json
+            dist/SHA256SUMS-registration.txt
+          if-no-files-found: error
+          retention-days: 30
+
   build:
+    needs: registration-resource
     name: Windows ${{ matrix.arch }} installer
     timeout-minutes: 120
     strategy:
@@ -54,6 +74,9 @@ jobs:
         with:
           key: windows-installer-${{ matrix.arch }}
           cache-on-failure: true
+
+      - name: Verify bundled registration resource
+        run: python scripts/package-registration-runtime.py --verify-only
 
       - name: Test data storage
         run: |

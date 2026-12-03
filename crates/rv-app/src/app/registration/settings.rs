@@ -7,7 +7,6 @@ use gpui_component::{
     form::{Field, Form},
     group_box::{GroupBox, GroupBoxVariants},
     h_flex,
-    select::Select,
     spinner::Spinner,
     v_flex,
 };
@@ -19,57 +18,128 @@ impl AddressBookApp {
         let state = &self.registration;
         let busy =
             state.environment_busy || state.loading || state.execution.is_some() || self.read_only;
-        v_flex().gap_4()
-            .child(GroupBox::new().outline().child(crate::typography::label("Python 注册环境",cx))
-                .child(Form::horizontal()
-                    .child(Field::new().label("uv").child(h_flex().gap_2().items_center()
-                        .child(div().flex_1().child(if state.environment.uv.is_empty(){"自动检测 PATH".into()}else{state.environment.uv.clone()}))
-                        .child(Button::new("registration-select-uv").label("选择已有 uv").disabled(busy).on_click(cx.listener(|this,_,_,cx|this.pick_registration_environment(false,cx))))
-                        .child(Button::new("registration-install-uv").label("安装 uv").disabled(busy).on_click(cx.listener(|this,_,_,cx|this.prepare_registration_environment(true,cx))))))
-                    .child(Field::new().label("注册项目").child(h_flex().gap_2().items_center()
-                        .child(div().flex_1().child(rv_registration::environment::project(&state.environment).display().to_string()))
-                        .child(Button::new("registration-project").label("选择目录").disabled(busy).on_click(cx.listener(|this,_,_,cx|this.pick_registration_environment(true,cx))))))
-                    .child(Field::new().label("手机出口代理").child(Select::new(&state.proxy_select).disabled(busy).accessibility_label("手机使用的代理出口")))
-                )
-                .child(crate::typography::caption("选择手机实际使用的代理；换 IP 链接在代理设置中维护。注册流程仍由手机确认实际出口。",cx))
-                .child(h_flex().gap_2()
-                    .child(Button::new("registration-save-environment").label("保存配置").disabled(busy).on_click(cx.listener(|this,_,_,cx|this.save_registration_environment(cx))))
-                    .child(Button::new("registration-prepare-environment").primary().label(if state.environment_busy{"正在准备…"}else{"准备并校验环境"}).disabled(busy).on_click(cx.listener(|this,_,_,cx|this.prepare_registration_environment(false,cx))))
-                )
+        v_flex()
+            .gap_4()
+            .child(
+                GroupBox::new()
+                    .outline()
+                    .child(crate::typography::label("Python 注册环境", cx))
+                    .child(
+                        Form::horizontal()
+                            .child(
+                                Field::new().label("环境工具").child(
+                                    div().child(
+                                        state
+                                            .uv_version
+                                            .clone()
+                                            .unwrap_or_else(|| "正在检测本机 uv…".into()),
+                                    ),
+                                ),
+                            )
+                            .child(
+                                Field::new().label("注册项目").child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div().flex_1().child(
+                                                rv_registration::environment::project(
+                                                    &state.environment,
+                                                )
+                                                .display()
+                                                .to_string(),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("registration-project")
+                                                .label("选择目录")
+                                                .disabled(busy)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.pick_registration_environment(cx)
+                                                })),
+                                        ),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("registration-save-environment")
+                                    .label("保存配置")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_registration_environment(cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("registration-prepare-environment")
+                                    .primary()
+                                    .label(if state.environment_busy {
+                                        "正在准备…"
+                                    } else {
+                                        "准备并校验环境"
+                                    })
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prepare_registration_environment(cx)
+                                    })),
+                            ),
+                    ),
             )
-            .when_some(state.uv_version.clone(),|el,version|el.child(crate::typography::caption(version,cx)))
-            .when_some(state.environment_progress.clone(),|el,progress|el.child(v_flex().gap_2()
-                .child(h_flex().gap_2().items_center().when(state.environment_busy,|el|el.child(Spinner::new()))
-                    .child(crate::typography::label(progress.stage,cx))
-                    .child(crate::typography::caption(format!("{}/{} 阶段 · {} 秒",progress.completed,progress.total,progress.elapsed),cx)))
-                .when_some(progress.detail,|el,detail|el.child(crate::typography::caption(detail,cx)))
-                .when_some(progress.downloaded_bytes,|el,bytes|el.child(crate::typography::caption(format!("安装程序已接收 {} KiB",bytes/1024),cx)))
-                .when(state.environment_operation.is_some(),|el|el.child(Button::new("registration-cancel-environment").label("取消准备").on_click(cx.listener(|this,_,_,cx|{
-                    if let Some(operation)=&this.registration.environment_operation{operation.cancel.store(true,Ordering::Release);this.registration.environment_message=Some("正在取消并回收安装进程…".into());cx.notify();}
-                }))))))
-            .when_some(state.environment_message.clone(),|el,message|el.child(Alert::info("registration-environment-message",message)))
-            .when_some(state.error.clone(),|el,error|el.child(Alert::error("registration-environment-error",error)))
+            .when_some(state.environment_progress.clone(), |el, progress| {
+                el.child(
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .when(state.environment_busy, |el| el.child(Spinner::new()))
+                                .child(crate::typography::label(progress.stage, cx))
+                                .child(crate::typography::caption(
+                                    format!(
+                                        "{}/{} 阶段 · {} 秒",
+                                        progress.completed, progress.total, progress.elapsed
+                                    ),
+                                    cx,
+                                )),
+                        )
+                        .when_some(progress.detail, |el, detail| {
+                            el.child(crate::typography::caption(detail, cx))
+                        })
+                        .when_some(progress.downloaded_bytes, |el, bytes| {
+                            el.child(crate::typography::caption(
+                                format!("安装程序已接收 {} KiB", bytes / 1024),
+                                cx,
+                            ))
+                        })
+                        .when(state.environment_operation.is_some(), |el| {
+                            el.child(
+                                Button::new("registration-cancel-environment")
+                                    .label("取消准备")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(operation) =
+                                            &this.registration.environment_operation
+                                        {
+                                            operation.cancel.store(true, Ordering::Release);
+                                            this.registration.environment_message =
+                                                Some("正在取消并回收安装进程…".into());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .when_some(state.environment_message.clone(), |el, message| {
+                el.child(Alert::info("registration-environment-message", message))
+            })
             .into_any_element()
     }
     fn save_registration_environment(&mut self, cx: &mut Context<Self>) {
         if self.read_only || self.registration.execution.is_some() {
             return;
-        }
-        let selected = self
-            .registration
-            .proxy_select
-            .read(cx)
-            .selected_value()
-            .cloned();
-        if let Some(label) = selected {
-            if let Some((id, _)) = self
-                .registration
-                .proxies
-                .iter()
-                .find(|(id, name)| format!("{name} · {}", &id[..id.len().min(8)]) == label)
-            {
-                self.registration.environment.proxy_id = id.clone();
-            }
         }
         let env = self.registration.environment.clone();
         let expected = self.registration.environment_revision.clone();
@@ -99,19 +169,12 @@ impl AddressBookApp {
         .detach();
         cx.notify();
     }
-    fn pick_registration_environment(&mut self, directory: bool, cx: &mut Context<Self>) {
+    fn pick_registration_environment(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: !directory,
-            directories: directory,
+            files: false,
+            directories: true,
             multiple: false,
-            prompt: Some(
-                if directory {
-                    "选择包含 pyproject.toml 和 uv.lock 的注册目录"
-                } else {
-                    "选择 uv 可执行文件"
-                }
-                .into(),
-            ),
+            prompt: Some("选择包含 pyproject.toml 和 uv.lock 的注册目录".into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = picker.await {
@@ -123,29 +186,19 @@ impl AddressBookApp {
                         {
                             return;
                         }
-                        if directory {
-                            this.registration.environment.project =
-                                path.to_string_lossy().into_owned();
-                            this.registration.environment.runtime_id.clear();
-                            this.registration.graph = None;
-                            this.save_registration_environment(cx);
-                        } else {
-                            this.run_environment_operation(
-                                rv_registration::environment::Action::ValidateUv(path),
-                                cx,
-                            );
-                        }
+                        this.registration.environment.project = path.to_string_lossy().into_owned();
+                        this.registration.environment.runtime_id.clear();
+                        this.registration.graph = None;
+                        this.save_registration_environment(cx);
                     });
                 }
             }
         })
         .detach();
     }
-    fn prepare_registration_environment(&mut self, install: bool, cx: &mut Context<Self>) {
+    fn prepare_registration_environment(&mut self, cx: &mut Context<Self>) {
         self.run_environment_operation(
-            rv_registration::environment::Action::Prepare {
-                install_uv: install,
-            },
+            rv_registration::environment::Action::Prepare { install_uv: false },
             cx,
         );
     }
@@ -161,17 +214,7 @@ impl AddressBookApp {
         {
             return;
         }
-        let mut env = self.registration.environment.clone();
-        if let Some(label) = self.registration.proxy_select.read(cx).selected_value() {
-            if let Some((id, _)) = self
-                .registration
-                .proxies
-                .iter()
-                .find(|(id, name)| format!("{name} · {}", &id[..id.len().min(8)]) == *label)
-            {
-                env.proxy_id = id.clone();
-            }
-        }
+        let env = self.registration.environment.clone();
         self.registration.environment_busy = true;
         if matches!(
             &action,
@@ -228,7 +271,8 @@ impl AddressBookApp {
                                             this.registration.environment_revision =
                                                 ready.environment.runtime_id.clone();
                                             this.registration.environment = ready.environment;
-                                            this.registration.uv_version = Some(ready.uv_version);
+                                            this.registration.uv_version =
+                                                Some(format!("已检测到 {}", ready.uv_version));
                                             if let Some(graph) = ready.graph {
                                                 this.registration.graph = Some(graph);
                                                 this.registration.environment_message =

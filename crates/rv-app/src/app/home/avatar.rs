@@ -451,6 +451,8 @@ impl AddressBookApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // GPUI emits #[test]; avoid resolving it back to the glob-imported GPUI macro.
+    use std::prelude::v1::test;
 
     #[gpui::test]
     fn switching_to_upload_ignores_old_automatic_completion(cx: &mut gpui::TestAppContext) {
@@ -489,7 +491,10 @@ mod tests {
                 assert!(!candidate.loading);
                 assert!(candidate.error.is_none());
                 candidate.switch_mode(AvatarMode::Automatic, window, cx);
-                assert!(!candidate.loading, "entering automatic mode must not generate");
+                assert!(
+                    !candidate.loading,
+                    "entering automatic mode must not generate"
+                );
                 candidate.select_gender(AvatarGender::Male, window, cx);
                 assert!(!candidate.loading, "choosing gender must not generate");
                 assert_eq!(candidate.gender, AvatarGender::Male);

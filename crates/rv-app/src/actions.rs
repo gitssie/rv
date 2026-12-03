@@ -14,6 +14,7 @@ actions!(
         FocusSearch,
         CloseModal,
         ChatClose,
+        RegistrationClose,
         QuitApp,
         HomeFullscreen,
         SessionFullscreen,

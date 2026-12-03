@@ -136,12 +136,14 @@ impl AddressBookApp {
                 ("删除连接", Some(format!("确定删除“{name}”吗？")))
             }
             Modal::AppDelete => ("删除卡片", None),
+            Modal::RegistrationImport => ("导入邮箱", None),
             Modal::App | Modal::Shop => (self.app_editor_title(), None),
             Modal::None | Modal::PhoneControl(_) => return dialog,
         };
 
         let body: AnyElement = match &self.modal {
             Modal::Connection => self.render_connection_dialog(cx),
+            Modal::RegistrationImport => self.render_registration_import(cx),
             Modal::AppDelete => div().into_any_element(),
             Modal::DeleteConfirm { id, .. } => {
                 let id = *id;
@@ -185,6 +187,7 @@ impl AddressBookApp {
 
         let footer = match self.modal {
             Modal::Connection => self.render_connection_footer(cx),
+            Modal::RegistrationImport => self.render_registration_import_footer(cx),
             Modal::App => self.render_app_editor_footer(cx),
             _ => div().into_any_element(),
         };
@@ -202,20 +205,21 @@ impl AddressBookApp {
             .title(title)
             .child(content)
             .footer(footer)
-            .close_button(!self.credential_busy)
-            .keyboard(!self.credential_busy)
-            .overlay_closable(!self.credential_busy)
+            .close_button(!self.credential_busy && !self.registration.import_saving)
+            .keyboard(!self.credential_busy && !self.registration.import_saving)
+            .overlay_closable(!self.credential_busy && !self.registration.import_saving)
             .on_ok(move |_, window, cx| {
                 confirm_owner.update(cx, |this, cx| match this.modal {
                     Modal::Connection => this.submit_connect(false, window, cx),
                     Modal::App => this.save_app_card(cx),
+                    Modal::RegistrationImport => this.confirm_registration_import(window, cx),
                     _ => {}
                 });
                 false
             })
             .on_cancel(move |_, _, cx| {
                 cancel_owner.update(cx, |this, cx| {
-                    if this.credential_busy {
+                    if this.credential_busy || this.registration.import_saving {
                         return false;
                     }
                     this.close_modal(cx);
@@ -226,25 +230,46 @@ impl AddressBookApp {
     }
     pub(super) fn sync_component_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_component::WindowExt;
+        let registration_window = self.is_registration_window(window);
+        // Each native window owns its own component modal stack.
+        if !registration_window
+            && self.registration.window.is_some()
+            && matches!(self.modal, Modal::RegistrationImport)
+        {
+            return;
+        }
         let kind = match self.modal {
             Modal::Connection => Some(1),
+            Modal::RegistrationImport => Some(7),
             Modal::DeleteConfirm { .. } => Some(2),
             Modal::App => Some(4),
             Modal::AppDelete => Some(5),
             Modal::Shop => Some(6),
             _ => None,
         };
-        if self.home.component_dialog == kind
-            && (kind.is_none() || window.has_active_dialog(cx)) {
+        let kind = if registration_window && !matches!(self.modal, Modal::RegistrationImport) {
+            None
+        } else {
+            kind
+        };
+        let current = if registration_window {
+            &mut self.registration.component_dialog
+        } else {
+            &mut self.home.component_dialog
+        };
+        if *current == kind && (kind.is_none() || window.has_active_dialog(cx)) {
             return;
         }
-        if self.home.component_dialog.take().is_some() && window.has_active_dialog(cx) {
+        let previous = current.take();
+        *current = kind;
+        if previous.is_some() && window.has_active_dialog(cx) {
             // Nested confirmations/details belong to the current modal owner.
             // Popping only the top leaves the old owner rendering an empty Dialog.
             window.close_all_dialogs(cx);
-            self.focus.focus(window, cx);
+            if !registration_window {
+                self.focus.focus(window, cx);
+            }
         }
-        self.home.component_dialog = kind;
         let owner = cx.entity();
         match kind {
             Some(5) => window.open_alert_dialog(cx, move |alert, _, cx| {

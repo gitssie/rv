@@ -9,12 +9,12 @@ mod deletion;
 mod devices;
 mod editor;
 mod handoff;
+mod offer_rules;
 mod plugins;
 mod proxies;
 mod refresh;
 mod shop_ip;
 mod task_config;
-mod offer_rules;
 mod token_expiry;
 use super::{AddressBookApp, Modal};
 use gpui::*;
@@ -30,11 +30,13 @@ fn sort_home_apps(
     previews: &HashMap<AppId, rv_business::data::BusinessRow>,
     filter: AppFilter,
 ) {
-    apps.sort_by(|a,b| {
-        let product_rank=|app:&AppInstance| matches!(filter,AppFilter::Rv) && previews.contains_key(&app.id);
-        product_rank(b).cmp(&product_rank(a))
-            .then_with(||a.created_at.cmp(&b.created_at))
-            .then_with(||a.id.as_str().cmp(b.id.as_str()))
+    apps.sort_by(|a, b| {
+        let product_rank =
+            |app: &AppInstance| matches!(filter, AppFilter::Rv) && previews.contains_key(&app.id);
+        product_rank(b)
+            .cmp(&product_rank(a))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.as_str().cmp(b.id.as_str()))
     });
 }
 
@@ -91,7 +93,7 @@ pub(super) struct HomeState {
     pub change_subscription: Option<gpui::Task<()>>,
     pub jobs: std::collections::HashSet<AppId>,
     pub product_syncs: std::collections::HashSet<(AppId, String)>,
-    pub manual_syncs: std::collections::HashSet<(AppId,rv_business::Operation)>,
+    pub manual_syncs: std::collections::HashSet<(AppId, rv_business::Operation)>,
     pub backup_syncing: HashMap<AppId, (ConnectionId, EntityId)>,
     pub profile_imports: HashMap<AppId, (EntityId, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     pub handoff_running: HashMap<AppId, EntityId>,
@@ -172,7 +174,9 @@ impl HomeState {
 }
 impl Drop for HomeState {
     fn drop(&mut self) {
-        for (_, active) in self.profile_imports.values() { active.store(false, std::sync::atomic::Ordering::Release); }
+        for (_, active) in self.profile_imports.values() {
+            active.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 type HomeData = (
@@ -201,8 +205,8 @@ fn read_home(
         .map(|a| store.backups(&a.id).map(|v| (a.id.clone(), v)))
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
-    let memberships=store.app_tags(None).map_err(|e|e.to_string())?;
-    let tags=refresh::tag_choices(&memberships);
+    let memberships = store.app_tags(None).map_err(|e| e.to_string())?;
+    let tags = refresh::tag_choices(&memberships);
     Ok((apps, links, tags, memberships))
 }
 impl AddressBookApp {
@@ -299,7 +303,8 @@ impl AddressBookApp {
                     for row in previews.values_mut() {
                         rv_business::assets::local(&paths, std::slice::from_mut(row));
                     }
-                    let takeover_candidates = store.rv_takeover_candidates().map_err(|e|e.to_string())?;
+                    let takeover_candidates =
+                        store.rv_takeover_candidates().map_err(|e| e.to_string())?;
                     let bundles: std::collections::BTreeSet<_> =
                         data.0.iter().map(|app| app.bundle_id.clone()).collect();
                     let icons: HashMap<_, _> = bundles
@@ -318,27 +323,51 @@ impl AddressBookApp {
                 }
                 this.home.loading = false;
                 match result {
-                    Ok(((mut apps, links, tags, memberships), previews, icons, card_context, takeover_candidates)) => {
+                    Ok((
+                        (mut apps, links, tags, memberships),
+                        previews,
+                        icons,
+                        card_context,
+                        takeover_candidates,
+                    )) => {
                         sort_home_apps(&mut apps, &previews, this.home.filter);
                         this.home.takeover_candidates = takeover_candidates;
                         this.home.card_context = card_context;
                         this.home.icons.extend(icons);
-                        if !this.home.apps.iter().map(|a| &a.id).eq(apps.iter().map(|a| &a.id)) {
+                        if !this
+                            .home
+                            .apps
+                            .iter()
+                            .map(|a| &a.id)
+                            .eq(apps.iter().map(|a| &a.id))
+                        {
                             this.home.card_columns = 0;
                         } else if this.home.card_columns > 0 {
                             // Only invalidate rows whose content can change height.
                             // Token/proxy/note updates must not remeasure the whole grid.
-                            let changed_rows: std::collections::BTreeSet<_> = this.home.apps.iter()
-                                .zip(&apps).enumerate().filter_map(|(index, (old, new))| {
-                                    let before = this.home.previews.get(&old.id)
+                            let changed_rows: std::collections::BTreeSet<_> = this
+                                .home
+                                .apps
+                                .iter()
+                                .zip(&apps)
+                                .enumerate()
+                                .filter_map(|(index, (old, new))| {
+                                    let before = this
+                                        .home
+                                        .previews
+                                        .get(&old.id)
                                         .map(|row| (&row.title, &row.summary, &row.payload));
-                                    let after = previews.get(&new.id)
+                                    let after = previews
+                                        .get(&new.id)
                                         .map(|row| (&row.title, &row.summary, &row.payload));
-                                    let had_links = this.home.links.get(&old.id).is_some_and(|v| !v.is_empty());
-                                    let has_links = links.get(&new.id).is_some_and(|v| !v.is_empty());
+                                    let had_links =
+                                        this.home.links.get(&old.id).is_some_and(|v| !v.is_empty());
+                                    let has_links =
+                                        links.get(&new.id).is_some_and(|v| !v.is_empty());
                                     (before != after || had_links != has_links)
                                         .then_some(index / this.home.card_columns)
-                                }).collect();
+                                })
+                                .collect();
                             for row in changed_rows {
                                 this.home.card_list.remeasure_items(row..row + 1);
                             }
@@ -374,19 +403,26 @@ impl AddressBookApp {
     }
     pub(super) fn open_app_card(&mut self, id: AppId, window: &mut Window, cx: &mut Context<Self>) {
         let (app, login) = match WorkspaceStore::open(self.book.paths())
-            .and_then(|store| Ok((store.load(&id)?, store.login_credentials(&id)?))) {
+            .and_then(|store| Ok((store.load(&id)?, store.login_credentials(&id)?)))
+        {
             Ok(data) => data,
             Err(error) => {
                 self.set_status(format!("读取失败：{error}"), cx);
                 return;
             }
         };
-        let username = login.as_ref().map(|login|login.username.clone())
-            .or_else(|| rv_business::shop::ShopProfile::from_app(&app).and_then(|shop|shop.login))
+        let username = login
+            .as_ref()
+            .map(|login| login.username.clone())
+            .or_else(|| rv_business::shop::ShopProfile::from_app(&app).and_then(|shop| shop.login))
             .unwrap_or_default();
-        let password = login.and_then(|login|login.password).unwrap_or_default();
-        self.home.login_username.update(cx, |state,cx| state.set_value(username,window,cx));
-        self.home.login_password.update(cx, |state,cx| state.set_value(password,window,cx));
+        let password = login.and_then(|login| login.password).unwrap_or_default();
+        self.home
+            .login_username
+            .update(cx, |state, cx| state.set_value(username, window, cx));
+        self.home
+            .login_password
+            .update(cx, |state, cx| state.set_value(password, window, cx));
         self.home
             .tags
             .update(cx, |s, cx| s.set_value(app.tags.join(", "), window, cx));
@@ -442,13 +478,20 @@ impl AddressBookApp {
         let login = if rv_business::strategy(&app.bundle_id).is_some() {
             let username = self.home.login_username.read(cx).value().to_string();
             let password = self.home.login_password.read(cx).value().to_string();
-            if username.is_empty() && password.is_empty() { None } else {
-                Some(AppLoginCredentials { username, password: (!password.is_empty()).then_some(password) })
+            if username.is_empty() && password.is_empty() {
+                None
+            } else {
+                Some(AppLoginCredentials {
+                    username,
+                    password: (!password.is_empty()).then_some(password),
+                })
             }
-        } else { None };
-        match WorkspaceStore::open(self.book.paths())
-            .and_then(|mut s| s.save_with_proxy_and_login(&app, self.home.proxies.binding.as_deref(), login.as_ref()))
-        {
+        } else {
+            None
+        };
+        match WorkspaceStore::open(self.book.paths()).and_then(|mut s| {
+            s.save_with_proxy_and_login(&app, self.home.proxies.binding.as_deref(), login.as_ref())
+        }) {
             Ok(_) => {
                 self.modal = Modal::None;
                 self.home.editing = None;
@@ -459,7 +502,9 @@ impl AddressBookApp {
         }
     }
     pub(super) fn defer_profile_completion(
-        &self, saved: bool, _owner: EntityId,
+        &self,
+        saved: bool,
+        _owner: EntityId,
         completion: impl FnOnce(bool, Option<String>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -476,7 +521,13 @@ impl AddressBookApp {
         completion: impl FnOnce(bool, Option<String>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.home.backup_syncing.get(id).is_some_and(|(_, current)| *current != owner) {
+        if self.read_only
+            || self
+                .home
+                .backup_syncing
+                .get(id)
+                .is_some_and(|(_, current)| *current != owner)
+        {
             self.defer_profile_completion(false, owner, completion, cx);
             return;
         }
@@ -484,8 +535,12 @@ impl AddressBookApp {
             previous.store(false, std::sync::atomic::Ordering::Release);
         }
         let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.home.profile_imports.insert(id.clone(), (owner, active.clone()));
-        if let Some(device) = source { self.home.backup_syncing.insert(id.clone(), (device, owner)); }
+        self.home
+            .profile_imports
+            .insert(id.clone(), (owner, active.clone()));
+        if let Some(device) = source {
+            self.home.backup_syncing.insert(id.clone(), (device, owner));
+        }
         let paths = self.book.paths().clone();
         let id = id.clone();
         let profile = profile.clone();
@@ -549,7 +604,9 @@ impl AddressBookApp {
         {
             return;
         }
-        if let Some((_, active)) = self.home.profile_imports.remove(id) { active.store(false, std::sync::atomic::Ordering::Release); }
+        if let Some((_, active)) = self.home.profile_imports.remove(id) {
+            active.store(false, std::sync::atomic::Ordering::Release);
+        }
         self.home.backup_syncing.remove(id);
         self.set_error_status(format!("账号备份同步失败：{message}"), cx);
     }
@@ -566,9 +623,16 @@ impl AddressBookApp {
             self.home.handoff_running.remove(&id);
             self.set_status("手机连接已结束，交接状态保留，RV 任务保持停止", cx);
         }
-        if refresh_owner { cx.notify(); }
+        if refresh_owner {
+            cx.notify();
+        }
         self.home.profile_imports.retain(|_, (current, active)| {
-            if *current == owner { active.store(false, std::sync::atomic::Ordering::Release); false } else { true }
+            if *current == owner {
+                active.store(false, std::sync::atomic::Ordering::Release);
+                false
+            } else {
+                true
+            }
         });
         let count = self.home.backup_syncing.len();
         self.home
@@ -580,11 +644,16 @@ impl AddressBookApp {
     }
 
     pub(super) fn run_shop_sync(
-        &mut self,id:AppId,operation:rv_business::Operation,cx:&mut Context<Self>,
+        &mut self,
+        id: AppId,
+        operation: rv_business::Operation,
+        cx: &mut Context<Self>,
     ) {
-        if self.read_only || !self.home.manual_syncs.insert((id.clone(),operation)){return;}
+        if self.read_only || !self.home.manual_syncs.insert((id.clone(), operation)) {
+            return;
+        }
         self.home.jobs.insert(id.clone());
-        let paths=self.book.paths().clone();
+        let paths = self.book.paths().clone();
         cx.notify();
         cx.spawn(async move |this,cx| {
             let result=rv_business::shop_sync::synchronize(paths,id.clone(),operation).await;
@@ -602,8 +671,20 @@ impl AddressBookApp {
             });
         }).detach();
     }
-    pub(super) fn refresh_card_product(&mut self, id: AppId, product_id: String, cx: &mut Context<Self>) {
-        if self.read_only || !self.home.product_syncs.insert((id.clone(), product_id.clone())) { return; }
+    pub(super) fn refresh_card_product(
+        &mut self,
+        id: AppId,
+        product_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only
+            || !self
+                .home
+                .product_syncs
+                .insert((id.clone(), product_id.clone()))
+        {
+            return;
+        }
         let paths = self.book.paths().clone();
         cx.notify();
         cx.spawn(async move |this, cx| {

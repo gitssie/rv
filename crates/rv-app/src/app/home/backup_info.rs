@@ -2,9 +2,10 @@
 use super::*;
 use chrono::{DateTime, Local};
 use gpui_component::{
+    Icon,
     description_list::{DescriptionItem, DescriptionList},
     group_box::GroupBox,
-    Icon, h_flex, v_flex,
+    h_flex, v_flex,
 };
 
 impl AddressBookApp {
@@ -23,11 +24,7 @@ impl AddressBookApp {
             .collect()
     }
 
-    pub(super) fn render_backup_info(
-        &self,
-        id: &AppId,
-        _cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn render_backup_info(&self, id: &AppId, _cx: &mut Context<Self>) -> AnyElement {
         let links = self.home.links.get(id).cloned().unwrap_or_default();
         let sources: Vec<_> = links
             .iter()
@@ -65,15 +62,19 @@ impl AddressBookApp {
         v_flex()
             .gap_3()
             .children(sources.iter().map(|(device, fields)| {
-                GroupBox::new().title(
-                    h_flex().gap_2().items_center()
-                        .child(Icon::new(crate::assets::FunctionIcon::Archive))
-                        .child(device.clone()),
-                ).child(
-                    DescriptionList::horizontal().columns(1).children(
-                        fields.iter().map(|(label, value)| DescriptionItem::new(*label).value(value.clone())),
-                    ),
-                )
+                GroupBox::new()
+                    .title(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(Icon::new(crate::assets::FunctionIcon::Archive))
+                            .child(device.clone()),
+                    )
+                    .child(DescriptionList::horizontal().columns(1).children(
+                        fields.iter().map(|(label, value)| {
+                            DescriptionItem::new(*label).value(value.clone())
+                        }),
+                    ))
             }))
             .into_any_element()
     }

@@ -88,7 +88,8 @@ impl AddressBookApp {
                 .background_executor()
                 .spawn(async move {
                     let store = WorkspaceStore::open(&paths).map_err(|e| e.to_string())?;
-                    let chat_accounts = Some(rv_business::chat::accounts_for_apps(&paths, &query_ids)?);
+                    let chat_accounts =
+                        Some(rv_business::chat::accounts_for_apps(&paths, &query_ids)?);
                     let apps = store
                         .list_for_ids(
                             &AppQuery {
@@ -145,8 +146,7 @@ impl AddressBookApp {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.home.row_loading = false;
-                if this.chat.data_sequences[0] == chat_accounts_sequence
-                {
+                if this.chat.data_sequences[0] == chat_accounts_sequence {
                     if let Ok((_, _, _, _, _, _, _, Some(accounts))) = &result {
                         let changed: std::collections::HashSet<_> = ids.iter().cloned().collect();
                         let mut accounts: HashMap<_, _> = accounts
@@ -207,7 +207,11 @@ impl AddressBookApp {
                             this.home.links.extend(links);
                             this.home.card_context.extend(contexts);
                             this.home.previews.extend(previews);
-                            super::sort_home_apps(&mut this.home.apps, &this.home.previews, this.home.filter);
+                            super::sort_home_apps(
+                                &mut this.home.apps,
+                                &this.home.previews,
+                                this.home.filter,
+                            );
                             this.home.icons.extend(icons);
                             if !missing_icons.is_empty() {
                                 for control in this.home.controls.values() {

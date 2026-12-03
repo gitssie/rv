@@ -76,7 +76,9 @@ impl AddressBookApp {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(gpui_component::alert::Alert::error("home-load-error", error).flex_1())
+                        .child(
+                            gpui_component::alert::Alert::error("home-load-error", error).flex_1(),
+                        )
                         .child(
                             Button::new("home-retry")
                                 .ghost()
@@ -172,8 +174,10 @@ impl AddressBookApp {
                         })
                         .accessibility_label(name)
                         .tooltip(name)
-                        .when(!matches!(filter,AppFilter::Rv | AppFilter::Phone), |button|
-                            button.child(div().text_xs().child(name)))
+                        .when(
+                            !matches!(filter, AppFilter::Rv | AppFilter::Phone),
+                            |button| button.child(div().text_xs().child(name)),
+                        )
                         .selected(
                             std::mem::discriminant(&self.home.filter)
                                 == std::mem::discriminant(&filter),
@@ -222,14 +226,22 @@ impl AddressBookApp {
             .child(
                 h_flex()
                     .id("app-result-count")
-                    .debug_selector(||"app-result-count".into())
-                    .gap_1().items_center()
+                    .debug_selector(|| "app-result-count".into())
+                    .gap_1()
+                    .items_center()
                     .text_xs()
                     .text_color(theme::muted(cx))
-                    .tooltip({let count=self.home.apps.len();move |window,cx|Tooltip::new(format!("共 {count} 项")).build(window,cx)})
+                    .tooltip({
+                        let count = self.home.apps.len();
+                        move |window, cx| Tooltip::new(format!("共 {count} 项")).build(window, cx)
+                    })
                     .child(if self.home.loading {
-                        gpui_component::spinner::Spinner::new().small().into_any_element()
-                    } else {Icon::new(FunctionIcon::All).small().into_any_element()})
+                        gpui_component::spinner::Spinner::new()
+                            .small()
+                            .into_any_element()
+                    } else {
+                        Icon::new(FunctionIcon::All).small().into_any_element()
+                    })
                     .child(self.home.apps.len().to_string()),
             )
             .into_any_element()

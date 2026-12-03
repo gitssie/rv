@@ -346,8 +346,11 @@ fn vinted_product(
                 .when(list, |column| column.gap_0())
                 .child(
                     h_flex()
-                        .id(SharedString::from(format!("product-title-{}",row.id)))
-                        .debug_selector({let id=row.id.clone();move ||format!("product-title-{id}")})
+                        .id(SharedString::from(format!("product-title-{}", row.id)))
+                        .debug_selector({
+                            let id = row.id.clone();
+                            move || format!("product-title-{id}")
+                        })
                         .when(list, |title| title.items_center())
                         .min_w_0()
                         .gap_1()

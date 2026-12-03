@@ -197,7 +197,7 @@ impl Managed {
         record: &Value,
     ) -> Result<Option<FunctionCommand>, String> {
         let succeeded = record.get("error").is_none() && record["result"]["outcome"] == "succeeded";
-        if self.phase == Phase::ChangePassword && record["result"]["password_changed"] == true {
+        if self.phase == Phase::ChangePassword && native_bool(&record["result"]["password_changed"]) == Some(true) {
             // A confirmed remote commit must update the current password even when a
             // later native step reports an error. Keep the original password unchanged.
             let expected = self.account.clone();
@@ -224,7 +224,7 @@ impl Managed {
             self.failed(ctx, &json!({}), true).await?;
             return Err("iOS 未确认密码修改成功；新旧密码已保留，请查询原操作结果".into());
         }
-        if record["result"]["authenticated"] != true {
+        if native_bool(&record["result"]["authenticated"]) != Some(true) {
             self.failed(ctx, &json!({}), true).await?;
             return Err("iOS 未返回已认证的登录结果".into());
         }
@@ -352,7 +352,7 @@ pub(super) async fn run(
                }
                Ok(None)=>{
                 record["method"]=json!(if m.manual {"changePassword"} else {"signInAppStore"});
-                if m.manual&&m.phase==Phase::LoginNewPassword&&m.account.init_status==AppleInitStatus::Ready&&record["result"]["authenticated"]==true {record["result"]["password_changed"]=json!(true);}
+                if m.manual&&m.phase==Phase::LoginNewPassword&&m.account.init_status==AppleInitStatus::Ready&&native_bool(&record["result"]["authenticated"])==Some(true) {record["result"]["password_changed"]=json!(true);}
                 managed=None;
                },
                Err(e)=>{let _=events.send(FunctionEvent::Uncertain(e)).await;managed=None;continue;}

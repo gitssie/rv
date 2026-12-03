@@ -30,7 +30,7 @@ pub(super) fn current_account(method: &str, state: &Value) -> Result<String, Str
     }
     if method == "enableICloud" {
         return domain_account(state, "app_store")?
-            .filter(|_| state["app_store"]["account"]["authenticated"] == true)
+            .filter(|_| native_bool(&state["app_store"]["account"]["authenticated"]) == Some(true))
             .map(str::to_owned)
             .ok_or_else(|| "请先登录 App Store，再登录 iCloud".into());
     }
@@ -56,7 +56,7 @@ pub(super) fn current_account(method: &str, state: &Value) -> Result<String, Str
     // Complete Apple signout can also target a phone signed in to App Store only.
     if matches!(method, "signOutAppleID" | "changePassword")
         && let Some(id) = domain_account(state, "app_store")?
-        && state["app_store"]["account"]["authenticated"] == true
+        && native_bool(&state["app_store"]["account"]["authenticated"]) == Some(true)
     {
         return Ok(id.into());
     }
@@ -141,6 +141,21 @@ mod tests {
         assert!(current_account("enableICloud", &state(Some("cloud@test"), None, None)).is_err());
         value["app_store"]["status"] = json!("conflict");
         assert!(current_account("enableICloud", &value).is_err());
+    }
+
+    #[test]
+    fn native_authentication_flags_keep_unknown_distinct_from_false() {
+        let mut value = state(None, None, Some("store@test"));
+        for flag in [json!(true), json!(1)] {
+            value["app_store"]["account"]["authenticated"] = flag;
+            assert_eq!(current_account("enableICloud", &value).unwrap(), "store@test");
+            assert_eq!(current_account("changePassword", &value).unwrap(), "store@test");
+        }
+        for flag in [json!(false), json!(0), json!(null), json!(2), json!("true")] {
+            value["app_store"]["account"]["authenticated"] = flag;
+            assert!(current_account("enableICloud", &value).is_err());
+            assert!(current_account("changePassword", &value).is_err());
+        }
     }
 
     #[test]

@@ -69,12 +69,20 @@ jobs:
           name: windows-aarch64
           path: dist/arm64
 
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.X64_RUN }}
+          name: registration-runtime
+          path: dist/registration
+
       - name: Verify checksums
         shell: bash
         run: |
           set -euo pipefail
           (cd dist/x64 && sha256sum -c SHA256SUMS-windows-x86_64.txt)
           (cd dist/arm64 && sha256sum -c SHA256SUMS-windows-aarch64.txt)
+          (cd dist/registration && sha256sum -c SHA256SUMS-registration.txt)
 
       - name: Publish preview
         env:
@@ -86,7 +94,7 @@ jobs:
           Windows 预览版，源码提交：$SOURCE_SHA。
 
           - Intel/AMD 电脑下载 x86_64-setup.exe；Windows ARM 电脑下载 aarch64-setup.exe。
-          - ZIP 为便携版，SHA256SUMS 文件提供校验值。
+          - windows ZIP 为便携版；rv-registration ZIP 是独立 Python 注册依赖资源，安装包已内置同一版本。SHA256SUMS 文件提供校验值。
           - 安装目录可选，数据默认保存在 rv.exe 同目录的 data 文件夹，升级和卸载保留 data。RV_DATA_DIR 显式覆盖仍有效。
           - 两种架构均通过 132 项存储测试、release 编译、安装打包、自定义目录安装、重装及卸载后数据保留验证。
           - 安装包未进行代码签名；真实桌面 GPU、VNC 与手机交互仍需 Windows 电脑验证。
@@ -95,4 +103,4 @@ jobs:
           - https://github.com/$GH_REPO/actions/runs/$X64_RUN
           - https://github.com/$GH_REPO/actions/runs/$ARM64_RUN
           EOF
-          gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --title "RV Windows 0.2.0 Preview" --notes-file notes.md --prerelease dist/x64/*.exe dist/x64/*.zip dist/x64/SHA256SUMS-*.txt dist/arm64/*.exe dist/arm64/*.zip dist/arm64/SHA256SUMS-*.txt
+          gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --title "RV Windows 0.2.0 Preview" --notes-file notes.md --prerelease dist/x64/*.exe dist/x64/*.zip dist/x64/SHA256SUMS-*.txt dist/arm64/*.exe dist/arm64/*.zip dist/arm64/SHA256SUMS-*.txt dist/registration/*

@@ -132,6 +132,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-backspace", DeleteSelected, Some("AddressBook")),
         KeyBinding::new("cmd-q", QuitApp, None),
         KeyBinding::new("cmd-w", ChatClose, Some("ChatWindow")),
+        KeyBinding::new("cmd-w", RegistrationClose, Some("RegistrationWindow")),
+        KeyBinding::new("escape", CloseModal, Some("RegistrationWindow")),
         KeyBinding::new("cmd-shift-f", SessionFullscreen, Some("Session")),
         KeyBinding::new("cmd-shift-f", FileTransferFullscreen, Some("FileTransfer")),
         KeyBinding::new("cmd-c", AppleAccountCopyCell, Some("AppleAccounts")),

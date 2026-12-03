@@ -164,6 +164,13 @@ pub fn generate_apple_password() -> Result<String, StoreError> {
         }
     }
 }
+/// A bounded registry page. The final row is the cursor for the next page.
+pub struct AppleAccountsPage {
+    pub rows: Vec<AppleAccount>,
+    pub total: usize,
+    pub has_more: bool,
+}
+
 impl WorkspaceStore {
     pub fn apple_account(&self, apple_id: &str) -> Result<Option<AppleAccount>, StoreError> {
         self.db
@@ -175,6 +182,37 @@ impl WorkspaceStore {
             .optional()
             .map_err(Into::into)
     }
+    /// Edit only metadata, without invalidating an in-flight password operation's revision.
+    pub fn update_apple_account_note(
+        &mut self,
+        expected: &AppleAccount,
+        note: &str,
+    ) -> Result<(), StoreError> {
+        let changed = self.db.execute(
+            "UPDATE apple_accounts SET note=?4,updated_at=MAX(updated_at,?5) WHERE apple_id=?1 AND created_at=?2 AND note=?3",
+            params![expected.apple_id, expected.created_at, expected.note, note, now()],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Delete only the local registry row that the user reviewed.
+    pub fn delete_apple_account(&mut self, expected: &AppleAccount) -> Result<(), StoreError> {
+        if expected.account_status == AppleAccountStatus::Active {
+            return Err(StoreError::Invalid("正常账号不能删除".into()));
+        }
+        let changed = self.db.execute(
+            "DELETE FROM apple_accounts WHERE apple_id=?1 AND created_at=?2 AND revision=?3 AND note=?4 AND account_status<>'active'",
+            params![expected.apple_id, expected.created_at, expected.revision, expected.note],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Conflict);
+        }
+        Ok(())
+    }
+
     pub fn apple_account_for_password_operation(
         &self,
         id: &str,
@@ -201,6 +239,39 @@ impl WorkspaceStore {
             .collect::<Result<_, _>>()
             .map_err(Into::into)
     }
+    /// Keyset pagination preserves order when newer accounts are inserted between reads.
+    /// Search has the same literal metadata-only semantics as `query_apple_accounts`.
+    pub fn query_apple_accounts_page(
+        &mut self,
+        query: &str,
+        after: Option<(i64, &str)>,
+        limit: usize,
+    ) -> Result<AppleAccountsPage, StoreError> {
+        let query = query.trim().to_lowercase();
+        if query.len() > 1024 || !(1..=1000).contains(&limit) {
+            return Err(invalid());
+        }
+        let filter = "(?1='' OR instr(lower(apple_id||' '||COALESCE(device_id,'')||' '||note||' '||params||' '||account_status||' '||init_status),?1)>0)";
+        let tx = self.db.transaction()?;
+        let total: i64 = tx.query_row(
+            &format!("SELECT count(*) FROM apple_accounts WHERE {filter}"),
+            [&query],
+            |row| row.get(0),
+        )?;
+        let mut rows = tx.prepare(&format!(
+            "SELECT {COLS} FROM apple_accounts WHERE {filter} AND (?2 IS NULL OR created_at<?2 OR (created_at=?2 AND apple_id>?3)) ORDER BY created_at DESC,apple_id LIMIT ?4"
+        ))?.query_map(params![query, after.map(|v| v.0), after.map(|v| v.1), (limit + 1) as i64], from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        tx.commit()?;
+        Ok(AppleAccountsPage {
+            rows,
+            total: total as usize,
+            has_more,
+        })
+    }
+
     /// Saves the first supplied password once; subsequent paste/login attempts use the current stored password.
     pub fn prepare_apple_login(
         &mut self,
@@ -619,6 +690,220 @@ mod tests {
             assert!(s.query_apple_accounts(query).unwrap().is_empty());
         }
     }
+    #[test]
+    fn paged_accounts_keep_stable_order_and_literal_metadata_search() {
+        let (_dir, mut store) = setup();
+        for id in [
+            "a@example.test",
+            "b@example.test",
+            "c@example.test",
+            "d@example.test",
+        ] {
+            store
+                .prepare_apple_login(id, "Original123", None, None, &serde_json::json!({}))
+                .unwrap();
+        }
+        store
+            .db
+            .execute(
+                "UPDATE apple_accounts SET created_at=100,note='100%_value'",
+                [],
+            )
+            .unwrap();
+        let first = store
+            .query_apple_accounts_page("100%_value", None, 2)
+            .unwrap();
+        assert_eq!(first.total, 4);
+        assert!(first.has_more);
+        assert_eq!(
+            first
+                .rows
+                .iter()
+                .map(|r| r.apple_id.as_str())
+                .collect::<Vec<_>>(),
+            ["a@example.test", "b@example.test"]
+        );
+        // Insert ahead of the cursor: it must not shift the second page.
+        store
+            .prepare_apple_login(
+                "new@example.test",
+                "Original123",
+                None,
+                None,
+                &serde_json::json!({}),
+            )
+            .unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE apple_accounts SET note='100%_value' WHERE apple_id='new@example.test'",
+                [],
+            )
+            .unwrap();
+        let cursor = first.rows.last().unwrap();
+        let second = store
+            .query_apple_accounts_page("100%_value", Some((cursor.created_at, &cursor.apple_id)), 2)
+            .unwrap();
+        assert_eq!(second.total, 5);
+        assert!(!second.has_more);
+        assert_eq!(
+            second
+                .rows
+                .iter()
+                .map(|r| r.apple_id.as_str())
+                .collect::<Vec<_>>(),
+            ["c@example.test", "d@example.test"]
+        );
+        for query in ["Original123", "%__", "' OR 1=1 --"] {
+            let page = store.query_apple_accounts_page(query, None, 2).unwrap();
+            assert_eq!(page.total, 0);
+            assert!(page.rows.is_empty());
+            assert!(!page.has_more);
+        }
+        assert!(store.query_apple_accounts_page("", None, 0).is_err());
+        assert!(store.query_apple_accounts_page("", None, 1001).is_err());
+    }
+
+    #[test]
+    fn note_edits_preserve_credentials_and_allow_clearing() {
+        let (dir, mut store) = setup();
+        let original = first(&mut store);
+        store
+            .update_apple_account_note(&original, "待清理\n复查")
+            .unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        let reloaded = WorkspaceStore::open(&paths)
+            .unwrap()
+            .apple_account(&original.apple_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.note, "待清理\n复查");
+        assert_eq!(reloaded.revision, original.revision);
+        assert_eq!(reloaded.password, original.password);
+        assert_eq!(reloaded.original_password, original.original_password);
+        assert_eq!(
+            store
+                .query_apple_accounts_page("待清理", None, 100)
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert!(matches!(
+            store.update_apple_account_note(&original, "旧窗口覆盖"),
+            Err(StoreError::Conflict)
+        ));
+        // Metadata edits must not cause a pending credential callback to lose its CAS.
+        store.apple_login_succeeded(&original).unwrap();
+        store.update_apple_account_note(&reloaded, "").unwrap();
+        assert!(
+            store
+                .apple_account(&original.apple_id)
+                .unwrap()
+                .unwrap()
+                .note
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn delete_account_checks_reviewed_row_and_keeps_other_accounts() {
+        let (_dir, mut store) = setup();
+        let original = first(&mut store);
+        let other = store
+            .prepare_apple_login(
+                "keep@example.test",
+                "Other123",
+                None,
+                None,
+                &serde_json::json!({}),
+            )
+            .unwrap()
+            .account;
+        store
+            .update_apple_account_note(&original, "保留说明")
+            .unwrap();
+        assert!(matches!(
+            store.delete_apple_account(&original),
+            Err(StoreError::Conflict)
+        ));
+        let current = store.apple_account(&original.apple_id).unwrap().unwrap();
+        let latest = store.apple_login_succeeded(&current).unwrap();
+        assert!(matches!(
+            store.delete_apple_account(&current),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.delete_apple_account(&latest),
+            Err(StoreError::Invalid(_))
+        ));
+        store.db.execute("UPDATE apple_accounts SET account_status='locked',revision=revision+1 WHERE apple_id=?1", [&original.apple_id]).unwrap();
+        let latest = store.apple_account(&original.apple_id).unwrap().unwrap();
+        store.delete_apple_account(&latest).unwrap();
+        assert!(store.apple_account(&original.apple_id).unwrap().is_none());
+        assert!(store.apple_account(&other.apple_id).unwrap().is_some());
+        assert!(
+            store
+                .query_apple_accounts_page("test@example.com", None, 100)
+                .unwrap()
+                .rows
+                .is_empty()
+        );
+        assert!(matches!(
+            store.update_apple_account_note(&latest, "不能重建"),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.delete_apple_account(&latest),
+            Err(StoreError::Conflict)
+        ));
+    }
+
+    #[test]
+    fn normal_accounts_cannot_be_deleted_even_with_a_stale_status_snapshot() {
+        let (_dir, mut store) = setup();
+        let original = first(&mut store);
+        store
+            .db
+            .execute(
+                "UPDATE apple_accounts SET account_status='active' WHERE apple_id=?1",
+                [&original.apple_id],
+            )
+            .unwrap();
+        assert!(matches!(
+            store.delete_apple_account(&original),
+            Err(StoreError::Conflict)
+        ));
+        let active = store.apple_account(&original.apple_id).unwrap().unwrap();
+        assert!(matches!(
+            store.delete_apple_account(&active),
+            Err(StoreError::Invalid(_))
+        ));
+        assert!(store.apple_account(&original.apple_id).unwrap().is_some());
+        for status in ["unknown", "locked", "disabled"] {
+            let account = store
+                .prepare_apple_login(
+                    &format!("{status}@example.test"),
+                    "Fixture123",
+                    None,
+                    None,
+                    &serde_json::json!({}),
+                )
+                .unwrap()
+                .account;
+            store
+                .db
+                .execute(
+                    "UPDATE apple_accounts SET account_status=?2 WHERE apple_id=?1",
+                    params![account.apple_id, status],
+                )
+                .unwrap();
+            let account = store.apple_account(&account.apple_id).unwrap().unwrap();
+            store.delete_apple_account(&account).unwrap();
+            assert!(store.apple_account(&account.apple_id).unwrap().is_none());
+        }
+    }
+
     #[test]
     fn generated_passwords_are_exactly_eight_mixed_ascii_characters() {
         for _ in 0..512 {

@@ -10,8 +10,33 @@ const UI_REM_PX: f32 = BODY_FONT_PX / 0.875;
 pub fn surface(cx: &App) -> Hsla {
     cx.theme().background
 }
+pub fn table_header_surface(cx: &App) -> Hsla {
+    *cx.theme().tokens.table_head
+}
+pub fn table_row_surface(striped: bool, cx: &App) -> Hsla {
+    if striped { *cx.theme().tokens.table_even } else { cx.theme().background }
+}
 pub fn card(cx: &App) -> Hsla {
     cx.theme().popover
+}
+// Registration cards reuse the component palette in both appearance modes.
+pub fn registration_stage_surface(active: bool, completed: bool, cx: &App) -> Hsla {
+    // Neutral RV surfaces; reserve the primary tint for the current/selected card.
+    let base = cx.theme().background.mix(cx.theme().foreground, if is_dark(cx) { 0.97 } else { 0.99 });
+    if completed { base.mix(cx.theme().success, 0.96) }
+    else if active { base.mix(cx.theme().primary, if is_dark(cx) { 0.94 } else { 0.96 }) }
+    else { base }
+}
+pub fn registration_badge_surface(cx: &App) -> Hsla {
+    if is_dark(cx) { cx.theme().secondary } else { cx.theme().muted_foreground }
+}
+pub fn registration_stage_border(active: bool, completed: bool, cx: &App) -> Hsla {
+    if completed { cx.theme().success.opacity(0.65) }
+    else if active { cx.theme().primary } else { cx.theme().border }
+}
+pub fn registration_stage_pulse_border(border: Hsla, phase: f32) -> Hsla {
+    let wave = (1. - (phase * std::f32::consts::TAU).cos()) * 0.5;
+    border.opacity(0.45 + wave * 0.55)
 }
 pub fn chat_header_avatar_size() -> Pixels { px(32.) }
 pub fn chat_header_metadata_style(cx: &App) -> StyleRefinement {

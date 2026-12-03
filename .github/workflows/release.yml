@@ -61,6 +61,8 @@ jobs:
           APP=dist/RV.app
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp assets/app-icon.icns "$APP/Contents/Resources/app-icon.icns"
+          python3 scripts/package-registration-runtime.py --verify-only
+          cp -rf python/registration "$APP/Contents/Resources/registration"
           lipo -create dist/bin/rv-aarch64 dist/bin/rv-x86_64 \
             -output "$APP/Contents/MacOS/$BINARY"
           cat > "$APP/Contents/Info.plist" <<EOF
@@ -137,6 +139,8 @@ jobs:
           STAGE="rv-$VERSION-linux-${{ matrix.arch }}"
           mkdir -p "dist/$STAGE"
           cp "target/release/$BINARY" LICENSE README.md "dist/$STAGE/"
+          python3 scripts/package-registration-runtime.py --verify-only
+          cp -rf python/registration "dist/$STAGE/registration"
           tar -C dist -czf "dist/$STAGE.tar.gz" "$STAGE"
 
       - uses: actions/upload-artifact@v4

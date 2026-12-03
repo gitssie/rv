@@ -4,6 +4,9 @@ These aliases apply only to interface copy, never account values or codes.
 """
 
 LABELS = {
+    "Inscris-toi": ("Sign up", "Create an account"),
+    "Vérifie ton adresse e-mail": ("Verify your email address", "Verify your email"),
+    "Ta communauté t'attend !": ("Your community is waiting!", "Your community awaits!"),
     "S'inscrire sur Vinted": ("Sign up for Vinted", "Join Vinted"),
     "J'ai déjà un compte": ("I already have an account", "Already have an account"),
     "Continuer avec une adresse e-mail": ("Continue with email", "Continue with e-mail", "Sign up with email"),
@@ -31,6 +34,8 @@ LABELS = {
     "Voir mes annonces": ("View my listings", "See my listings"),
     "Numéro de téléphone": ("Phone number",),
     "Vérifie ton numéro de téléphone": ("Verify your phone number",),
+    "Ajoute un numéro de téléphone pour sécuriser ton compte": ("Add a phone number to secure your account", "Add your phone number to secure your account"),
+    "Ajouter mon numéro de téléphone": ("Add my phone number", "Add phone number"),
     "Ta session a été bloquée": ("Your session has been blocked", "Your session was blocked"),
     "Ton compte est bloqué": ("Your account is blocked", "Your account has been blocked"),
     "Ce nom d'utilisateur existe déjà sur Vinted": ("Ce nom d'utilisateur est déjà utilisé", "Username already taken", "This username is already taken", "This username already exists on Vinted"),

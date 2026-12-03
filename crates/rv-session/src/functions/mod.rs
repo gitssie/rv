@@ -4,8 +4,11 @@ mod apple_accounts;
 pub mod apple_credentials;
 mod code_url;
 mod diagnostics;
+mod error_message;
+pub use error_message::apple_error_message;
 pub mod registration;
 use crate::mailbox;
+pub use ::zxtouch::native_bool;
 mod operation_stream;
 mod spec;
 use code_url::fetch_code;
@@ -378,6 +381,7 @@ impl FunctionRuntime {
             send(FunctionEvent::Available(true));
         }
         while let Ok(event) = self.rx.try_recv() {
+            let mut read_profile = false;
             if matches!(event, FunctionEvent::AccountState(_)) {
                 self.account_refresh_pending = false;
                 if std::mem::take(&mut self.account_refresh_again) {
@@ -390,6 +394,10 @@ impl FunctionRuntime {
                     | FunctionEvent::EmailCodePending(record) => Some(record),
                     _ => None,
                 };
+                read_profile = record.is_some_and(|r| {
+                    r["method"] == "enableICloud" && r["status"] == "completed"
+                        && r.get("error").is_none() && r["result"]["outcome"] == "succeeded"
+                });
                 if record.is_some_and(|r| {
                     r["status"] == "completed"
                         && matches!(
@@ -424,6 +432,9 @@ impl FunctionRuntime {
                 }
             }
             send(event);
+            if read_profile {
+                self.command(FunctionCommand::Invoke { id: "apple-query".into(), text: String::new() }, send);
+            }
         }
     }
 }
@@ -441,7 +452,7 @@ pub fn email_binding_prepared(record: &Value) -> bool {
 pub fn uncertain_result(task: u8, record: &Value) -> bool {
     let error = &record["error"];
     record["result"]["outcome"] == "unknown"
-        || (task == 32 && (error["outcome_unknown"] == true
+        || (task == 32 && (native_bool(&error["outcome_unknown"]) == Some(true)
             || matches!(service_error_code(record), Some("outcome_unknown" | "missing_result"))))
         || matches!(
             error["code"].as_str(),
@@ -454,8 +465,8 @@ pub fn uncertain_result(task: u8, record: &Value) -> bool {
             && error["domain"] == "TVAppStateServices"
             && error["code"].as_i64() == Some(4))
         // Partial files describe the aftermath of a known failure, not a missing outcome.
-        || (task != 32 && (error["state_may_be_partial"] == true
-            || error["archive_may_be_partial"] == true))
+        || (task != 32 && (native_bool(&error["state_may_be_partial"]) == Some(true)
+            || native_bool(&error["archive_may_be_partial"]) == Some(true)))
 }
 /// The caller must first correlate the record to its submitted operation scope.
 pub fn confirmed_backup_deletion(record: &Value, bundle: &str, backup: &str) -> bool {
@@ -466,7 +477,7 @@ pub fn confirmed_backup_deletion(record: &Value, bundle: &str, backup: &str) -> 
         && record["method"] == "delete"
         && record.get("error").is_none_or(Value::is_null)
         && !uncertain_result(32, record)
-        && record["result"]["deleted"] == true
+        && native_bool(&record["result"]["deleted"]) == Some(true)
         && record["result"]["bundle_id"] == bundle
         && record["result"]["backup_id"] == backup
         && record["result"]["idfv"] == idfv
@@ -506,7 +517,7 @@ fn accepted_code(response: &Value, id: &str) -> Result<(), String> {
     if response.get("error").is_some() {
         return Err(service_error(response));
     }
-    if response["operation_id"] != id || response["accepted"] != true {
+    if response["operation_id"] != id || native_bool(&response["accepted"]) != Some(true) {
         return Err("验证码提交未确认，请查询原操作结果".into());
     }
     Ok(())

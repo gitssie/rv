@@ -1,5 +1,6 @@
 //! Presentation of Apple operations. Native receipts remain available in details.
 use super::*;
+use gpui_component::description_list::{DescriptionItem, DescriptionList};
 
 fn account_id<'a>(state: Option<&'a serde_json::Value>, domain: &str) -> Option<&'a str> {
     let state = state?;
@@ -59,19 +60,14 @@ fn profile_status(section: &serde_json::Value) -> &'static str {
     }
 }
 
-fn account_detail_row(
-    id: &'static str,
-    label: &'static str,
-    value: String,
-    cx: &App,
-) -> impl IntoElement {
-    h_flex()
-        .items_start()
-        .gap_3()
-        .min_w_0()
-        .debug_selector(move || format!("apple-state-{id}"))
-        .child(crate::typography::label(label, cx).text_color(theme::muted(cx)))
-        .child(div().flex_1().min_w_0().text_right().text_sm().child(value))
+fn account_detail_item(id: &'static str, label: &'static str, value: String) -> DescriptionItem {
+    DescriptionItem::new(label).value(
+        div()
+            .min_w_0()
+            .debug_selector(move || format!("apple-state-{id}"))
+            .child(value)
+            .into_any_element(),
+    )
 }
 
 impl SessionView {
@@ -266,9 +262,10 @@ impl SessionView {
                 },
             )
             .when_some(self.functions.account_error.clone(), |column, error| {
-                column.child(
-                    gpui_component::alert::Alert::error("apple-account-error", format!("账户读取失败：{error}")),
-                )
+                column.child(gpui_component::alert::Alert::error(
+                    "apple-account-error",
+                    format!("账户读取失败：{error}"),
+                ))
             })
     }
 
@@ -356,12 +353,13 @@ impl SessionView {
         }
         match spec.id {
             "apple-query" => {
-                let storage = self.functions.result.as_ref()
+                // Routine persistence success belongs to the receipt, not this data panel.
+                let storage = self
+                    .functions
+                    .result
+                    .as_ref()
                     .and_then(|record| record["local_storage"]["apple_profile"].as_str());
                 match storage {
-                    Some("saved") => {
-                        content = content.child(crate::typography::caption("已读取的资料已保存到 Apple ID 记录", cx));
-                    }
                     Some("failed") => {
                         content = content.child(gpui_component::alert::Alert::warning(
                             "apple-profile-save-failed",
@@ -376,38 +374,18 @@ impl SessionView {
                     }
                     _ => (),
                 }
+                let mut fields = Vec::new();
                 for (domain, label) in [
                     ("identity", "Apple 账户"),
                     ("app_store", "App Store"),
                     ("icloud", "iCloud"),
                 ] {
-                    let status = match domain_signed(Some(result), domain) {
-                        Some(true) => "已登录",
-                        Some(false) => "未登录",
-                        None => "状态未确认",
+                    let value = match domain_signed(Some(result), domain) {
+                        Some(true) => account_id(Some(result), domain).unwrap_or("—").to_owned(),
+                        Some(false) => "未登录".to_owned(),
+                        None => "状态未确认".to_owned(),
                     };
-                    content = content.child(
-                        v_flex()
-                            .gap_1()
-                            .min_w_0()
-                            .py_1()
-                            .debug_selector(move || format!("apple-state-{domain}"))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .child(crate::typography::label(label, cx))
-                                    .child(
-                                        crate::typography::label(status, cx)
-                                            .text_color(theme::muted(cx)),
-                                    ),
-                            )
-                            .when_some(account_id(Some(result), domain), |row, account| {
-                                row.child(
-                                    crate::typography::caption(account.to_owned(), cx)
-                                        .text_color(theme::muted(cx)),
-                                )
-                            }),
-                    );
+                    fields.push(account_detail_item(domain, label, value));
                 }
                 let settings = &result["apple_settings"];
                 let name = &settings["name"];
@@ -422,8 +400,7 @@ impl SessionView {
                 .filter(|part| !part.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
-                content = content.child(div().border_t_1().border_color(theme::line(cx)).mt_1());
-                content = content.child(account_detail_row(
+                fields.push(account_detail_item(
                     "name",
                     "姓名",
                     if full_name.is_empty() {
@@ -431,7 +408,6 @@ impl SessionView {
                     } else {
                         full_name
                     },
-                    cx,
                 ));
                 if email["status"] == "available" {
                     let addresses = email["data"]["reachable_emails"]
@@ -446,8 +422,8 @@ impl SessionView {
                         .filter(|value| !value.is_empty())
                         .or_else(|| email["data"]["primary_email"].as_str().map(str::to_owned))
                         .unwrap_or_else(|| "暂无联系邮箱".into());
-                    content = content.child(account_detail_row("email", "联系邮箱", addresses, cx));
-                    content = content.child(account_detail_row(
+                    fields.push(account_detail_item("email", "联系邮箱", addresses));
+                    fields.push(account_detail_item(
                         "forwarding",
                         "转发邮箱",
                         email["data"]["forwarding_email"]
@@ -455,14 +431,12 @@ impl SessionView {
                             .filter(|value| !value.is_empty())
                             .unwrap_or("未设置")
                             .into(),
-                        cx,
                     ));
                 } else {
-                    content = content.child(account_detail_row(
+                    fields.push(account_detail_item(
                         "email",
                         "联系邮箱",
                         profile_status(email).into(),
-                        cx,
                     ));
                 }
                 for (id, label, section, key, unit) in [
@@ -486,8 +460,9 @@ impl SessionView {
                         .filter(|_| section["status"] == "available")
                         .map(|items| format!("{} {unit}", items.len()))
                         .unwrap_or_else(|| profile_status(section).into());
-                    content = content.child(account_detail_row(id, label, value, cx));
+                    fields.push(account_detail_item(id, label, value));
                 }
+                content = content.child(DescriptionList::horizontal().columns(1).children(fields));
             }
             "authorization-list" => {
                 if let Some(apps) = result["apps"].as_array() {
@@ -551,7 +526,7 @@ impl SessionView {
                     }
                     let others = devices
                         .iter()
-                        .filter(|device| device["current_device"] == false)
+                        .filter(|device| native_bool(&device["current_device"]) == Some(false))
                         .count();
                     for device in devices {
                         content = content.child(
@@ -561,7 +536,7 @@ impl SessionView {
                                     format!(
                                         "{}{}",
                                         device["name"].as_str().unwrap_or("未命名设备"),
-                                        if device["current_device"] == true {
+                                        if native_bool(&device["current_device"]) == Some(true) {
                                             " · 本机"
                                         } else {
                                             ""

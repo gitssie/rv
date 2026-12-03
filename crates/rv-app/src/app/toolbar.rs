@@ -1,5 +1,5 @@
 //! Compact global actions; connection actions belong to their card or row.
-use super::{AddressBookApp, ViewMode};
+use super::{AddressBookApp, ViewMode, settings::SettingsPage};
 use crate::{actions::*, assets::FunctionIcon, theme};
 use gpui::*;
 use gpui_component::{
@@ -74,13 +74,36 @@ impl AddressBookApp {
                         .accessibility_label("消息")
                         .tooltip(message_tooltip)
                         .selected(self.chat.window.is_some())
-                        .on_click(cx.listener(|this, _, window, cx| this.open_chat(window,cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.open_chat(window, cx))),
                 ),
             )
-            .child(Button::new("registration-open")
-                .occlude().ghost().icon(IconName::Network).tooltip("Vinted 注册")
-                .accessibility_label("Vinted 注册").selected(self.registration.open)
-                .on_click(cx.listener(|this,_,window,cx|this.open_registration(window,cx))))
+            .child(
+                Button::new("registration-open")
+                    .occlude()
+                    .ghost()
+                    .icon(FunctionIcon::Registration)
+                    .accessibility_label("Vinted 注册")
+                    .selected(self.registration.open || self.registration.window.is_some())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_registration(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("apple-accounts-open")
+                    .occlude()
+                    .debug_selector(|| "apple-accounts-open".into())
+                    .ghost()
+                    .icon(FunctionIcon::Apple)
+                    .tooltip("Apple ID")
+                    .accessibility_label("Apple ID 设置")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
+                        if this.settings.page.is_some() {
+                            this.settings.page = Some(SettingsPage::AppleAccounts);
+                            cx.notify();
+                        }
+                    })),
+            )
             .child(div().flex_1())
             .child(
                 h_flex()

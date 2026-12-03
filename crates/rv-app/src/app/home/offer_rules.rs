@@ -520,6 +520,8 @@ impl AddressBookApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // GPUI emits #[test]; avoid resolving it back to the glob-imported GPUI macro.
+    use std::prelude::v1::test;
     #[gpui::test]
     fn autosave_keeps_valid_values_disables_invalid_drafts_and_deduplicates(
         cx: &mut gpui::TestAppContext,

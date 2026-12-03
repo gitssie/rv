@@ -1,0 +1,53 @@
+{
+  "files": {
+    "vinted/pyproject.toml": "2fbaa91773428941434f8248ca3dc22ec8fe6af58ea3e0cb77f34efe90455b6c",
+    "vinted/uv.lock": "d74492b2efb4ccefc69f8b2a7f91000a343f5ac011c572af9b794d4e2553a85e",
+    "vinted/vinted/__init__.py": "c3e578c16162c1855450720eb4b0dd8c4b399a48bf50626135f087ae9646f7e3",
+    "vinted/vinted/__main__.py": "cbb127b0757d1c45aeed135961201ffd0eeb48309d363c0a922ccfce66356f24",
+    "vinted/vinted/checkpoint.py": "bea7b847def79e5cdd67b0f47f4de99f491cddcabbae1c7a9e224553f257dc43",
+    "vinted/vinted/ip_history.py": "3cc4806191a54255d6fde3d36aea2dc96a4158632b0401feb045ebc1d3b16d54",
+    "vinted/vinted/labels.py": "a033ff3a7e4e597dd08da61e1cc3e4aceec9c1ddd1adb12502f3b22f15e4c528",
+    "vinted/vinted/lifecycle.py": "83d4060b57b4b133763105e01ca3f2f7fd525a89b8a61fc681cc382ee261e976",
+    "vinted/vinted/network.py": "7b1ecddbdd513d6f95bf37b759e7f7ce8af207734231e6e6da9f6723e2417060",
+    "vinted/vinted/pages.py": "18d0478cf3018d7e7803ae438ec6abc3ac43bc219064b401b187459c82ba0582",
+    "vinted/vinted/registration.py": "31981e7fc9ffd8295905d6325e2af121c252628c17640319f8d52494f46663af",
+    "vinted/vinted/registration_actions.py": "a77df7f60939582a3fe0efc96cc903c6c3a91c62c7a8b249c461c37230f97759",
+    "vinted/vinted/retry.py": "0c6966ec5541ee867776ec679a7a2627cab16ef2fdee2c651c1f823c78c0c438",
+    "vinted/vinted/rv_bridge.py": "1a308d167fb0aa2e744130f0285f90a28b8d9624e579be58ba782fd86e09a488",
+    "vinted/vinted/verification.py": "eda543ec5713b43fd33059eb0b4f1b9a87562f8b82b9d104432f86054ca32e76",
+    "zxtouch/LICENSE.upstream": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+    "zxtouch/pyproject.toml": "7612cfa83edd6dd768ea2d11c1460aced23f04d1058cae4fd6b3987976529a8d",
+    "zxtouch/zxtouch/__init__.py": "97d0baac3f007d7811fd907d5c829b8bbb6642040fcb1b73333aee53d79c50b2",
+    "zxtouch/zxtouch/api.py": "db8b1bd57fcc3e3dcbd09ba35ea0ea750405b3dc6ca99552d4f546d19b0cd279",
+    "zxtouch/zxtouch/app_state.py": "9b55ca99dd3147ebd5c10400872a87bf112b54323b85892e3d49ef787282c1a5",
+    "zxtouch/zxtouch/app_state_checks.py": "a89a43ba017f69690d822156e4d2109148bd16ad427ca96d3819f6cabd738052",
+    "zxtouch/zxtouch/apple.py": "9a97a8f98dfb2eaad719cb267c0fe137f0d4e98ed594b2fcf1c1e26671f0f080",
+    "zxtouch/zxtouch/client.py": "eb17e44b9f472e7c84844cb926f49407c3d3bd7c92e9118cc5b854e34c0e991e",
+    "zxtouch/zxtouch/colorsearchtasktypes.py": "9e61cbed869f7df8b30aaaf03b676e62942c3719e3681a3f38a74ed5ee166644",
+    "zxtouch/zxtouch/constants.py": "3fc4d2dc7e0dabb4d55575de952f6aeb8d248312246505d6ec4225358c28cf20",
+    "zxtouch/zxtouch/datahandler.py": "74f70527db550ad009aae95d803503a508a82505ae3a6dcb5a248c11910d309f",
+    "zxtouch/zxtouch/deviceinfotasktypes.py": "1729c2529af413c1e50f4420d5d0190c24fdd14eba4b41fdaa1f7af0b002e925",
+    "zxtouch/zxtouch/http.py": "e077bef9319e46e5297f46a5d110e1106fec1ab902cae55603910833ce7a4379",
+    "zxtouch/zxtouch/interaction.py": "6c7d254b677a9f84deaf82afe9297d94d60c43264b984975854d33e6e9a2b0af",
+    "zxtouch/zxtouch/karing.py": "1e911a0c8454b5b918066c9cf03bbb9eaeb74121021d79fedad32da5d5432137",
+    "zxtouch/zxtouch/kbdtasktypes.py": "74b14acb307fcb69bf956188c12857aeee0df9cdcb6ea98fd114fa246059e292",
+    "zxtouch/zxtouch/operations.py": "aa14f818c6f9c8f006e212db776de2e26e548572d92a5ca3cb704935d5160f3b",
+    "zxtouch/zxtouch/random_touch.py": "75ce66a9607835244ea2958e8432e2cd973f2d9bc7b474d4faf5ababe17aec97",
+    "zxtouch/zxtouch/services.py": "d65c7cad393882c794443f000800f0c17fd45eb8a5f93b1be70c37f439a32931",
+    "zxtouch/zxtouch/tasktypes.py": "9b7e5454cba89fee13b126e95296acf82d4a79cf704428482691c52cde6d9dd6",
+    "zxtouch/zxtouch/toasttypes.py": "99d68cfe5a4cc4851f46ebb5f3c93227f59566cae542c9888e5bed10b922ed80",
+    "zxtouch/zxtouch/touchtypes.py": "054eefc8e6f9443ab66565cdbecedfa5e5e63a9fe621c5880edbd8f5f4081e63"
+  },
+  "format_version": 1,
+  "packages": {
+    "vinted": {
+      "revision": "4ad0a3072adbc2aa89a8f2986f373e9f3c36de85",
+      "version": "0.1.0"
+    },
+    "zxtouch": {
+      "revision": "4541a90eb60bfef01b0c090146da1121e4367179",
+      "version": "0.1.0"
+    }
+  },
+  "resource_id": "695cb3fb138026748cade0c3835c4f13c59207b63f7d07f1687d9f8006798c23"
+}

@@ -2,7 +2,31 @@ use gpui::{AssetSource, Result, SharedString};
 use gpui_component::IconNamed;
 use std::borrow::Cow;
 
-const ICONS: [(&str, &[u8]); 25] = [
+const ICONS: [(&str, &[u8]); 31] = [
+    (
+        "rv-icons/apple.svg",
+        include_bytes!("../../../assets/icons/apple.svg"),
+    ),
+    (
+        "rv-icons/user-round-plus.svg",
+        include_bytes!("../../../assets/icons/user-round-plus.svg"),
+    ),
+    (
+        "rv-icons/logs.svg",
+        include_bytes!("../../../assets/icons/logs.svg"),
+    ),
+    (
+        "rv-icons/locate-fixed.svg",
+        include_bytes!("../../../assets/icons/locate-fixed.svg"),
+    ),
+    (
+        "rv-icons/square.svg",
+        include_bytes!("../../../assets/icons/square.svg"),
+    ),
+    (
+        "rv-icons/brush-cleaning.svg",
+        include_bytes!("../../../assets/icons/brush-cleaning.svg"),
+    ),
     (
         "rv-icons/key-round.svg",
         include_bytes!("../../../assets/icons/key-round.svg"),
@@ -170,6 +194,7 @@ mod tests {
             assert!(Assets.list("rv-icons/").unwrap().contains(&path));
         }
         for icon in [
+            FunctionIcon::Apple,
             FunctionIcon::Key,
             FunctionIcon::Cloud,
             FunctionIcon::Mail,
@@ -187,6 +212,12 @@ mod tests {
 
 #[derive(Clone)]
 pub enum FunctionIcon {
+    Apple,
+    Registration,
+    Logs,
+    Locate,
+    Clean,
+    Trash,
     PasteTouch,
     Send,
     Languages,
@@ -215,6 +246,12 @@ pub enum FunctionIcon {
 impl IconNamed for FunctionIcon {
     fn path(self) -> SharedString {
         match self {
+            Self::Apple => "rv-icons/apple.svg",
+            Self::Registration => "rv-icons/user-round-plus.svg",
+            Self::Logs => "rv-icons/logs.svg",
+            Self::Locate => "rv-icons/locate-fixed.svg",
+            Self::Clean => "rv-icons/brush-cleaning.svg",
+            Self::Trash => "rv-icons/trash.svg",
             Self::PasteTouch => "rv-icons/mouse-pointer-click.svg",
             Self::Send => "rv-icons/send.svg",
             Self::Languages => "rv-icons/languages.svg",

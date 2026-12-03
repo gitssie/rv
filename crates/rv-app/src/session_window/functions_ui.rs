@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use rv_session::{
     FunctionCommand, FunctionEvent,
-    functions::{OPERATIONS, OperationSpec, parse_operation},
+    functions::{OPERATIONS, OperationSpec, native_bool, parse_operation},
 };
 #[path = "app_environments.rs"]
 mod environments;
@@ -628,14 +628,14 @@ impl SessionView {
             }
             FunctionEvent::CodeFetchWaiting { .. } => {
                 self.functions.busy = false;
-                self.functions.message = "请输入六位验证码".into();
+                self.functions.message = "".into();
             }
             FunctionEvent::CodeFetched(code) => {
                 self.functions.busy = false;
                 if rv_session::functions::valid_code(&code) {
                     self.functions.pending_verification_code = Some(code);
                     self.functions.verification_received = true;
-                    self.functions.message = "请输入六位验证码".into();
+                    self.functions.message = "".into();
                 }
             }
             FunctionEvent::EmailCodeFetched(code) => {
@@ -721,7 +721,7 @@ impl SessionView {
                         if self.functions.challenge.is_some() {
                             self.functions.uncertain = false;
                         }
-                        "请输入六位验证码".into()
+                        "".into()
                     }
                     Some("completed") => {
                         self.functions.busy = false;
@@ -1952,8 +1952,9 @@ impl SessionView {
                                     crate::ui::tool_actions()
                                         .debug_selector(|| "function-verification-row".into())
                                         .child(
-                                            Input::new(&self.functions.verification_text)
-                                                .flex_1()
+                                            div().w_32().flex_shrink_0()
+                                                .debug_selector(|| "function-verification-input".into())
+                                                .child(Input::new(&self.functions.verification_text)
                                                 .min_w_0()
                                                 .aria_label("六位验证码")
                                                 .readonly(
@@ -1961,8 +1962,38 @@ impl SessionView {
                                                         || operation_done
                                                         || (self.functions.verification_submitted
                                                             && self.functions.challenge.is_none()),
-                                                ),
+                                                )),
                                         )
+                                        .when(self.functions.challenge.is_some() || (spec.id != "email-verify" && self.functions.verification_submitted), |row| {
+                                            row.child(
+                                                Button::new("function-submit-code")
+                                                    .debug_selector(|| {
+                                                        "function-submit-code".into()
+                                                    })
+                                                    .primary()
+                                                    .icon(IconName::Check)
+                                                    .label(if self.functions.challenge.is_none() && self.functions.verification_submitted { "已提交" } else { "确认" })
+                                                    .accessibility_label("提交验证码")
+                                                    .disabled(
+                                                        !live
+                                                            || locked
+                                                            || operation_done
+                                                            || self.functions.challenge.is_none()
+                                                            || !rv_session::functions::valid_code(
+                                                                self.functions
+                                                                    .verification_text
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim(),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.submit_function_code(window, cx)
+                                                        },
+                                                    )),
+                                            )
+                                        })
                                         .when(self.functions.challenge.is_some(), |row| {
                                             row.child(
                                                 Button::new("function-read-code")
@@ -1970,6 +2001,7 @@ impl SessionView {
                                                     .ghost()
                                                     .icon(IconName::Redo)
                                                     .loading(locked)
+                                                    .label("刷新")
                                                     .accessibility_label("获取验证码")
                                                     .disabled(!live || locked)
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1987,31 +2019,6 @@ impl SessionView {
                                                         );
                                                         cx.notify();
                                                     })),
-                                            )
-                                            .child(
-                                                Button::new("function-submit-code")
-                                                    .debug_selector(|| {
-                                                        "function-submit-code".into()
-                                                    })
-                                                    .primary()
-                                                    .icon(IconName::Check)
-                                                    .accessibility_label("提交验证码")
-                                                    .disabled(
-                                                        !live
-                                                            || locked
-                                                            || !rv_session::functions::valid_code(
-                                                                self.functions
-                                                                    .verification_text
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .trim(),
-                                                            ),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.submit_function_code(window, cx)
-                                                        },
-                                                    )),
                                             )
                                             .child(
                                                 Button::new("function-cancel-verification")
@@ -2414,14 +2421,14 @@ fn account_action_known(id: &str, state: Option<&serde_json::Value>) -> bool {
         "store-login" | "store-logout" => domain_signed(state, "app_store").is_some(),
         "cloud-login" => {
             domain_signed(state, "app_store") == Some(true)
-                && state.is_some_and(|state| state["app_store"]["account"]["authenticated"] == true)
+                && state.is_some_and(|state| native_bool(&state["app_store"]["account"]["authenticated"]) == Some(true))
                 && domain_signed(state, "icloud").is_some()
         }
         "cloud-logout" => domain_signed(state, "icloud").is_some(),
         "findmy-off" => {
             domain_signed(state, "icloud").is_some()
                 && state
-                    .and_then(|s| s["icloud"]["find_my_enabled"].as_bool())
+                    .and_then(|s| native_bool(&s["icloud"]["find_my_enabled"]))
                     .is_some()
         }
         "apple-logout" => ["app_store", "icloud", "identity"]
@@ -2444,7 +2451,7 @@ fn account_action_visible(id: &str, state: Option<&serde_json::Value>) -> bool {
         "cloud-login" => {
             domain_signed(state, "icloud") == Some(false)
                 && domain_signed(state, "app_store") == Some(true)
-                && state.is_some_and(|state| state["app_store"]["account"]["authenticated"] == true)
+                && state.is_some_and(|state| native_bool(&state["app_store"]["account"]["authenticated"]) == Some(true))
         }
         "cloud-logout" => domain_signed(state, "icloud") == Some(true),
         "apple-logout" => ["app_store", "icloud", "identity"]
@@ -2452,7 +2459,7 @@ fn account_action_visible(id: &str, state: Option<&serde_json::Value>) -> bool {
             .any(|d| domain_signed(state, d) == Some(true)),
         "findmy-off" => {
             domain_signed(state, "icloud") == Some(true)
-                && state.and_then(|s| s["icloud"]["find_my_enabled"].as_bool()) == Some(true)
+                && state.and_then(|s| native_bool(&s["icloud"]["find_my_enabled"])) == Some(true)
         }
         "device-list" | "device-remove" => domain_signed(state, "icloud") == Some(true),
         id if apple_profile_action(id) => {
@@ -2588,7 +2595,7 @@ pub(super) fn function_error_message(record: &serde_json::Value) -> String {
     } else {
         "操作未完成"
     };
-    fallback.to_owned()
+    rv_session::functions::apple_error_message(record, fallback)
 }
 
 fn needs_app(spec: &OperationSpec) -> bool {
@@ -3125,7 +3132,7 @@ mod tests {
             assert!(!view.functions.busy);
             assert!(!view.functions.uncertain);
             assert_eq!(view.functions.challenge.as_deref(), Some("challenge"));
-            assert_eq!(view.functions.message, "请输入六位验证码");
+            assert!(view.functions.message.is_empty());
             view.select_function(login, window, cx);
             assert_eq!(view.functions.operation.as_ref().unwrap().1, "login-pending");
         }));
@@ -3416,11 +3423,13 @@ mod tests {
                         FunctionEvent::CodeFetchWaiting { remaining_seconds },
                         cx,
                     );
-                    assert_eq!(view.functions.message, "请输入六位验证码");
+                    assert!(view.functions.message.is_empty());
                 });
                 window.draw(cx).clear(cx);
             });
             assert!(cx.debug_bounds("function-verification-row").is_some());
+            assert!(cx.debug_bounds("function-submit-code").is_some());
+            assert!(cx.debug_bounds("function-read-code").is_some());
             assert!(cx.debug_bounds("function-received-code").is_none());
         }
         for status in ["requires_verification_code", "running", "completed"] {
@@ -3440,6 +3449,7 @@ mod tests {
                 });
             });
             assert!(cx.debug_bounds("function-verification-row").is_some());
+            assert!(cx.debug_bounds("function-submit-code").is_some());
             assert!(cx.debug_bounds("function-received-code").is_none());
             assert!(cx.debug_bounds("function-input-area").is_none());
         }

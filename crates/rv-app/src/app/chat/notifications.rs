@@ -107,15 +107,22 @@ impl AddressBookApp {
                                     row.child(Badge::new().dot().count(1))
                                 }),
                         )
-                        .when_some(n.detail_body(), |el, body| el.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme::muted(cx))
-                                .text_ellipsis()
-                                .child(SharedString::from(body.to_owned())),
-                        ))
+                        .when_some(n.detail_body(), |el, body| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted(cx))
+                                    .text_ellipsis()
+                                    .child(SharedString::from(body.to_owned())),
+                            )
+                        })
                         .when_some(n.created_at, |el, time| {
-                            el.child(div().text_xs().text_color(theme::muted(cx)).child(SharedString::from((plugins::stamp(time)).to_string())))
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme::muted(cx))
+                                    .child(SharedString::from((plugins::stamp(time)).to_string())),
+                            )
                         }),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -144,11 +151,19 @@ impl AddressBookApp {
         }
         let selectable = |field: &str, text: &str| {
             plugins::selectable_text(
-                SharedString::from(format!("notification-{}-{}-{field}", n.app_id.as_str(), n.remote_id)),
+                SharedString::from(format!(
+                    "notification-{}-{}-{field}",
+                    n.app_id.as_str(),
+                    n.remote_id
+                )),
                 text,
             )
         };
-        let avatar=self.app_avatar(account.map(|a|a.bundle.as_str()).unwrap_or("lt.manodrabuziai.fr"));
+        let avatar = self.app_avatar(
+            account
+                .map(|a| a.bundle.as_str())
+                .unwrap_or("lt.manodrabuziai.fr"),
+        );
         v_flex()
             .id("notification-detail")
             .debug_selector(|| "notification-detail".into())
@@ -158,35 +173,82 @@ impl AddressBookApp {
             .min_h_0()
             .child(
                 super::plugins::detail_header()
-                    .child(div().size(theme::chat_header_avatar_size()).flex().items_center().justify_center()
-                        .child(gpui_component::Icon::new(gpui_component::IconName::Bell)))
+                    .child(
+                        div()
+                            .size(theme::chat_header_avatar_size())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(gpui_component::Icon::new(gpui_component::IconName::Bell)),
+                    )
                     .child(div().flex_1().min_w_0().text_sm().child("通知")),
             )
             .child(
                 v_flex()
                     .id("notification-body")
-                    .w_full().min_w_0().flex_1().min_h_0().overflow_y_scroll()
-                    .child(h_flex().w_full().px_3().py_2().child(
-                        rv_gpui_chat::message::Message::new()
-                            .id(SharedString::from(format!("notification-message-{}-{}",n.app_id.as_str(),n.remote_id)))
-                            .alignment(rv_gpui_chat::message::MessageAlignment::Start)
-                            .avatar(avatar)
-                            .content(rv_gpui_chat::message::MessageContent::new().bubble(
-                                rv_gpui_chat::bubble::Bubble::new()
-                                    .with_variant(rv_gpui_chat::bubble::BubbleVariant::Secondary)
-                                    .child(selectable("title", n.detail_title()))
-                                    .when_some(n.detail_body(), |bubble,body|bubble.child(selectable("body",body)))
-                                    .when_some(n.image_path.clone(), |bubble,path|bubble.child(
-                                        img(path).w(px(96.)).h(px(96.)).object_fit(ObjectFit::Contain)))
-                                    .when_some(n.detail_note(), |bubble,note|bubble.child(selectable("note",note)))
-                                    .when_some(n.item_id.as_ref(), |bubble,id|bubble.child(selectable("item",&format!("商品：{id}"))))
-                                    .when_some(n.order_id.as_ref(), |bubble,id|bubble.child(selectable("order",&format!("订单：{id}"))))
-                                    .when_some(n.link.as_ref(), |bubble,link|bubble.child(
-                                        div().text_xs().text_color(theme::muted(cx)).child(selectable("link",link))))
-                            ))
-                            .footer(rv_gpui_chat::message::MessageFooter::new().child(
-                                div().text_xs().text_color(theme::muted(cx)).child(metadata)))
-                    )),
+                    .w_full()
+                    .min_w_0()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        h_flex().w_full().px_3().py_2().child(
+                            rv_gpui_chat::message::Message::new()
+                                .id(SharedString::from(format!(
+                                    "notification-message-{}-{}",
+                                    n.app_id.as_str(),
+                                    n.remote_id
+                                )))
+                                .alignment(rv_gpui_chat::message::MessageAlignment::Start)
+                                .avatar(avatar)
+                                .content(
+                                    rv_gpui_chat::message::MessageContent::new().bubble(
+                                        rv_gpui_chat::bubble::Bubble::new()
+                                            .with_variant(
+                                                rv_gpui_chat::bubble::BubbleVariant::Secondary,
+                                            )
+                                            .child(selectable("title", n.detail_title()))
+                                            .when_some(n.detail_body(), |bubble, body| {
+                                                bubble.child(selectable("body", body))
+                                            })
+                                            .when_some(n.image_path.clone(), |bubble, path| {
+                                                bubble.child(
+                                                    img(path)
+                                                        .w(px(96.))
+                                                        .h(px(96.))
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            })
+                                            .when_some(n.detail_note(), |bubble, note| {
+                                                bubble.child(selectable("note", note))
+                                            })
+                                            .when_some(n.item_id.as_ref(), |bubble, id| {
+                                                bubble.child(selectable(
+                                                    "item",
+                                                    &format!("商品：{id}"),
+                                                ))
+                                            })
+                                            .when_some(n.order_id.as_ref(), |bubble, id| {
+                                                bubble.child(selectable(
+                                                    "order",
+                                                    &format!("订单：{id}"),
+                                                ))
+                                            })
+                                            .when_some(n.link.as_ref(), |bubble, link| {
+                                                bubble.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme::muted(cx))
+                                                        .child(selectable("link", link)),
+                                                )
+                                            }),
+                                    ),
+                                )
+                                .footer(rv_gpui_chat::message::MessageFooter::new().child(
+                                    div().text_xs().text_color(theme::muted(cx)).child(metadata),
+                                )),
+                        ),
+                    ),
             )
             .into_any_element()
     }

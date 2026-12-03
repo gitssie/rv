@@ -1,8 +1,8 @@
 //! Full-window settings use the component library's Settings hierarchy.
 mod apple_accounts;
+mod decisions;
 mod general;
 mod tasks;
-mod decisions;
 use super::{AddressBookApp, Modal};
 use gpui::*;
 use gpui_component::{
@@ -35,12 +35,16 @@ pub(super) struct SettingsState {
     pub menu_key: Entity<SelectState<Vec<String>>>,
 }
 impl SettingsState {
-    pub fn new(window: &mut Window, cx: &mut Context<AddressBookApp>) -> Self {
+    pub fn new(
+        paths: rv_core::StorePaths,
+        window: &mut Window,
+        cx: &mut Context<AddressBookApp>,
+    ) -> Self {
         Self {
             page: None,
-            apple_accounts: apple_accounts::AppleAccountsView::new(window, cx),
+            apple_accounts: apple_accounts::AppleAccountsView::new(paths, window, cx),
             tasks: tasks::TasksView::new(window, cx),
-            decisions: decisions::DecisionsView::new(window,cx),
+            decisions: decisions::DecisionsView::new(window, cx),
             revision: 0,
             theme: cx.new(|cx| {
                 SelectState::new(
@@ -222,7 +226,7 @@ impl AddressBookApp {
         }
         self.load_proxy_manager(window, cx);
         self.load_apple_accounts(cx);
-        self.load_registration(window,cx);
+        self.load_registration(window, cx);
         self.settings.page = Some(SettingsPage::General);
         self.settings.revision = self.settings.revision.wrapping_add(1);
         self.focus.focus(window, cx);
@@ -275,16 +279,38 @@ impl AddressBookApp {
             SettingsPage::Proxies => self.render_proxy_manager(window, cx),
             SettingsPage::AppleAccounts => self.render_apple_accounts(cx),
             SettingsPage::Tasks => self.render_task_list(cx),
-            SettingsPage::OfferRules => v_flex().gap_3().items_start()
-                .child(crate::typography::label("全局报价规则",cx))
-                .child(crate::typography::caption("适用于未单独设置规则的商品。",cx))
-                .child(Button::new("settings-offer-rules").ghost().icon(IconName::Settings2)
-                    .tooltip("编辑全局规则").accessibility_label("编辑全局规则")
-                    .on_click(cx.listener(|this,_,window,cx|this.edit_global_offer_rule(window,cx))))
+            SettingsPage::OfferRules => v_flex()
+                .gap_3()
+                .items_start()
+                .child(crate::typography::label("全局报价规则", cx))
+                .child(crate::typography::caption(
+                    "适用于未单独设置规则的商品。",
+                    cx,
+                ))
+                .child(
+                    Button::new("settings-offer-rules")
+                        .ghost()
+                        .icon(IconName::Settings2)
+                        .tooltip("编辑全局规则")
+                        .accessibility_label("编辑全局规则")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.edit_global_offer_rule(window, cx)
+                        })),
+                )
                 .into_any_element(),
         }
     }
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        let owner = cx.entity();
+        container_query(move |size, _, cx| {
+            owner.update(cx, |this, cx| this.render_settings_sized(size, cx))
+        })
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .into_any_element()
+    }
+    fn render_settings_sized(&self, size: Size<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let page = self.settings.page.unwrap_or(SettingsPage::General);
         let owner = cx.entity();
         let general = SettingPage::new("通用")
@@ -323,37 +349,56 @@ impl AddressBookApp {
                     })
                 }
             })));
-        let offer_rules=SettingPage::new("报价规则")
-            .icon(IconName::Settings).resettable(false)
+        let offer_rules = SettingPage::new("报价规则")
+            .icon(IconName::Settings)
+            .resettable(false)
             .header_style(&StyleRefinement::default().hidden())
             .group(SettingGroup::new().item(SettingItem::render({
-                let owner=owner.clone();
-                move|_,window,cx|owner.update(cx,|this,cx|this.render_settings_content(SettingsPage::OfferRules,window,cx))
+                let owner = owner.clone();
+                move |_, window, cx| {
+                    owner.update(cx, |this, cx| {
+                        this.render_settings_content(SettingsPage::OfferRules, window, cx)
+                    })
+                }
             })));
-        let python=SettingPage::new("Python 环境")
-            .icon(IconName::SquareTerminal).resettable(false)
+        let python = SettingPage::new("Python 环境")
+            .icon(IconName::SquareTerminal)
+            .resettable(false)
             .header_style(&StyleRefinement::default().hidden())
             .group(SettingGroup::new().item(SettingItem::render({
-                let owner=owner.clone();
-                move|_,window,cx|owner.update(cx,|this,cx|this.render_settings_content(SettingsPage::Python,window,cx))
+                let owner = owner.clone();
+                move |_, window, cx| {
+                    owner.update(cx, |this, cx| {
+                        this.render_settings_content(SettingsPage::Python, window, cx)
+                    })
+                }
             })));
         let accounts = SettingPage::new("Apple ID")
-            .icon(IconName::User)
+            .icon(crate::assets::FunctionIcon::Apple)
             .resettable(false)
             .header_style(&StyleRefinement::default().hidden())
             .group(
                 SettingGroup::new().item(SettingItem::render(move |_, window, cx| {
                     owner.update(cx, |this, cx| {
-                        this.render_settings_content(SettingsPage::AppleAccounts, window, cx)
+                        // SettingPage measures groups inside a scrolling list. Give this
+                        // data viewport a definite height, minus the group's py_4 insets.
+                        div()
+                            .h((size.height - rems(2.).to_pixels(window.rem_size())).max(px(0.)))
+                            .w_full()
+                            .child(this.render_settings_content(
+                                SettingsPage::AppleAccounts,
+                                window,
+                                cx,
+                            ))
+                            .into_any_element()
                     })
                 })),
             );
         v_flex()
             .id("settings-page")
             .debug_selector(|| "settings-page".into())
-            .flex_1()
+            .size_full()
             .min_h_0()
-            .w_full()
             .bg(crate::theme::surface(cx))
             .child(
                 Settings::new(format!("rv-settings-{}", self.settings.revision))

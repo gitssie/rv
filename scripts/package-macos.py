@@ -34,6 +34,8 @@ def main():
         runtime = assets.parent / "python/registration"
         if not (runtime / "vinted/vinted/rv_bridge.py").is_file():
             parser.error("registration runtime snapshot is missing")
+        subprocess.run(["python3", str(assets.parent / "scripts/package-registration-runtime.py"),
+                        "--source", str(runtime), "--verify-only"], check=True)
         shutil.copytree(runtime, contents / "Resources/registration",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".venv", ".env"))
         info = {

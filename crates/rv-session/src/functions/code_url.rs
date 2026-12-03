@@ -129,6 +129,14 @@ mod tests {
     }
 
     #[test]
+    fn extracts_chinese_login_code_from_host_endpoint() {
+        assert_eq!(
+            extract_verification_code("AppleID 登录验证码:012345").unwrap(),
+            "012345"
+        );
+    }
+
+    #[test]
     fn labeled_codes_exclude_long_numbers_dates_and_ambiguous_codes() {
         assert_eq!(
             extract_verification_code("Apple ID verification code: 001234.").unwrap(),

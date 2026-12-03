@@ -21,8 +21,8 @@ mod dialogs;
 mod home;
 mod layout;
 mod notifications;
-mod settings;
 mod registration;
+mod settings;
 mod sidebar;
 mod toolbar;
 
@@ -47,11 +47,10 @@ impl WindowRoot {
 
 impl Render for WindowRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.address_book
-            .update(cx, |app, cx| {
-                app.sync_component_dialog(window, cx);
-                app.sync_phone_unlock_dialogs(window, cx);
-            });
+        self.address_book.update(cx, |app, cx| {
+            app.sync_component_dialog(window, cx);
+            app.sync_phone_unlock_dialogs(window, cx);
+        });
         div()
             .size_full()
             .relative()
@@ -74,6 +73,7 @@ enum ViewMode {
 
 #[derive(Clone)]
 enum Modal {
+    RegistrationImport,
     None,
     Connection,
     DeleteConfirm { id: ConnectionId, name: String },
@@ -205,7 +205,7 @@ impl AddressBookApp {
 
         let home = home::HomeState::new(book.paths(), window, cx);
         let chat = chat::ChatState::new(window, cx);
-        let settings = settings::SettingsState::new(window, cx);
+        let settings = settings::SettingsState::new(book.paths().clone(), window, cx);
         let registration = registration::RegistrationState::new(window, cx);
         let mut app = Self {
             book,
@@ -244,6 +244,7 @@ impl AddressBookApp {
             focus,
             _subscriptions: subscriptions,
         };
+        app.subscribe_registration(window, cx);
         app.subscribe_home(cx);
         app.subscribe_settings(window, cx);
         app.subscribe_chat(window, cx);
@@ -303,24 +304,34 @@ impl AddressBookApp {
         let bundle = bundle.to_owned();
         let result = result.clone();
         cx.spawn(async move |this, cx| {
-            let synced = cx.background_executor().spawn(async move {
-                let mut store = rv_core::workspace::WorkspaceStore::open(&paths)?;
-                let report = store.sync_backups(device, &bundle, &result)?;
-                let missing = store.missing_backup_states(device, &bundle)?;
-                Ok::<_, StoreError>((report, missing))
-            }).await;
+            let synced = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut store = rv_core::workspace::WorkspaceStore::open(&paths)?;
+                    let report = store.sync_backups(device, &bundle, &result)?;
+                    let missing = store.missing_backup_states(device, &bundle)?;
+                    Ok::<_, StoreError>((report, missing))
+                })
+                .await;
             let _ = this.update(cx, |this, cx| {
                 match synced {
                     Ok((report, missing)) => {
                         if report.missing_idfv > 0 {
-                            this.status = format!("{} 份备份未提供 IDFV，未生成卡片", report.missing_idfv).into();
+                            this.status =
+                                format!("{} 份备份未提供 IDFV，未生成卡片", report.missing_idfv)
+                                    .into();
                         }
                         // Reserve through the save callback, including across phone windows.
-                        let missing = missing.into_iter().filter(|id| {
-                            !this.home.backup_syncing.contains_key(id)
-                                && !this.home.handoff_running.contains_key(id)
-                        }).collect::<Vec<_>>();
-                        for id in &missing { this.home.backup_syncing.insert(id.clone(), (device, owner)); }
+                        let missing = missing
+                            .into_iter()
+                            .filter(|id| {
+                                !this.home.backup_syncing.contains_key(id)
+                                    && !this.home.handoff_running.contains_key(id)
+                            })
+                            .collect::<Vec<_>>();
+                        for id in &missing {
+                            this.home.backup_syncing.insert(id.clone(), (device, owner));
+                        }
                         cx.notify();
                         cx.defer(move |cx| completion(Ok(missing), cx));
                     }
@@ -331,7 +342,8 @@ impl AddressBookApp {
                     }
                 }
             });
-        }).detach();
+        })
+        .detach();
     }
 
     fn persist(&mut self) {
@@ -694,7 +706,7 @@ impl AddressBookApp {
             Modal::Connection => self.submit_connect(true, window, cx),
             Modal::DeleteConfirm { id, .. } => self.confirm_delete(id, cx),
             Modal::AppDelete => self.confirm_app_delete(cx),
-            Modal::App | Modal::Shop | Modal::PhoneControl(_) => {}
+            Modal::App | Modal::Shop | Modal::PhoneControl(_) | Modal::RegistrationImport => {}
             Modal::None => {
                 let Some(id) = self.selected else {
                     self.set_status("Select a connection to connect", cx);
@@ -854,10 +866,16 @@ impl AddressBookApp {
     }
 
     fn close_modal(&mut self, cx: &mut Context<Self>) {
-        if self.credential_busy || self.home.deletion.as_ref().is_some_and(|d| d.busy) {
+        if self.credential_busy
+            || self.registration.import_saving
+            || self.home.deletion.as_ref().is_some_and(|d| d.busy)
+        {
             return;
         }
         self.home.deletion = None;
+        if matches!(self.modal, Modal::RegistrationImport) {
+            self.registration.import_draft = None;
+        }
         self.modal = Modal::None;
         cx.notify();
     }
@@ -925,9 +943,17 @@ impl AddressBookApp {
     }
 
     fn select(&mut self, id: ConnectionId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.registration.execution.is_some() && self.registration.active_device != Some(id) { return; }
+        if self.registration.execution.is_some() && self.registration.active_device != Some(id) {
+            return;
+        }
         self.selected = Some(id);
-        if self.registration.open&&self.registration.execution.is_none(){self.load_registration(window,cx);}
+        if self.registration.execution.is_none() {
+            if self.registration.window.is_some() {
+                self.reload_registration_window(cx);
+            } else if self.registration.open {
+                self.load_registration(window, cx);
+            }
+        }
         self.focus.focus(window, cx);
         cx.notify();
     }

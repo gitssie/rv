@@ -10,16 +10,23 @@ use gpui_component::{
 
 impl AddressBookApp {
     pub(crate) fn execution_mode(&self, id: &AppId) -> ExecutionMode {
-        let Some(context)=self.home.card_context.get(id) else {return ExecutionMode::default();};
-        if context.execution.mode==ExecutionMode::Rv &&
-            (matches!(context.token_source,TokenSource::Phone(_)) ||
-                context.catalogue_only) {
+        let Some(context) = self.home.card_context.get(id) else {
+            return ExecutionMode::default();
+        };
+        if context.execution.mode == ExecutionMode::Rv
+            && (matches!(context.token_source, TokenSource::Phone(_)) || context.catalogue_only)
+        {
             ExecutionMode::Phone
-        } else {context.execution.mode}
+        } else {
+            context.execution.mode
+        }
     }
     pub(in crate::app) fn render_execution_indicator(&self, id: &AppId, cx: &App) -> AnyElement {
         let mode = self.execution_mode(id);
-        let keepalive_enabled = self.home.card_context.get(id)
+        let keepalive_enabled = self
+            .home
+            .card_context
+            .get(id)
             .is_some_and(|context| context.keepalive_enabled);
         let (icon, tooltip) = match mode {
             ExecutionMode::Rv => (FunctionIcon::Monitor, "RV 接管"),
@@ -38,11 +45,13 @@ impl AddressBookApp {
                 id.as_str()
             )))
             .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
-            .child(Icon::new(icon).text_color(if mode != ExecutionMode::Rv || keepalive_enabled {
-                theme::accent(cx)
-            } else {
-                theme::muted(cx)
-            }))
+            .child(
+                Icon::new(icon).text_color(if mode != ExecutionMode::Rv || keepalive_enabled {
+                    theme::accent(cx)
+                } else {
+                    theme::muted(cx)
+                }),
+            )
             .into_any_element()
     }
     pub(super) fn render_phone_handoff_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -51,9 +60,21 @@ impl AddressBookApp {
         };
         let id = app.id.clone();
         let mode = self.execution_mode(&id);
-        let phone_sourced = self.home.card_context.get(&id)
+        let phone_sourced = self
+            .home
+            .card_context
+            .get(&id)
             .is_some_and(|context| matches!(context.token_source, TokenSource::Phone(_)));
-        let to_rv = mode != ExecutionMode::ToPhone && (phone_sourced || mode == ExecutionMode::Phone || self.home.links.get(&id).is_some_and(|links| links.iter().any(|link| self.home.takeover_candidates.contains(&(id.clone(), link.device_id)))));
+        let to_rv = mode != ExecutionMode::ToPhone
+            && (phone_sourced
+                || mode == ExecutionMode::Phone
+                || self.home.links.get(&id).is_some_and(|links| {
+                    links.iter().any(|link| {
+                        self.home
+                            .takeover_candidates
+                            .contains(&(id.clone(), link.device_id))
+                    })
+                }));
         let bundle = app.bundle_id.clone();
         let links = self.home.links.get(&id).cloned().unwrap_or_default();
         let active = self.home.handoff_running.contains_key(&id);
@@ -64,28 +85,52 @@ impl AddressBookApp {
                     .controls
                     .get(&link.device_id)
                     .is_some_and(|control| control.view.read(cx).can_handoff_backup())
-                    && (!to_rv || self.rv_takeover_available(&bundle,&link.backup_id,Some(link.device_id)))
+                    && (!to_rv
+                        || self.rv_takeover_available(
+                            &bundle,
+                            &link.backup_id,
+                            Some(link.device_id),
+                        ))
             })
             .map(|link| link.device_id)
             .collect();
-        let selector=if to_rv {"shop-handoff-rv"}else{"shop-handoff-phone"};
+        let selector = if to_rv {
+            "shop-handoff-rv"
+        } else {
+            "shop-handoff-phone"
+        };
         let button = Button::new(selector)
             .debug_selector(move || selector.into())
             .ghost()
-            .icon(if to_rv {FunctionIcon::Monitor}else{FunctionIcon::Smartphone})
-            .tooltip(if to_rv {"交给 RV：读取关联手机最新备份并接管刷新"}
-                else if mode==ExecutionMode::ToPhone {"重试交接：回写并校验手机备份"}
-                else {"交给手机：回写最新状态并归还刷新责任"})
-            .accessibility_label(if to_rv {"交给 RV"}else{"交给手机"})
+            .icon(if to_rv {
+                FunctionIcon::Monitor
+            } else {
+                FunctionIcon::Smartphone
+            })
+            .tooltip(if to_rv {
+                "交给 RV：读取关联手机最新备份并接管刷新"
+            } else if mode == ExecutionMode::ToPhone {
+                "重试交接：回写并校验手机备份"
+            } else {
+                "交给手机：回写最新状态并归还刷新责任"
+            })
+            .accessibility_label(if to_rv { "交给 RV" } else { "交给手机" })
             .loading(active)
-            .disabled(self.read_only || active || online.is_empty()
-                || self.home.backup_syncing.contains_key(&id));
+            .disabled(
+                self.read_only
+                    || active
+                    || online.is_empty()
+                    || self.home.backup_syncing.contains_key(&id),
+            );
         if let [link] = links.as_slice() {
             let link = link.clone();
             return button
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    if to_rv {this.confirm_shop_rv_takeover(id.clone(),link.clone(),window,cx);}
-                    else {this.confirm_phone_handoff(id.clone(), link.clone(), window, cx);}
+                    if to_rv {
+                        this.confirm_shop_rv_takeover(id.clone(), link.clone(), window, cx);
+                    } else {
+                        this.confirm_phone_handoff(id.clone(), link.clone(), window, cx);
+                    }
                 }))
                 .into_any_element();
         }
@@ -102,8 +147,21 @@ impl AddressBookApp {
                             .disabled(!online.contains(&link.device_id))
                             .on_click(move |_, window, cx| {
                                 owner.update(cx, |this, cx| {
-                                    if to_rv {this.confirm_shop_rv_takeover(id.clone(),link.clone(),window,cx);}
-                                    else {this.confirm_phone_handoff(id.clone(), link.clone(), window, cx);}
+                                    if to_rv {
+                                        this.confirm_shop_rv_takeover(
+                                            id.clone(),
+                                            link.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.confirm_phone_handoff(
+                                            id.clone(),
+                                            link.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
                                 });
                             }),
                     );
@@ -112,34 +170,68 @@ impl AddressBookApp {
             })
             .into_any_element()
     }
-    fn confirm_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,window:&mut Window,cx:&mut Context<Self>) {
-        let owner=cx.entity();
+    fn confirm_shop_rv_takeover(
+        &mut self,
+        id: AppId,
+        link: BackupLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = cx.entity();
         crate::ui::confirm_execution_handoff(
             crate::ui::ExecutionHandoffPrompt {
-                title:"交给 RV",description:crate::ui::RV_HANDOFF_DESCRIPTION,icon:FunctionIcon::Monitor,
-                activate_on_phone:false,activation_submitted:false,device:self.takeover_phone_name(link.device_id),backup:link.title.clone(),
-            },window,cx,move|_,_,_,cx|owner.update(cx,|this,cx|this.start_shop_rv_takeover(id.clone(),link.clone(),cx)),
+                title: "交给 RV",
+                description: crate::ui::RV_HANDOFF_DESCRIPTION,
+                icon: FunctionIcon::Monitor,
+                activate_on_phone: false,
+                activation_submitted: false,
+                device: self.takeover_phone_name(link.device_id),
+                backup: link.title.clone(),
+            },
+            window,
+            cx,
+            move |_, _, _, cx| {
+                owner.update(cx, |this, cx| {
+                    this.start_shop_rv_takeover(id.clone(), link.clone(), cx)
+                })
+            },
         );
     }
-    fn start_shop_rv_takeover(&mut self,id:AppId,link:BackupLink,cx:&mut Context<Self>) {
-        let Some(view)=self.home.controls.get(&link.device_id).map(|control|control.view.clone()) else {
-            self.set_error_status("请先连接关联手机",cx);return;
+    fn start_shop_rv_takeover(&mut self, id: AppId, link: BackupLink, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .home
+            .controls
+            .get(&link.device_id)
+            .map(|control| control.view.clone())
+        else {
+            self.set_error_status("请先连接关联手机", cx);
+            return;
         };
         if !view.read(cx).can_handoff_backup() {
-            self.set_error_status("请先连接可写手机并完成当前操作",cx);return;
+            self.set_error_status("请先连接可写手机并完成当前操作", cx);
+            return;
         }
-        let bundle=match WorkspaceStore::open(self.book.paths()).and_then(|store|store.load(&id)) {
-            Ok(app)=>app.bundle_id,
-            Err(error)=>{self.set_error_status(error.to_string(),cx);return;},
+        let bundle = match WorkspaceStore::open(self.book.paths()).and_then(|store| store.load(&id))
+        {
+            Ok(app) => app.bundle_id,
+            Err(error) => {
+                self.set_error_status(error.to_string(), cx);
+                return;
+            }
         };
-        let owner=view.entity_id();
-        match self.prepare_rv_takeover(&id,&bundle,&link.backup_id,link.device_id,owner,cx) {
-            Ok(command)=>{
-                if !view.update(cx,|view,cx|view.handoff_backup(command,cx)) {
-                    self.rv_takeover_finished(&id,owner,Some("手机控制未就绪，请重新连接后重试"),cx);
+        let owner = view.entity_id();
+        match self.prepare_rv_takeover(&id, &bundle, &link.backup_id, link.device_id, owner, cx) {
+            Ok(command) => {
+                if !view.update(cx, |view, cx| view.handoff_backup(command, cx)) {
+                    self.rv_takeover_finished(
+                        &id,
+                        owner,
+                        Some("手机控制未就绪，请重新连接后重试"),
+                        cx,
+                    );
                 }
             }
-            Err(error)=>self.set_error_status(error,cx),
+            Err(error) => self.set_error_status(error, cx),
         }
     }
     fn confirm_phone_handoff(
@@ -149,8 +241,10 @@ impl AddressBookApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only || self.home.handoff_running.contains_key(&id)
-            || self.home.backup_syncing.contains_key(&id) {
+        if self.read_only
+            || self.home.handoff_running.contains_key(&id)
+            || self.home.backup_syncing.contains_key(&id)
+        {
             return;
         }
         let activation_submitted = match WorkspaceStore::open(self.book.paths()).and_then(|store| {
@@ -158,7 +252,10 @@ impl AddressBookApp {
             Ok(store.phone_handoff_activation(&id, &operation)?.is_some())
         }) {
             Ok(submitted) => submitted,
-            Err(error) => { self.set_error_status(error.to_string(), cx); return; }
+            Err(error) => {
+                self.set_error_status(error.to_string(), cx);
+                return;
+            }
         };
         let owner = cx.entity();
         let device = self
@@ -185,7 +282,14 @@ impl AddressBookApp {
             },
         );
     }
-    fn start_phone_handoff(&mut self, id: AppId, link: BackupLink, activate: bool, discard: bool, cx: &mut Context<Self>) {
+    fn start_phone_handoff(
+        &mut self,
+        id: AppId,
+        link: BackupLink,
+        activate: bool,
+        discard: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.read_only
             || self.home.handoff_running.contains_key(&id)
             || self.home.backup_syncing.contains_key(&id)
@@ -258,8 +362,13 @@ impl AddressBookApp {
         else {
             return false;
         };
-        let available = device.is_some_and(|device| self.home.takeover_candidates.contains(&(id.clone(), device)));
-        available && !self.home.handoff_running.contains_key(&id)
+        let available = device.is_some_and(|device| {
+            self.home
+                .takeover_candidates
+                .contains(&(id.clone(), device))
+        });
+        available
+            && !self.home.handoff_running.contains_key(&id)
             && !self.home.backup_syncing.contains_key(&id)
     }
     pub(crate) fn takeover_phone_name(&self, device: ConnectionId) -> String {
@@ -277,8 +386,11 @@ impl AddressBookApp {
         owner: EntityId,
         cx: &mut Context<Self>,
     ) -> Result<rv_session::AppCommand, String> {
-        if self.read_only || rv_business::strategy(bundle).is_none()
-            || self.home.handoff_running.contains_key(id) || self.home.backup_syncing.contains_key(id) {
+        if self.read_only
+            || rv_business::strategy(bundle).is_none()
+            || self.home.handoff_running.contains_key(id)
+            || self.home.backup_syncing.contains_key(id)
+        {
             return Err("请选择提供账号凭据的手机备份，或等待当前同步完成".into());
         }
         let command = WorkspaceStore::open(self.book.paths())
@@ -345,10 +457,13 @@ impl AddressBookApp {
                 });
             }).detach();
         }
-        self.set_status(match failure {
-            None => "已采用手机备份凭据，Token 由 RV 刷新；已停止的任务保持停止".into(),
-            Some(message) => format!("交给 RV 未完成：{message}"),
-        }, cx);
+        self.set_status(
+            match failure {
+                None => "已采用手机备份凭据，Token 由 RV 刷新；已停止的任务保持停止".into(),
+                Some(message) => format!("交给 RV 未完成：{message}"),
+            },
+            cx,
+        );
         self.refresh_editing_baseline(id);
         cx.notify();
         if self.home.editing.as_ref().is_some_and(|app| app.id == *id) {
@@ -372,11 +487,16 @@ impl AddressBookApp {
             return;
         }
         self.home.handoff_running.remove(id);
-        self.set_status(match failure {
-            Some(message) => format!("交接未完成：{message}。RV 任务保持停止"),
-            None if activate => "已交给手机并恢复为当前环境，未自动启动 App；RV 任务保持停止".into(),
-            None => "备份已回写校验，手机接管；RV 任务保持停止".into(),
-        }, cx);
+        self.set_status(
+            match failure {
+                Some(message) => format!("交接未完成：{message}。RV 任务保持停止"),
+                None if activate => {
+                    "已交给手机并恢复为当前环境，未自动启动 App；RV 任务保持停止".into()
+                }
+                None => "备份已回写校验，手机接管；RV 任务保持停止".into(),
+            },
+            cx,
+        );
         cx.notify();
         if self.home.editing.as_ref().is_some_and(|app| app.id == *id) {
             self.reload_shop_tasks(cx);

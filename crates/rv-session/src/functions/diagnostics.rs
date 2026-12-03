@@ -1,10 +1,11 @@
 //! Console diagnostics contain operation metadata, never request/result payloads.
-use super::{FunctionEvent, service_error_code, uncertain_result};
+use super::{native_bool, FunctionEvent, service_error_code, uncertain_result};
 use serde_json::{Value, json};
 
 #[derive(Default)]
 pub(super) struct OperationLog {
     last: Value,
+    completed: std::collections::VecDeque<Value>,
 }
 
 fn details(record: &Value) -> Value {
@@ -21,14 +22,18 @@ fn details(record: &Value) -> Value {
         "error_code": record["error"]["code"].as_i64().map(Value::from)
             .or_else(|| record["error"]["code"].as_str().map(Value::from)),
         "service_error_code": service_error_code(record),
-        "outcome_unknown": record["error"]["outcome_unknown"].as_bool(),
-        "reason": record["error"]["reason"].as_str(),
+        "outcome_unknown": native_bool(&record["error"]["outcome_unknown"]),
+        "reason": record["error"]["reason"].as_str()
+            .or_else(|| record["result"]["reason"].as_str()),
         "message": record["error"]["message"].as_str(),
         "source_domain": record["error"]["source_domain"].as_str(),
         "source_code": record["error"]["source_code"].as_i64(),
+        "native_domain": record["error"]["native_domain"].as_str(),
+        "native_code": record["error"]["native_code"].as_i64(),
+        "native_completion_received": native_bool(&record["error"]["native_completion_received"]),
         "posix_code": record["error"]["posix_code"].as_i64(),
-        "state_may_be_partial": record["error"]["state_may_be_partial"].as_bool(),
-        "archive_may_be_partial": record["error"]["archive_may_be_partial"].as_bool(),
+        "state_may_be_partial": native_bool(&record["error"]["state_may_be_partial"]),
+        "archive_may_be_partial": native_bool(&record["error"]["archive_may_be_partial"]),
     })
 }
 
@@ -37,9 +42,16 @@ impl OperationLog {
         match event {
             FunctionEvent::State { task, record } if matches!(task, 31 | 32) => {
                 let next = details(record);
+                if record["status"] == "completed" && self.completed.contains(&next) {
+                    return;
+                }
                 let changed = self.last != next;
                 self.last = next;
                 if record["status"] == "completed" {
+                    if self.completed.len() == 64 {
+                        self.completed.pop_front();
+                    }
+                    self.completed.push_back(self.last.clone());
                     if record.get("error").is_some() || uncertain_result(*task, record) {
                         tracing::error!(action, details = %self.last, "ZXTouch operation failed");
                     } else {
@@ -147,6 +159,33 @@ mod tests {
         assert!(output.contains("store-failure-1") && output.contains("store_authentication"));
         assert!(output.contains("SSServerErrorDomain/-5000"));
         assert!(!output.contains("secret-"));
+    }
+
+    #[test]
+    fn repeated_terminal_queries_log_once_and_keep_result_reason() {
+        let console = Console::default();
+        let writer = console.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut log = OperationLog::default();
+            let event = FunctionEvent::State {
+                task: 31,
+                record: json!({
+                    "operation_id":"terminal-query", "method":"signInAppStore", "status":"completed",
+                    "result":{"outcome":"unknown", "stage":"review_submit", "reason":"missing_details"},
+                    "error":{"domain":"org.trollvnc.apple", "code":6}
+                }),
+            };
+            log.record("store-login", &event);
+            log.record("store-login", &event);
+        });
+        let output = String::from_utf8(console.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.matches("ZXTouch operation failed").count(), 1);
+        assert!(output.contains("review_submit") && output.contains("missing_details"));
     }
 
     #[test]

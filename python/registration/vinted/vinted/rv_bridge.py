@@ -17,6 +17,7 @@ def graph():
     from .registration import RegistrationFlow
     ir = extract(RegistrationFlow)
     return {
+        "capabilities": {"current_network": True, "manual_starts": ["prepare_ipbaseline"]},
         "nodes": [{"id": s.id, "value": s.value, "name": str(s.name),
                    "parent": s.parent.id if s.parent else None,
                    "initial": s.initial, "final": s.final}
@@ -106,6 +107,12 @@ def safe_progress(value):
         result["error"] = {k: failure[k] for k in
                            ("code", "phase", "exception_type", "outcome_unknown",
                             "retryable_read", "http_status", "ocr_recoveries") if k in failure}
+        if failure.get("observed_page") in ("unknown","form","verification","welcome","email_choice",
+                "cookies","onboarding","home","profile","save_password","phone_required",
+                "validation_error","email_taken","account_blocked","ip_blocked"):
+            result["error"]["observed_page"]=failure["observed_page"]
+        count=failure.get("ocr_observations")
+        if type(count) is int and count>=0:result["error"]["ocr_observations"]=count
     result.setdefault("timestamp", time.time())
     return result
 
@@ -120,6 +127,7 @@ def execute(command, pipe):
     device=zxtouch(command["host"],port=command["port"],password=command["password"],timeout=15)
     result=None
     after_discard=None
+    email_taken=False
     with registration_process(device):
         for item in items:
             if pipe.stop.is_set():
@@ -133,11 +141,15 @@ def execute(command, pipe):
             if item.get("resume"):
                 result=resume_registration(device,checkpoint.path,**options)
             else:
-                result=run_registration(device,RegistrationInputs(**item["inputs"]),after_discard=after_discard,**options)
+                inputs=item["inputs"]
+                if email_taken:inputs={**inputs,"prepared_environment":True}
+                result=run_registration(device,RegistrationInputs(**inputs),after_discard=after_discard,start_at=item.get("start_at"),**options)
             # Commit this account before admitting the next account. This is an
             # ordered account loop, not a second state-machine implementation.
             pipe.rpc("account_result",run_id=pipe.current_run,value=safe_progress(result))
-            if result["status"] not in ("completed","discarded"):break
+            email_taken=(result.get("resume_state")=="register_email_back"
+                and (result.get("error") or {}).get("code")=="email_taken")
+            if result["status"] not in ("completed","discarded") and not email_taken:break
             after_discard=result.get("discard_receipt") if result["status"]=="discarded" else None
     return safe_progress(result)
 

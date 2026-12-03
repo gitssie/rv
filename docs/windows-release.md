@@ -4,7 +4,9 @@
 
 ## 下载预览安装包
 
-在 GitHub Actions 打开 `Windows installer` 或 `Release`，选择成功的运行，在 Artifacts 下载 `windows-x86_64`（普通 Intel/AMD 电脑）或 `windows-aarch64`（Windows ARM）。解压 artifact 后选择 `*-setup.exe` 安装；`*.zip` 为便携版。每个架构提供 SHA256 校验。
+在 GitHub Actions 打开 `Windows installer` 或 `Release`，选择成功的运行，在 Artifacts 下载 `windows-x86_64`（普通 Intel/AMD 电脑）或 `windows-aarch64`（Windows ARM）。解压 artifact 后选择 `*-setup.exe` 安装；其中 Windows ZIP 为便携版。每个架构提供 SHA256 校验。
+
+同一次构建还提供独立 `registration-runtime` artifact，内含注册依赖资源 ZIP、源码版本清单和独立 SHA256SUMS。资源由 RV 仓库中的固定源码快照生成，不访问本地 Vinted 仓库。安装包已内置同一资源，普通安装无需额外下载；独立资源供版本归档和单独分发，当前没有自动下载更新功能。
 
 开发分支 `release/windows-installer` 的 push 自动验证 x86_64。`Windows installer` 支持手动选择 x86_64、aarch64 或 all；工作流进入默认分支后可直接在 Actions 页面运行。合并前可通过已有的 `Release` 工作流指定此分支运行两个 Windows 架构及其它平台。
 

@@ -17,6 +17,8 @@ The host-only `auto_change_password` option defaults to true when omitted. The m
 
 ## Saved account-query profile
 
+A confirmed successful iCloud login automatically invokes the existing `apple-query` action. It uses the same query and persistence path as the manual “读取账户资料” action; the login result remains separate from this follow-up query.
+
 A successful `apple-query` (`queryState`) merges the server-confirmed name and email sections into the existing `apple_accounts.params.apple_profile` object, keyed by the Apple ID in `apple_settings.apple_id`. Each section stores `data`, the query start time in `read_at` (Unix milliseconds), and `source: "apple-query"`.
 
 - `name.data` contains `first_name`, `middle_name`, and `last_name`.

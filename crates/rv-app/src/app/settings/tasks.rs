@@ -13,7 +13,7 @@ use gpui_component::{
 use rv_core::workspace::{TaskEntry, WorkspaceStore};
 
 pub(super) struct TasksView {
-    pub(super) automation:bool,
+    pub(super) automation: bool,
     sequence: u64,
     query: Entity<InputState>,
     cron: Entity<InputState>,
@@ -30,7 +30,7 @@ impl TasksView {
     pub fn new(window: &mut Window, cx: &mut Context<AddressBookApp>) -> Self {
         let owner = cx.entity().downgrade();
         Self {
-            automation:false,
+            automation: false,
             sequence: 0,
             query: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("搜索店铺、任务类型、状态或错误")
@@ -272,8 +272,12 @@ impl TableDelegate for TasksTable {
         }
         let value = match key {
             "status" if !task.enabled => "已停止".to_string(),
-            "status" if task.error_code.as_deref()==Some("access_token") => "等待 Token".to_string(),
-            "status" if task.error_code.as_deref()==Some("token_source") => "手机提供 Token".to_string(),
+            "status" if task.error_code.as_deref() == Some("access_token") => {
+                "等待 Token".to_string()
+            }
+            "status" if task.error_code.as_deref() == Some("token_source") => {
+                "手机提供 Token".to_string()
+            }
             "status" if dependency_blocked(entry) => "等待前置".to_string(),
             "status"
                 if task.status == "pending"
@@ -309,7 +313,7 @@ impl TableDelegate for TasksTable {
 }
 impl AddressBookApp {
     pub(super) fn subscribe_task_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.subscribe_decisions(window,cx);
+        self.subscribe_decisions(window, cx);
         self._subscriptions.push(cx.subscribe_in(
             &self.settings.tasks.query,
             window,
@@ -321,7 +325,10 @@ impl AddressBookApp {
         ));
     }
     pub(in crate::app) fn load_task_list(&mut self, cx: &mut Context<Self>) {
-        if self.settings.tasks.automation {self.load_offer_decisions(cx);return;}
+        if self.settings.tasks.automation {
+            self.load_offer_decisions(cx);
+            return;
+        }
         let query = self.settings.tasks.query.read(cx).value().to_string();
         let query = match query.trim() {
             "待执行" => "pending",
@@ -344,37 +351,52 @@ impl AddressBookApp {
         self.settings.tasks.sequence += 1;
         let sequence = self.settings.tasks.sequence;
         let paths = self.book.paths().clone();
-        cx.spawn(async move |this,cx| {
-            let result = cx.background_executor().spawn(async move {
-                let store = WorkspaceStore::open(&paths)?;
-                let rows = store.query_tasks(&query)?;
-                let mut apps = std::collections::HashMap::new();
-                for entry in &rows {
-                    let id = rv_core::workspace::AppId::from_idfv(&entry.task.app_id)?;
-                    if !apps.contains_key(&id) { apps.insert(id.clone(),store.load(&id)?); }
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let store = WorkspaceStore::open(&paths)?;
+                    let rows = store.query_tasks(&query)?;
+                    let mut apps = std::collections::HashMap::new();
+                    for entry in &rows {
+                        let id = rv_core::workspace::AppId::from_idfv(&entry.task.app_id)?;
+                        if !apps.contains_key(&id) {
+                            apps.insert(id.clone(), store.load(&id)?);
+                        }
+                    }
+                    Ok::<_, rv_core::StoreError>((rows, apps))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.settings.tasks.sequence != sequence {
+                    return;
                 }
-                Ok::<_,rv_core::StoreError>((rows,apps))
-            }).await;
-            let _ = this.update(cx, |this,cx| {
-                if this.settings.tasks.sequence != sequence { return; }
                 let rows = match result {
-                    Ok((mut rows,apps)) => {
+                    Ok((mut rows, apps)) => {
                         for entry in &mut rows {
-                            if let Ok(id) = rv_core::workspace::AppId::from_idfv(&entry.task.app_id) {
+                            if let Ok(id) = rv_core::workspace::AppId::from_idfv(&entry.task.app_id)
+                            {
                                 if let Some(app) = apps.get(&id) {
-                                    entry.app_title = this.home.plugins.for_bundle(&app.bundle_id).display_title(app);
+                                    entry.app_title = this
+                                        .home
+                                        .plugins
+                                        .for_bundle(&app.bundle_id)
+                                        .display_title(app);
                                 }
                             }
                         }
                         rows
                     }
                     Err(error) => {
-                        this.set_error_status(this.task_error_message("读取任务列表",None,&error),cx);
+                        this.set_error_status(
+                            this.task_error_message("读取任务列表", None, &error),
+                            cx,
+                        );
                         vec![]
                     }
                 };
                 let read_only = this.read_only;
-                this.settings.tasks.table.update(cx, |table,cx| {
+                this.settings.tasks.table.update(cx, |table, cx| {
                     table.delegate_mut().rows = rows;
                     table.delegate_mut().read_only = read_only;
                     table.refresh(cx);
@@ -382,7 +404,8 @@ impl AddressBookApp {
                 });
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
     fn task_list_action(
         &mut self,
@@ -523,11 +546,25 @@ impl AddressBookApp {
     }
     pub(super) fn render_task_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let view = &self.settings.tasks;
-        let tabs=gpui_component::tab::TabBar::new("task-decision-tabs").underline()
+        let tabs = gpui_component::tab::TabBar::new("task-decision-tabs")
+            .underline()
             .selected_index(usize::from(view.automation))
-            .children([gpui_component::tab::Tab::new().label("任务列表"),gpui_component::tab::Tab::new().label("自动决策")])
-            .on_click(cx.listener(|this,index:&usize,_,cx|{this.settings.tasks.automation=*index==1;this.load_task_list(cx);cx.notify();}));
-        if view.automation {return v_flex().gap_3().child(tabs).child(self.render_offer_decisions(cx)).into_any_element();}
+            .children([
+                gpui_component::tab::Tab::new().label("任务列表"),
+                gpui_component::tab::Tab::new().label("自动决策"),
+            ])
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.settings.tasks.automation = *index == 1;
+                this.load_task_list(cx);
+                cx.notify();
+            }));
+        if view.automation {
+            return v_flex()
+                .gap_3()
+                .child(tabs)
+                .child(self.render_offer_decisions(cx))
+                .into_any_element();
+        }
         v_flex()
             .id("settings-tasks")
             .child(tabs)

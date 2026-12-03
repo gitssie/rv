@@ -56,7 +56,11 @@ pub struct Request {
     pub run_id: String,
     pub resume: bool,
     pub following: Vec<Job>,
+    pub resume_at: Option<String>,
     pub batch_emails: Vec<String>,
+    pub import_batch_id: Option<String>,
+    pub change_url: String,
+    pub start_at: Option<String>,
 }
 pub struct Execution {
     pub stop: Arc<AtomicBool>,
@@ -89,29 +93,122 @@ pub fn spawn(
         if let Err(error) = result {
             // A host/transport failure is never registration success. Preserve all
             // checkpoint intents, even if the child disappeared before its result.
-            let prior = paths
-                .registration_runs()
-                .ok()
-                .and_then(|runs| runs.into_iter().find(|r| r.id == id));
-            let value = if let Some(run) = prior.filter(|r| {
-                matches!(
-                    r.projection["status"].as_str(),
-                    Some("completed" | "discarded")
-                )
-            }) {
-                let mut value = run.projection;
-                value["cleanup_warning"] = json!(error);
-                value
-            } else {
-                json!({"status":"blocked","phase":"host","host_error":error,"error":{"code":"host_interrupted","outcome_unknown":true}})
-            };
-            let _ = paths.record_registration_event(&id, &value);
+            let failed = json!({"status":"blocked","phase":"host","host_error":error,"error":{"code":"host_interrupted","outcome_unknown":true}});
+            let value = terminal_projection(&paths, &id, failed.clone()).unwrap_or(failed);
+            let _ = paths.record_registration_result(&id, &value);
             let _ = tx.send(json!({"type":"result","run_id":id,"value":value}));
         }
         done.store(true, Ordering::Release);
         let _ = tx.send(json!({"type":"exited"}));
     });
     Execution { stop, events }
+}
+
+fn acquire_device_lock(paths: &StorePaths, device: ConnectionId) -> Result<std::fs::File, String> {
+    let lock_dir = paths.root.join("runtime/locks");
+    std::fs::create_dir_all(&lock_dir).map_err(|_| "无法创建注册锁目录")?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_dir.join(format!("{}.lock", device)))
+        .map_err(|_| "无法打开设备锁")?;
+    lock.try_lock()
+        .map_err(|_| "另一 RV 进程正在使用此手机注册")?;
+    Ok(lock)
+}
+pub fn abandon(paths: &StorePaths, device: ConnectionId, id: &str) -> Result<(), String> {
+    let _reservation = crate::DeviceReservation::acquire(device)?;
+    let _lock = acquire_device_lock(paths, device)?;
+    paths
+        .abandon_registration_run(id, device)
+        .map_err(|_| "无法放弃原执行记录".into())
+}
+/// Reconcile only a durably completed, readback-verified checkpoint. No phone calls.
+pub fn reconcile_completed_run(
+    paths: &StorePaths,
+    device: ConnectionId,
+    id: &str,
+) -> Result<(), String> {
+    let _reservation = crate::DeviceReservation::acquire(device)?;
+    let _lock = acquire_device_lock(paths, device)?;
+    let run = paths
+        .registration_runs()
+        .map_err(|_| "无法读取执行记录")?
+        .into_iter()
+        .find(|run| run.id == id && run.device_id == device.to_string() && run.has_checkpoint)
+        .ok_or("没有可核对的原检查点")?;
+    let checkpoint = paths
+        .registration_checkpoint(&run.id)
+        .map_err(|_| "无法读取检查点")?;
+    if !completed_checkpoint(&checkpoint) {
+        return Err("检查点缺少已验证的完成回执".into());
+    }
+    paths.record_registration_result(id, &json!({"status":"completed","phase":"done",
+        "timestamp":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()}))
+        .map_err(|_| "无法保存完成状态".into())
+}
+fn checkpoint_at_node(mut checkpoint: Value, graph: &Value, id: &str) -> Result<Value, String> {
+    if matches!(checkpoint["state"].as_str(), Some("done" | "discarded")) {
+        return Err("原执行记录已结束".into());
+    }
+    let node = graph["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|node| node["id"] == id && node["parent"].is_string() && node["final"] != true)
+        .ok_or("所选恢复节点不存在")?;
+    let phase = node["value"].as_str().ok_or("恢复节点缺少状态值")?;
+    let data = checkpoint["data"]
+        .as_object_mut()
+        .ok_or("检查点数据格式无效")?;
+    // These are the existing engine resume routes: submitted native actions
+    // resume their saved operation, never create a second submission.
+    let has_operation = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+    };
+    let permitted = match phase {
+        "backup_submit" | "backup_wait" => has_operation("backup_operation_id"),
+        "discard_submit" | "discard_wait" => has_operation("discard_operation_id"),
+        "prepare_resetwait" | "prepare_resetsettle" | "prepare_resetretry" => {
+            has_operation("reset_operation_id")
+        }
+        "prepare_resetsubmit" => {
+            has_operation("reset_operation_id")
+                || (data.get("recovery_restore_completed") == Some(&json!(true))
+                    && has_operation("recovery_restore_operation_id")
+                    && data.get("intents").and_then(|v| v.get("reset")) != Some(&json!(true)))
+        }
+        "prepare_ipsubmit" | "prepare_ipwait" => {
+            data.get("intents").and_then(|v| v.get("ip_change")) == Some(&json!(true))
+        }
+        "register_launch" => {
+            data.get("failure").and_then(|v| v.get("code"))
+                != Some(&json!("launch_restart_exhausted"))
+        }
+        "register_email_back" => {
+            data.get("failure").and_then(|v| v.get("code")) != Some(&json!("email_taken"))
+        }
+        _ => true,
+    };
+    if !permitted {
+        return Err("该节点缺少原引擎所需的操作记录，请选择定位或检查节点".into());
+    }
+    data.insert("resume_state".into(), json!(phase));
+    for key in ["query_retries", "ocr_recoveries"] {
+        let counters = data
+            .entry(key)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("检查点重试计数格式无效")?;
+        counters.insert(phase.into(), json!(0));
+    }
+    checkpoint["state"] = json!("blocked");
+    checkpoint["configuration"] = json!(["blocked"]);
+    Ok(checkpoint)
 }
 
 fn execute(
@@ -125,17 +222,7 @@ fn execute(
     if SHUTTING_DOWN.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
         return Err("已取消".into());
     }
-    let lock_dir = paths.root.join("runtime/locks");
-    std::fs::create_dir_all(&lock_dir).map_err(|_| "无法创建注册锁目录")?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_dir.join(format!("{}.lock", request.device_id)))
-        .map_err(|_| "无法打开设备锁")?;
-    lock.try_lock()
-        .map_err(|_| "另一 RV 进程正在使用此手机注册")?;
+    let _device_lock = acquire_device_lock(paths, request.device_id)?;
     let _runtime_lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -152,24 +239,6 @@ fn execute(
     if ready.runtime_id.is_empty() || ready.runtime_id != env.runtime_id {
         return Err("运行环境尚未准备或已更新，请刷新并重新校验环境".into());
     }
-    let mut original_env = env.clone();
-    if request.resume {
-        let run = paths
-            .registration_runs()
-            .map_err(|_| "无法读取原记录")?
-            .into_iter()
-            .find(|r| r.id == request.run_id)
-            .ok_or("原记录不存在")?;
-        if run.device_id != request.device_id.to_string()
-            || run.email_id != request.email.id
-            || !run.has_checkpoint
-            || run.proxy_id.is_empty()
-        {
-            return Err("原检查点、手机或出口代理不匹配".into());
-        }
-        original_env.proxy_id = run.proxy_id;
-    }
-    let env = &original_env;
     if !request.resume {
         if !matches!(request.email.imported_status.as_str(), "待注册" | "未使用") {
             return Err("此邮箱在导入清单中已使用".into());
@@ -178,48 +247,11 @@ fn execute(
             .validate_registration_start(request.device_id, &request.email.id)
             .map_err(|e| e.to_string())?;
     }
-    environment::inspect(paths, env)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| "无法创建代理运行环境")?;
-    let manager = rv_business::proxy::ProxyManager::new(paths.clone());
-    // Hold the common exclusive gate while Python owns phone egress rotation.
-    // Reuse never changes the exit; Python retains all its existing IP policy.
-    let _lease=runtime.block_on(async {
-        let acquire=manager.acquire(&env.proxy_id,&request.run_id,rv_business::proxy::IpPolicy::Reuse);
-        tokio::pin!(acquire);
-        loop {tokio::select! {
-            result=&mut acquire=>break result.map_err(|e|e.to_string()),
-            _=tokio::time::sleep(Duration::from_millis(100))=>if stop.load(Ordering::Acquire){break Err("已取消等待代理".into());}
-        }}
-    })?;
-    let proxy = rv_core::workspace::WorkspaceStore::open(paths)
-        .map_err(|_| "无法读取代理")?
-        .proxies()
-        .map_err(|_| "无法读取代理")?
-        .into_iter()
-        .find(|p| p.id == env.proxy_id)
-        .ok_or("请先在环境设置选择代理")?;
-    if !matches!(proxy.ip.rotation, rv_core::workspace::ProxyRotation::Http) {
-        return Err("手机注册需要 HTTP 换 IP 链接，不支持密码 Session 轮换".into());
-    }
-    let change_url = proxy
-        .ip
-        .change_url
-        .filter(|s| !s.is_empty())
-        .ok_or("所选代理未配置换 IP 链接")?;
-    if request.resume {
-        let checkpoint = paths
-            .registration_checkpoint(&request.run_id)
-            .map_err(|_| "无法读取原检查点")?;
-        if checkpoint["inputs"]["change_url"].as_str() != Some(change_url.as_str()) {
-            return Err("原注册使用的换 IP 链接已变更，请恢复原代理配置后再续接".into());
-        }
-    }
+    let graph = environment::inspect(paths, env)?;
     if stop.load(Ordering::Acquire) {
         return Err("已取消".into());
     }
+    let mut selected_checkpoint = None;
     if request.resume {
         let run = paths
             .registration_runs()
@@ -233,7 +265,17 @@ fn execute(
         {
             return Err("原检查点与所选手机或邮箱不匹配".into());
         }
+        let checkpoint = paths
+            .registration_checkpoint(&request.run_id)
+            .map_err(|_| "无法读取原检查点")?;
+        validate_checkpoint_network(&checkpoint)?;
+        if let Some(node) = &request.resume_at {
+            selected_checkpoint = Some(checkpoint_at_node(checkpoint, &graph, node)?);
+        }
     } else {
+        if request.resume_at.is_some() {
+            return Err("选择恢复节点需要原检查点".into());
+        }
         if request.email.imported_status != "待注册" && request.email.imported_status != "未使用"
         {
             return Err("导入清单标记此邮箱已使用，不能重新注册".into());
@@ -241,6 +283,15 @@ fn execute(
         paths
             .validate_registration_start(request.device_id, &request.email.id)
             .map_err(|e| e.to_string())?;
+    }
+    let change_url = validate_change_url(&request.change_url)?;
+    if request
+        .start_at
+        .as_deref()
+        .is_some_and(|node| node != "prepare_ipbaseline")
+        || (request.resume && request.start_at.is_some())
+    {
+        return Err("不支持从此节点新建任务，请使用原检查点恢复".into());
     }
     let mut jobs = vec![Job {
         run_id: request.run_id.clone(),
@@ -261,6 +312,11 @@ fn execute(
             return Err("批量清单包含已使用的邮箱".into());
         }
     }
+    if let Some(checkpoint) = selected_checkpoint {
+        paths
+            .save_registration_checkpoint(&request.run_id, &checkpoint)
+            .map_err(|_| "无法保存所选恢复节点".to_owned())?;
+    }
     let mut child = Command::new(environment::python(paths))
         .args(["-u", "-m", "vinted.rv_bridge"])
         .current_dir(environment::runtime_project(paths))
@@ -274,7 +330,8 @@ fn execute(
         child.stdin.take().ok_or("Python 输入管道不可用")?,
     ));
     let items=jobs.iter().map(|job|json!({"run_id":job.run_id,"resume":job.resume,
-        "inputs":{"email":job.email.email,"username":job.email.username,"code_url":job.email.code_url,"change_url":change_url}})).collect::<Vec<_>>();
+        "start_at":if job.run_id == request.run_id {request.start_at.as_deref()} else {None},
+        "inputs":{"email":job.email.email,"username":job.email.username,"password":job.email.password,"code_url":job.email.code_url,"change_url":change_url,"skip_ip_rotation":false}})).collect::<Vec<_>>();
     let initial = json!({"command":if jobs.len()>1{"batch"}else if request.resume{"resume"}else{"start"},"run_id":request.run_id,
         "host":request.host,"port":request.port,"password":request.password,"items":items});
     let errors = child.stderr.take().ok_or("Python 错误管道不可用")?;
@@ -359,23 +416,12 @@ fn execute(
                     if let Ok(mut current) = active.lock() {
                         *current = job.run_id.clone();
                     }
-                    handle_rpc(
-                        paths,
-                        env,
-                        &request,
-                        job,
-                        &message,
-                        events,
-                        cursor,
-                        jobs.len(),
-                    )
+                    handle_rpc(paths, &request, job, &message, events, cursor, jobs.len())
                 };
                 if result.is_ok() && message["method"] == "account_result" {
                     settled.insert(job.run_id.clone());
-                    if matches!(
-                        message["value"]["status"].as_str(),
-                        Some("completed" | "discarded")
-                    ) && cursor + 1 < jobs.len()
+                    if rv_core::registration::is_settled(&message["value"])
+                        && cursor + 1 < jobs.len()
                     {
                         cursor += 1;
                     }
@@ -430,13 +476,7 @@ fn execute(
     if cleanup_failed.load(Ordering::Acquire) {
         terminal["cleanup_warning"] = json!("锁屏或断开连接失败");
     }
-    let prior = paths
-        .registration_runs()
-        .map_err(|_| "无法读取已保存结果")?
-        .into_iter()
-        .find(|r| r.id == terminal_id)
-        .map(|r| r.projection);
-    terminal = reconcile_terminal(prior, terminal);
+    terminal = terminal_projection(paths, &terminal_id, terminal)?;
     paths
         .record_registration_result(&terminal_id, &terminal)
         .map_err(|_| "无法保存最终结果，保留原检查点")?;
@@ -444,11 +484,50 @@ fn execute(
     Ok(())
 }
 
+fn terminal_projection(paths: &StorePaths, id: &str, reported: Value) -> Result<Value, String> {
+    let prior = paths
+        .registration_runs()
+        .map_err(|_| "无法核对已保存的注册结果")?
+        .into_iter()
+        .find(|run| run.id == id);
+    let committed_completed = prior
+        .as_ref()
+        .is_some_and(|run| !run.has_checkpoint && run.projection["status"] == "completed");
+    let committed = prior.as_ref().is_some_and(|run| {
+        !run.has_checkpoint && rv_core::registration::email_already_registered(&run.projection)
+    });
+    let prior = prior
+        .filter(|run| !run.has_checkpoint)
+        .map(|run| run.projection);
+    let mut value = reconcile_terminal(prior, reported);
+    if value["status"] == "blocked" {
+        if let Ok(checkpoint) = paths.registration_checkpoint(id) {
+            if completed_checkpoint(&checkpoint) {
+                value = json!({"status":"completed","phase":"done","timestamp":value["timestamp"],
+                    "cleanup_warning":"已按保存的备份回执确认完成，后续进程发生异常"});
+            }
+        }
+    }
+    if value["status"] == "completed" && !committed_completed {
+        let checkpoint = paths
+            .registration_checkpoint(id)
+            .map_err(|_| "完成结果缺少原检查点")?;
+        if !completed_checkpoint(&checkpoint) {
+            return Err("完成结果缺少已验证的备份回执，保留检查点".into());
+        }
+    }
+    if rv_core::registration::email_already_registered(&value) && !committed {
+        let checkpoint = paths
+            .registration_checkpoint(id)
+            .map_err(|_| "无法核对邮箱已注册检查点")?;
+        validate_email_rejection_checkpoint(&checkpoint)?;
+    }
+    Ok(value)
+}
+
 fn reconcile_terminal(prior: Option<Value>, reported: Value) -> Value {
-    if let Some(mut prior) =
-        prior.filter(|value| matches!(value["status"].as_str(), Some("completed" | "discarded")))
-    {
-        if reported["status"] != prior["status"] {
+    if let Some(mut prior) = prior.filter(|value| rv_core::registration::is_settled(&value)) {
+        if reported["status"] != prior["status"] || !rv_core::registration::is_settled(&reported) {
             prior["cleanup_warning"] = json!("账号结果已保存，后续进程发生异常；请查看执行记录");
             return prior;
         }
@@ -480,9 +559,71 @@ fn write(input: &Arc<Mutex<std::process::ChildStdin>>, value: &Value) -> Result<
         .and_then(|_| input.flush())
         .map_err(|_| "Python 指令管道断开".into())
 }
+/// Validate syntax only; entering a URL must never trigger a network request.
+pub fn validate_change_url(value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("请填写换 IP URL".into());
+    }
+    let authority_has_userinfo = value.split_once("://").is_some_and(|(_, rest)| {
+        rest.split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .contains('@')
+    });
+    let valid = !authority_has_userinfo
+        && url::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+        });
+    if !valid {
+        return Err("换 IP URL 需为有效 HTTP(S) 地址，不能包含用户名、密码或片段".into());
+    }
+    Ok(value.to_owned())
+}
+fn validate_checkpoint_network(checkpoint: &Value) -> Result<(), String> {
+    match checkpoint["inputs"]["skip_ip_rotation"].as_bool() {
+        Some(true) => Ok(()),
+        Some(false) | None
+            if checkpoint["inputs"]["skip_ip_rotation"].is_null()
+                || checkpoint["inputs"]["skip_ip_rotation"] == false =>
+        {
+            let url = checkpoint["inputs"]["change_url"].as_str().unwrap_or("");
+            if validate_change_url(url)?.is_empty() {
+                return Err("原检查点缺少换 IP URL，无法恢复".into());
+            }
+            Ok(())
+        }
+        _ => Err("原检查点网络配置无效，无法恢复".into()),
+    }
+}
+fn completed_checkpoint(checkpoint: &Value) -> bool {
+    checkpoint["state"] == "done"
+        && checkpoint["data"]["completed"] == true
+        && checkpoint["data"]["backup"]["operation_completed"] == true
+        && checkpoint["data"]["backup"]["readback_verified"] == true
+}
+fn validate_email_rejection_checkpoint(checkpoint: &Value) -> Result<(), String> {
+    let failure = &checkpoint["data"]["failure"];
+    if checkpoint["state"] != "blocked"
+        || checkpoint["data"]["resume_state"] != "register_email_back"
+        || failure["code"] != "email_taken"
+        || failure["phase"] != "register_email_back"
+        || failure["outcome_unknown"] != false
+        || !matches!(
+            failure["observed_page"].as_str(),
+            Some("welcome" | "email_choice")
+        )
+    {
+        return Err("邮箱已注册结果缺少返回注册入口的确认，保留检查点".into());
+    }
+    Ok(())
+}
 fn handle_rpc(
     paths: &StorePaths,
-    env: &Environment,
     request: &Request,
     job: &Job,
     message: &Value,
@@ -496,7 +637,7 @@ fn handle_rpc(
         "checkpoint_save" => {
             let mut checkpoint = message["value"].clone();
             if !request.batch_emails.is_empty() {
-                checkpoint["rv_batch"] = json!({"emails":request.batch_emails,"device_id":request.device_id.to_string(),"proxy_id":env.proxy_id});
+                checkpoint["rv_batch"] = json!({"emails":request.batch_emails,"device_id":request.device_id.to_string(),"import_batch_id":request.import_batch_id});
             }
             if job.resume {
                 paths.save_registration_checkpoint(id, &checkpoint)
@@ -505,7 +646,7 @@ fn handle_rpc(
                     id,
                     request.device_id,
                     &job.email.id,
-                    &env.proxy_id,
+                    "",
                     &checkpoint,
                 )
             }
@@ -519,7 +660,7 @@ fn handle_rpc(
                 .parse()
                 .map_err(|_| "IP 无效")?;
             paths
-                .claim_registration_ip(ip, &env.proxy_id, id)
+                .claim_registration_ip(ip, "", id)
                 .map(Value::Bool)
                 .map_err(|e| e.to_string())
         }
@@ -542,16 +683,16 @@ fn handle_rpc(
             let checkpoint = paths
                 .registration_checkpoint(id)
                 .map_err(|_| "原检查点不可用")?;
-            if (value["status"] == "completed"
-                && (checkpoint["state"] != "done"
-                    || checkpoint["data"]["completed"] != true
-                    || checkpoint["data"]["backup"]["verified"] != true))
+            if (value["status"] == "completed" && !completed_checkpoint(&checkpoint))
                 || (value["status"] == "discarded"
                     && (checkpoint["state"] != "discarded"
                         || checkpoint["data"]["discard_result"]["verified"] != true
                         || checkpoint["data"]["discard_result"]["backup_created"] != false))
             {
                 return Err("终态与检查点不一致".into());
+            }
+            if rv_core::registration::email_already_registered(&value) {
+                validate_email_rejection_checkpoint(&checkpoint)?;
             }
             paths
                 .record_registration_result(id, &value)
@@ -593,6 +734,31 @@ fn sanitize(value: &Value) -> Value {
                 safe[k] = v.clone();
             }
         }
+        if matches!(
+            error["observed_page"].as_str(),
+            Some(
+                "unknown"
+                    | "form"
+                    | "verification"
+                    | "welcome"
+                    | "email_choice"
+                    | "cookies"
+                    | "onboarding"
+                    | "home"
+                    | "profile"
+                    | "save_password"
+                    | "phone_required"
+                    | "validation_error"
+                    | "email_taken"
+                    | "account_blocked"
+                    | "ip_blocked"
+            )
+        ) {
+            safe["observed_page"] = error["observed_page"].clone();
+        }
+        if let Some(count) = error["ocr_observations"].as_u64() {
+            safe["ocr_observations"] = json!(count);
+        }
         out["error"] = safe;
     }
     out
@@ -601,6 +767,218 @@ fn sanitize(value: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn selected_node_updates_only_resume_position_and_its_read_budgets() {
+        let graph = json!({"nodes":[
+            {"id":"register","value":"register","parent":null,"final":false},
+            {"id":"focus","value":"register_username_focus","parent":"register","final":false},
+            {"id":"done","value":"done","parent":null,"final":true}
+        ]});
+        let original = json!({"state":"blocked","configuration":["blocked"],
+            "inputs":{"password":"fixture-password"},
+            "data":{"resume_state":"register_password","failure":{"code":"stage_timeout"},
+                "query_retries":{"register_username_focus":3,"register_password":2},
+                "ocr_recoveries":{"register_username_focus":3},
+                "intents":{"fill_username":true,"backup":true},"ack":{"username":true},
+                "backup_operation_id":"fixture-operation"}});
+        let actual = checkpoint_at_node(original.clone(), &graph, "focus").unwrap();
+        assert_eq!(actual["data"]["resume_state"], "register_username_focus");
+        assert_eq!(actual["state"], "blocked");
+        assert_eq!(actual["configuration"], json!(["blocked"]));
+        assert_eq!(actual["inputs"], original["inputs"]);
+        for key in ["intents", "ack", "backup_operation_id"] {
+            assert_eq!(actual["data"][key], original["data"][key]);
+        }
+        assert_eq!(
+            actual["data"]["query_retries"]["register_username_focus"],
+            0
+        );
+        assert_eq!(actual["data"]["query_retries"]["register_password"], 2);
+        assert_eq!(
+            actual["data"]["ocr_recoveries"]["register_username_focus"],
+            0
+        );
+        assert_eq!(actual["data"]["failure"], original["data"]["failure"]);
+        for node in ["missing", "register", "done"] {
+            assert!(checkpoint_at_node(original.clone(), &graph, node).is_err());
+        }
+        let mut completed = original;
+        completed["state"] = json!("done");
+        assert!(checkpoint_at_node(completed, &graph, "focus").is_err());
+    }
+    #[test]
+    fn selected_native_wait_requires_receipt_and_keeps_failed_reset_context() {
+        let graph = json!({"nodes":[
+            {"id":"backup_submit","value":"backup_submit","parent":"backup","final":false},
+            {"id":"prepare_resetwait","value":"prepare_resetwait","parent":"preparation","final":false}
+        ]});
+        let cp = json!({"state":"blocked","data":{"resume_state":"register_username","intents":{},"ack":{}}});
+        assert!(checkpoint_at_node(cp.clone(), &graph, "backup_submit").is_err());
+        let mut receipt = cp.clone();
+        receipt["data"]["backup_operation_id"] = json!("fixture-operation");
+        assert!(checkpoint_at_node(receipt, &graph, "backup_submit").is_ok());
+        let mut reset = cp;
+        reset["data"]["reset_operation_id"] = json!("fixture-reset");
+        reset["data"]["failure"] = json!({"code":"operation_failed","outcome_unknown":false});
+        let actual = checkpoint_at_node(reset.clone(), &graph, "prepare_resetwait").unwrap();
+        assert_eq!(actual["data"]["failure"], reset["data"]["failure"]);
+    }
+    #[test]
+    fn completed_backup_accepts_sdk_receipt_without_legacy_verified_field() {
+        let mut cp = json!({"state":"done","data":{"completed":true,"backup":{
+            "operation_completed":true,"readback_verified":true
+        }}});
+        assert!(completed_checkpoint(&cp));
+        cp["data"]["backup"]["readback_verified"] = json!(false);
+        assert!(!completed_checkpoint(&cp));
+        cp["data"]["backup"] = json!({"verified":true});
+        assert!(!completed_checkpoint(&cp));
+    }
+    #[test]
+    fn durable_completed_receipt_recovers_bridge_failure_without_resubmission() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        rv_core::AddressBook::load(paths.clone()).unwrap();
+        paths.initialize_registration().unwrap();
+        let email = Email {
+            id: "mail".into(),
+            email: "fixture@example.test".into(),
+            username: "maple123".into(),
+            password: None,
+            rules: Default::default(),
+            code_url: "https://example.test/code".into(),
+            imported_status: "待注册".into(),
+        };
+        paths.import_registration_emails(&[email]).unwrap();
+        let device = ConnectionId::new();
+        let cp = json!({"state":"done","data":{"completed":true,"backup":{
+            "operation_completed":true,"readback_verified":true}}});
+        paths
+            .begin_registration_checkpoint("run", device, "mail", "", &cp)
+            .unwrap();
+        let mut unverified = cp.clone();
+        unverified["data"]["backup"]["readback_verified"] = json!(false);
+        paths
+            .save_registration_checkpoint("run", &unverified)
+            .unwrap();
+        assert!(
+            terminal_projection(&paths, "run", json!({"status":"completed","phase":"done"}))
+                .is_err()
+        );
+        assert!(reconcile_completed_run(&paths, device, "run").is_err());
+        assert!(paths.registration_runs().unwrap()[0].has_checkpoint);
+        paths.save_registration_checkpoint("run", &cp).unwrap();
+        let result = terminal_projection(
+            &paths,
+            "run",
+            json!({"status":"blocked","phase":"bridge",
+            "error":{"code":"bridge_failed","exception_type":"CheckpointError"}}),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "completed");
+        assert!(reconcile_completed_run(&paths, ConnectionId::new(), "run").is_err());
+        reconcile_completed_run(&paths, device, "run").unwrap();
+        let run = paths.registration_runs().unwrap().pop().unwrap();
+        assert_eq!(run.projection["status"], "completed");
+        assert!(!run.has_checkpoint);
+    }
+    #[test]
+    fn final_only_email_rejection_cannot_retire_unverified_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().into());
+        rv_core::AddressBook::load(paths.clone()).unwrap();
+        paths.initialize_registration().unwrap();
+        let email = Email {
+            id: "mail".into(),
+            email: "fixture@example.test".into(),
+            username: "maple123".into(),
+            password: None,
+            rules: Default::default(),
+            code_url: "https://example.test/code".into(),
+            imported_status: "待注册".into(),
+        };
+        paths.import_registration_emails(&[email]).unwrap();
+        let mut checkpoint = json!({"state":"blocked","data":{"resume_state":"register_email_back","failure":{
+            "phase":"register_email_back","code":"email_taken","outcome_unknown":false,"observed_page":"email_taken"}}});
+        paths
+            .begin_registration_checkpoint("run", ConnectionId::new(), "mail", "", &checkpoint)
+            .unwrap();
+        let reported = json!({"status":"blocked","phase":"blocked","resume_state":"register_email_back",
+            "error":{"code":"email_taken","outcome_unknown":false}});
+        assert!(terminal_projection(&paths, "run", reported.clone()).is_err());
+        assert!(paths.registration_runs().unwrap()[0].has_checkpoint);
+        checkpoint["data"]["failure"]["observed_page"] = json!("welcome");
+        paths
+            .save_registration_checkpoint("run", &checkpoint)
+            .unwrap();
+        let confirmed = terminal_projection(&paths, "run", reported).unwrap();
+        paths.record_registration_result("run", &confirmed).unwrap();
+        assert!(!paths.registration_runs().unwrap()[0].has_checkpoint);
+        let late = terminal_projection(&paths, "run", json!({"status":"blocked","phase":"bridge"}))
+            .unwrap();
+        assert!(rv_core::registration::email_already_registered(&late));
+    }
+    #[test]
+    fn registered_email_requires_a_known_return_to_entry_checkpoint() {
+        let valid = json!({"state":"blocked","data":{"resume_state":"register_email_back","failure":{
+            "phase":"register_email_back","code":"email_taken","outcome_unknown":false,"observed_page":"welcome"}}});
+        assert!(validate_email_rejection_checkpoint(&valid).is_ok());
+        for (field, value) in [
+            ("observed_page", json!("email_taken")),
+            ("outcome_unknown", json!(true)),
+            ("phase", json!("register_submitted")),
+        ] {
+            let mut invalid = valid.clone();
+            invalid["data"]["failure"][field] = value;
+            assert!(validate_email_rejection_checkpoint(&invalid).is_err());
+        }
+        let prior = json!({"status":"blocked","phase":"blocked","resume_state":"register_email_back",
+            "error":{"code":"email_taken","outcome_unknown":false}});
+        let result = reconcile_terminal(
+            Some(prior),
+            json!({"status":"blocked","phase":"bridge","error":{"code":"bridge_failed"}}),
+        );
+        assert!(rv_core::registration::email_already_registered(&result));
+        assert!(result["cleanup_warning"].is_string());
+    }
+    #[test]
+    fn change_url_requires_http_action_without_requesting_it() {
+        assert!(validate_change_url("  ").is_err());
+        let action = "https://example.com/rotate?token=test&zone=fr";
+        assert_eq!(validate_change_url(&format!(" {action} ")).unwrap(), action);
+        for invalid in [
+            "garbage",
+            "ftp://example.com",
+            "https://user:pass@example.com",
+            "https://@example.com",
+            "https://example.com/#fragment",
+        ] {
+            assert!(validate_change_url(invalid).is_err());
+        }
+    }
+    #[test]
+    fn resume_preserves_original_network_policy() {
+        assert!(validate_checkpoint_network(&json!({"inputs":{"skip_ip_rotation":true}})).is_ok());
+        assert!(
+            validate_checkpoint_network(&json!({"inputs":{
+                "skip_ip_rotation":false,"change_url":"https://example.com/rotate?key=test"
+            }}))
+            .is_ok()
+        );
+        for inputs in [
+            json!({}),
+            json!({"skip_ip_rotation":false}),
+            json!({"skip_ip_rotation":"true"}),
+        ] {
+            assert!(validate_checkpoint_network(&json!({"inputs":inputs})).is_err());
+        }
+    }
+    #[test]
+    fn legacy_proxy_selection_is_ignored_in_environment_config() {
+        let env: Environment =
+            serde_json::from_value(json!({"uv":"", "project":"", "proxy_id":"old-proxy"})).unwrap();
+        assert!(serde_json::to_value(env).unwrap().get("proxy_id").is_none());
+    }
     #[test]
     fn late_bridge_failure_cannot_revoke_a_committed_account() {
         for status in ["completed", "discarded"] {
@@ -631,6 +1009,19 @@ mod tests {
         );
         assert!(!safe.to_string().contains("secret"));
         assert_eq!(safe["error"]["code"], "timeout");
+    }
+    #[test]
+    fn progress_preserves_safe_page_diagnostics_without_raw_ocr() {
+        let safe = sanitize(
+            &json!({"error":{"code":"stage_timeout","observed_page":"unknown","ocr_observations":71,"ocr_text":"private fixture"}}),
+        );
+        assert_eq!(safe["error"]["observed_page"], "unknown");
+        assert_eq!(safe["error"]["ocr_observations"], 71);
+        assert!(!safe.to_string().contains("private"));
+        let unsafe_input = sanitize(
+            &json!({"error":{"observed_page":"https://private.test","ocr_observations":"private"}}),
+        );
+        assert!(!unsafe_input.to_string().contains("private"));
     }
     #[test]
     fn device_reservation_is_exclusive_and_released() {

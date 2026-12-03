@@ -776,7 +776,12 @@ impl AddressBookApp {
                                     self.proxy_form(cx)
                                         .is_ok_and(|p| proxy_form_key(&p) == *key)
                                 })
-                                .map(|(_, text)| gpui_component::alert::Alert::info("proxy-inspection-result", text.clone())),
+                                .map(|(_, text)| {
+                                    gpui_component::alert::Alert::info(
+                                        "proxy-inspection-result",
+                                        text.clone(),
+                                    )
+                                }),
                         ),
                 ),
             )
@@ -843,11 +848,9 @@ impl AddressBookApp {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(form)
-                    .children(
-                        view.error
-                            .as_ref()
-                            .map(|error| gpui_component::alert::Alert::error("proxy-form-error", error.clone())),
-                    ),
+                    .children(view.error.as_ref().map(|error| {
+                        gpui_component::alert::Alert::error("proxy-form-error", error.clone())
+                    })),
             )
             .child(
                 h_flex()

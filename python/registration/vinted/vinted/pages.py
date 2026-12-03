@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
 import unicodedata
+from zxtouch.interaction import Element
 from .labels import variants
 
 def normalized(text):
@@ -41,8 +42,30 @@ class Page:
     def labels(self):
         return {e.text for e in self.elements}
 
+    @cached_property
+    def joined_labels(self):
+        """OCR may split a static label into adjacent boxes on one visual row."""
+        words=[element for element in self.elements if normalized(element.text)]
+        joined=[]
+        for first in words:
+            parts=[first]
+            for _ in range(5):
+                last=parts[-1]
+                neighbors=[element for element in words
+                    if element.x>last.x and
+                    -.1*min(element.height,last.height)<=element.x-(last.x+last.width)<=.75*min(element.height,last.height) and
+                    abs((element.y+element.height/2)-(first.y+first.height/2))<=.6*max(element.height,first.height)]
+                if not neighbors:break
+                next_element=min(neighbors,key=lambda element:element.x)
+                parts.append(next_element)
+                left=min(element.x for element in parts);top=min(element.y for element in parts)
+                right=max(element.x+element.width for element in parts)
+                bottom=max(element.y+element.height for element in parts)
+                joined.append(Element(' '.join(element.text for element in parts),left,top,right-left,bottom-top))
+        return tuple(joined)
+
     def has(self,text):
-        return any(same_text(e.text,label) for e in self.elements for label in variants(text))
+        return any(same_text(e.text,label) for e in (*self.elements,*self.joined_labels) for label in variants(text))
 
     def has_value(self,value):
         if not value: return False
@@ -59,14 +82,41 @@ class Page:
 
     def starts(self,prefix):
         prefixes=[normalized(label) for label in variants(prefix)]
-        return any(one_edit(normalized(e.text)[:len(label)],label) for e in self.elements for label in prefixes)
+        return any(one_edit(normalized(e.text)[:len(label)],label) for e in (*self.elements,*self.joined_labels) for label in prefixes)
+
+    @cached_property
+    def notice_windows(self):
+        texts=[normalized(element.text) for element in self.elements if normalized(element.text)]
+        return tuple(''.join(texts[index:index+size]) for index in range(len(texts))
+                     for size in range(1,min(6,len(texts)-index)+1))
+
+    def notice(self,text,*,prefix=False):
+        """Read-only known copy can wrap across rows; never use it as a tap box."""
+        return any(one_edit(window[:len(label)] if prefix else window,label)
+                   for label in map(normalized,variants(text)) for window in self.notice_windows)
+
+    @cached_property
+    def verification_heading_regions(self):
+        # A split heading can contain the word "Verify". Its fragments are not
+        # the action button, even if OCR gives that word its own text box.
+        elements=[element for element in self.elements if normalized(element.text)]
+        labels=tuple(map(normalized,variants("Vérifie ton adresse e-mail")))
+        regions=[]
+        for index in range(len(elements)):
+            for size in range(1,min(6,len(elements)-index)+1):
+                parts=elements[index:index+size]
+                if not any(one_edit(''.join(normalized(e.text) for e in parts),label) for label in labels):continue
+                left=min(e.x for e in parts);top=min(e.y for e in parts)
+                right=max(e.x+e.width for e in parts);bottom=max(e.y+e.height for e in parts)
+                regions.append(Element('',left,top,right-left,bottom-top))
+        return tuple(regions)
 
     def account_blocked(self):
         titles=[normalized(text) for text in variants("Ton compte est bloqué")]
         texts=[normalized(e.text) for e in self.elements if e.text.strip()]
         # OCR may split the heading across adjacent boxes. Only short windows
         # are compared, so a word buried in body text cannot match a heading.
-        candidates=["".join(texts[i:i+size]) for i in range(len(texts)) for size in (1,2,3)]
+        candidates=["".join(texts[i:i+size]) for i in range(len(texts)) for size in range(1,7)]
         candidates=[text for text in candidates if not any(word in text for word in
             ("debloqu","unblocked","notblocked","isntblocked","nolongerblocked"))]
         if any(one_edit(candidate,title) for candidate in candidates for title in titles):return True
@@ -85,6 +135,7 @@ class Page:
         combined="".join(texts)
         if not any(marker in combined for marker in ("dej","exis","alread","tak","used")):
             return False
+        if self.notice("Ce nom d'utilisateur existe déjà sur Vinted"):return True
         targets=[normalized(text) for text in variants("Ce nom d'utilisateur existe déjà sur Vinted")]
         return any(abs(len(candidate)-len(target))<=max(4,len(target)*.15)
                    and SequenceMatcher(None,candidate,target,autojunk=False).ratio()>=.86
@@ -94,12 +145,39 @@ class Page:
     @property
     def back_target(self):
         width,height=self.frame["width"],self.frame["height"]
-        targets=[e for e in self.elements if e.text.strip().casefold() in ("6","<","‹","←","back","retour")
+        targets=[e for e in self.elements if e.text.strip().casefold() in ("6","<","‹","←","-","back","retour")
                  and e.x<width*.15 and height*.05<e.y<height*.12]
         if len(targets)!=1:raise PageError("target_not_unique")
         return targets[0]
 
     @property
+    def taken_email_back_target(self):
+        return self._rejected_form_back_target(self.kind=="email_taken")
+
+    @property
+    def taken_username_back_target(self):
+        return self._rejected_form_back_target(self.username_taken)
+
+    def _rejected_form_back_target(self,rejected):
+        if not rejected:raise PageError("target_not_unique")
+        try:
+            return self.back_target
+        except PageError:
+            pass
+        width,height=self.frame["width"],self.frame["height"]
+        headings=[e for e in self.elements if normalized(e.text) in ("inscristoi","signup")
+                  and .05*height < e.y < .12*height
+                  and abs(e.x+e.width/2-width/2)<.08*width]
+        if len(headings)!=1:
+            raise PageError("target_not_unique")
+        heading=headings[0]
+        if any(e.x<.15*width and abs(e.y-heading.y)<heading.height for e in self.elements):
+            raise PageError("target_not_unique")
+        # OCR can omit the chevron. Use the verified form navigation row,
+        # anchored to its centered title and the observed left control inset.
+        return Element("Retour",.058*width,heading.y,.035*width,heading.height)
+
+    @cached_property
     def kind(self):
         labels=self.labels
         if self.account_blocked():
@@ -109,6 +187,12 @@ class Page:
                  self.starts("Désactiver ton VPN") or self.starts("Adresse IP"))):
             return "ip_blocked"
         if self.all("Plus tard","Enregistrer le mot de passe"): return "save_password"
+        email_taken_messages=(
+            "Cette adresse e-mail est déjà enregistrée sur Vinted",
+            "This email address is already registered on Vinted",
+        )
+        if any(self.notice(message) for message in email_taken_messages):
+            return "email_taken"
         if self.username_taken:return "validation_error"
         if any(any(word in normalized(text) for word in ("dejautilise", "existedeja", "incorrect", "alreadyinuse", "alreadytaken", "alreadyregistered", "invalidcode")) for text in labels): return "validation_error"
         if self.has("Voir mes annonces"):
@@ -120,24 +204,38 @@ class Page:
                    and not any(c.isspace() for c in e.text.strip())
                    and any(c.isalpha() for c in e.text)
                    and normalized(e.text) not in navigation]
-            return "profile" if names else "profile_uncertain"
+            known_name=bool(self.username) and any(''.join(e.text.split()).casefold()==self.username.casefold()
+                                                  for e in self.elements)
+            return "profile" if names or known_name else "profile_uncertain"
         if self.has("Accepter tout"): return "cookies"
-        if self.all("Ta communauté","t'attend !","Ajouter un article"): return "onboarding"
+        if self.has("Ajouter un article") and (self.all("Ta communauté","t'attend !") or
+                                              self.notice("Ta communauté t'attend !")): return "onboarding"
         if self.all("Profil","Rechercher un article ou un membre"): return "home"
-        if self.has("Numéro de téléphone") or self.has("Vérifie ton numéro de téléphone"): return "phone_required"
-        if self.has("Vérifier") and (self.has("Saisis le code de vérification ici") or
-                self.has("à cette adresse e-mail :") or self.starts("Saisis le code de vérification") or
-                any(len("".join(text.split()))==6 and "".join(text.split()).isascii() and "".join(text.split()).isdigit() for text in labels)):
+        phone_security=(self.notice("Ajoute un numéro de téléphone pour sécuriser ton compte")
+                        and self.notice("Ajouter mon numéro de téléphone"))
+        if phone_security or self.notice("Numéro de téléphone") or self.notice("Vérifie ton numéro de téléphone"): return "phone_required"
+        verification_heading=self.notice("Vérifie ton adresse e-mail")
+        verification_copy=(self.has("Saisis le code de vérification ici") or
+                           self.notice("à cette adresse e-mail :") or
+                           self.notice("Saisis le code de vérification",prefix=True))
+        if ((bool(self._target_values("Vérifier")) and (verification_heading or verification_copy or
+                any(len("".join(text.split()))==6 and "".join(text.split()).isascii() and "".join(text.split()).isdigit() for text in labels)))
+                or (verification_heading and verification_copy)):
             return "verification"
         if self.all("S'inscrire sur Vinted","J'ai déjà un compte"): return "welcome"
         if self.has("Continuer avec une adresse e-mail"): return "email_choice"
         username_present=self.has("Nom d'utilisateur")
+        email_placeholder=self.has("Adresse email")
+        password_present=self.has("Mot de passe")
         email_present=self.has("Adresse email") or any("@" in text for text in labels)
+        field_count=sum((username_present,email_placeholder,password_present))
+        signup_copy=(self.starts("En t'inscrivant") and
+                     (field_count>0 or self.starts("Je souhaite recevoir")))
+        if signup_copy or (self.has("Inscris-toi") and field_count>=2):return "form"
         if ((username_present and email_present and self.has("Mot de passe")) or
                 (self.has("Continuer") and ((self.has("Mot de passe") and (username_present or email_present))
                  or self.starts("En t'inscrivant") or email_present))):
             return "form"
-        if self.has("Numéro de téléphone") or self.has("Vérifie ton numéro de téléphone"): return "phone_required"
         if self.onboarding_close is not None: return "onboarding"
         return "unknown"
 
@@ -152,14 +250,38 @@ class Page:
         action=any(e.y>=height*.75 and len(e.text.strip())>5 for e in self.elements)
         return closes[0] if len(closes)==1 and body and action and not self.keyboard_visible else None
 
-    def target(self, text, *, lower_half=False):
+    def _target_values(self,text,*,lower_half=False):
         labels={normalized(label) for label in variants(text)}
-        exact=[e for e in self.elements if normalized(e.text) in labels and
+        elements=(*self.elements,*self.joined_labels)
+        if normalized(text) in {normalized(label) for label in variants("Vérifier")}:
+            def heading_fragment(element):
+                for heading in self.verification_heading_regions:
+                    width=max(0,min(element.x+element.width,heading.x+heading.width)-max(element.x,heading.x))
+                    height=max(0,min(element.y+element.height,heading.y+heading.height)-max(element.y,heading.y))
+                    if width*height>=.8*element.width*element.height:return True
+                return False
+            elements=tuple(element for element in elements if not heading_fragment(element))
+        exact=[e for e in elements if normalized(e.text) in labels and
                (not lower_half or e.y>self.frame["height"]*.5)]
-        values = exact or [e for e in self.elements if any(one_edit(normalized(e.text),label) for label in labels) and
+        values = exact or [e for e in elements if any(one_edit(normalized(e.text),label) for label in labels) and
                   (not lower_half or e.y > self.frame["height"] * .5)]
-        if len(values) != 1: raise PageError("target_not_unique")
-        return values[0]
+        return values
+
+    def target(self, text, *, lower_half=False):
+        values=self._target_values(text,lower_half=lower_half)
+        # Preserve ambiguity between original OCR targets. Only deduplicate a
+        # merged representation of the same region, never two raw matches.
+        regions=[element for element in self.elements if element in values]
+        if len(regions)>1:raise PageError("target_not_unique")
+        for element in self.joined_labels:
+            if element not in values:continue
+            def same_region(other):
+                width=max(0,min(element.x+element.width,other.x+other.width)-max(element.x,other.x))
+                height=max(0,min(element.y+element.height,other.y+other.height)-max(element.y,other.y))
+                return width*height>=.8*min(element.width*element.height,other.width*other.height)
+            if not any(same_region(other) for other in regions):regions.append(element)
+        if len(regions)!=1:raise PageError("target_not_unique")
+        return regions[0]
 
     def target_ready(self,text,*,lower_half=False):
         try: return self.unobscured(self.target(text,lower_half=lower_half))

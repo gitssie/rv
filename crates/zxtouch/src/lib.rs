@@ -1,6 +1,8 @@
 //! Authenticated ZXTouch HTTP/2 API. Mutations are sent once; polling only observes IDs.
 //! Payloads retain the native schema, including `fields` arrays for legacy device tasks.
 pub mod transport;
+mod boolean;
+pub use boolean::native_bool;
 use base64::Engine as _;
 use reqwest::{Method, Response, header::HeaderMap};
 use serde_json::{Value, json};
@@ -399,7 +401,7 @@ impl OperationService<'_> {
             p["code"] = json!(c);
         }
         let r = self.api.post(&format!("/api/apple/{action}"), &p).await?;
-        if r["operation_id"] != id || r["accepted"] != true {
+        if r["operation_id"] != id || native_bool(&r["accepted"]) != Some(true) {
             return Err(Error::Invalid("malformed challenge acknowledgement"));
         }
         Ok(r)
@@ -457,9 +459,9 @@ impl OperationService<'_> {
             return Err(Error::Invalid("upload chunk bounds invalid"));
         }
         let reply = self.api.post("/api/app-state/upload", params).await?;
-        if reply["ok"] != true
+        if native_bool(&reply["ok"]) != Some(true)
             || reply["received"].as_u64() != Some(received)
-            || reply["complete"].as_bool() != Some(received == total)
+            || native_bool(&reply["complete"]) != Some(received == total)
         {
             return Err(Error::Invalid(
                 "upload acknowledgement mismatch; outcome may be unknown",

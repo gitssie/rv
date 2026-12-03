@@ -8,6 +8,7 @@ from .network import (validate_change_url, wait_for_phone_ip, request_ip_change,
 from .verification import validate_code_url, wait_for_code
 from .retry import read_call, read_operation
 
+CODE_SUBMIT_RETRY_WAIT = 15.
 
 def ui_action(callback):
     @wraps(callback)
@@ -61,7 +62,7 @@ class RegistrationActions:
     @read_operation("preflight")
     def _preflight(self, event=None):
         self.inputs.validate()
-        validate_change_url(self.inputs.change_url)
+        if not self.rotation_disabled():validate_change_url(self.inputs.change_url)
         validate_code_url(self.inputs.code_url)
         caps = self.device.control.authorize()
         if caps.get("device_tap_hold") != 1: raise RegistrationActionError("device_tap_hold_missing")
@@ -145,7 +146,7 @@ class RegistrationActions:
             for key in ("submit_registration","submit_code"):
                 self.data["intents"].pop(key,None)
             for key in ("code","code_not_before","verification_deadline","registration_submit_ack",
-                        "code_submit_ack","terms_checked","marketing_disabled"):
+                        "code_submit_ack","code_submit_not_before","code_submit_observations","code_submit_retries","terms_checked","marketing_disabled"):
                 self.data.pop(key,None)
             for name,label in (("username","Nom d'utilisateur"),("email","Adresse email"),("password","Mot de passe")):
                 if self.page.has(label):
@@ -162,13 +163,14 @@ class RegistrationActions:
             if key.startswith("fill_") or key in ("submit_registration","submit_code"):
                 self.data["intents"].pop(key)
         for key in ("code","code_not_before","verification_deadline","registration_submit_ack",
-                    "code_submit_ack","terms_checked","marketing_disabled","focused_field"):
+                    "code_submit_ack","code_submit_not_before","code_submit_observations","code_submit_retries","terms_checked","marketing_disabled","focused_field"):
             self.data.pop(key,None)
         for key in ("ack","blurred","blur_attempts","empty_field_reads","input_retries"):
             self.data[key]={}
         self._continue_after_ip()
 
     def _request_ip(self, event=None):
+        if self.rotation_disabled():raise RegistrationActionError("ip_rotation_disabled")
         self.data["ip_not_before"] = time.time() + 125  # Retry budget plus settling if its ACK is lost.
         self.data["ip_deadline"] = time.time() + 300
         self._intent("ip_change")
@@ -210,14 +212,25 @@ class RegistrationActions:
             raise RegistrationActionError("username_retry_page_changed")
         self._prepare_username_retry()
         if page.kind!="welcome":
-            if self.data["intents"].get("username_back"):
-                raise RegistrationActionError("username_back_outcome_unknown",outcome_unknown=True)
-            target=page.back_target
-            self._intent("username_back")
-            self.ui.tap_element(target,page.frame)
+            self._tap_registration_back(page,"username_back",target=page.taken_username_back_target)
             self.data["username_back_ack"]=True
             self._save()
         self.send("username_back_done")
+
+    @ui_action
+    def _back_for_taken_email(self,event=None):
+        page=self._observe()
+        if self.registration_entry_visible(page):return
+        if not self.page_email_taken(page):
+            raise RegistrationActionError("email_back_page_changed")
+        self._tap_registration_back(page,"email_back",target=page.taken_email_back_target)
+
+    def _tap_registration_back(self,page,action,*,target=None):
+        if self.data["intents"].get(action):
+            raise RegistrationActionError(action+"_outcome_unknown",outcome_unknown=True)
+        if target is None:target=page.back_target
+        self._intent(action)
+        self.ui.tap_element(target,page.frame)
 
     @ui_action
     def _tap(self, text, *, lower_half=False):
@@ -409,19 +422,47 @@ class RegistrationActions:
             self._observe();self.send("refocus")
 
     @ui_action
-    def _submit_code(self, event=None):
-        if self.data["intents"].get("submit_code"): return
-        if self._restoring:self._observe()
+    def _submit_code(self, event=None, *, retry=False):
+        if self.data["intents"].get("submit_code") and not retry: return
+        # A prior OCR guard is not a current tap target. Re-observe immediately
+        # before dispatch, including retries after an acknowledged missed tap.
+        self._observe()
+        if self.page_post(self.page): return
         if self.page_rejected(self.page): raise RegistrationActionError(self.page.kind)
-        if (not self.data["ack"].get("code") or not self.data.get("blurred",{}).get("code")
-                or self.page.has("Saisis le code de vérification ici")):
+        if self.page.kind!="verification" or not self.code_visible(self.page):
+            if retry:
+                self.data["code_submit_observations"]=0
+                return
             raise RegistrationActionError("verification_code_not_confirmed")
         target = self.page.target("Vérifier")
         if not self.page.unobscured(target): raise RegistrationActionError("verify_button_obscured")
+        if retry:
+            count=self.data.get("code_submit_retries",0)
+            if count>=2:return
+            self.data["code_submit_retries"]=count+1
+            self.data["intents"].pop("submit_code",None)
+        self.data["code_submit_ack"] = False
         self._intent("submit_code")
         self.ui.tap_element(target,self.page.frame)
+        # This confirms only the input request, not server verification success.
         self.data["code_submit_ack"] = True
+        self.data["code_submit_not_before"] = time.time()+CODE_SUBMIT_RETRY_WAIT
+        self.data["code_submit_observations"] = 0
         self._save()
+
+    def retry_code_submit_ready(self,page):
+        valid=(self.data.get("code_submit_ack") and page.kind=="verification"
+               and self.code_visible(page))
+        if not valid:
+            self.data["code_submit_observations"]=0
+            return False
+        if self.data.get("code_submit_retries",0)>=2:return False
+        self.data.setdefault("code_submit_not_before",time.time()+CODE_SUBMIT_RETRY_WAIT)
+        self.data["code_submit_observations"]=self.data.get("code_submit_observations",0)+1
+        return self.data["code_submit_observations"]>=2 and time.time()>=self.data["code_submit_not_before"]
+
+    def _retry_code_submit(self,event=None):
+        self._submit_code(retry=True)
 
     def _dismiss_save(self, event=None):
         count = self.data.get("save_popup_attempts",0)

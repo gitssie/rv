@@ -13,6 +13,7 @@ from zxtouch.interaction import Interaction
 from zxtouch import AppStateCheckError
 from . import BUNDLE_ID
 from .checkpoint import Checkpoint, CheckpointError
+from .pages import PageError
 from .ip_history import IPHistory
 from .registration_actions import RegistrationActions, RegistrationActionError
 
@@ -41,6 +42,7 @@ class RegistrationInputs:
     phone: str | None = field(default=None, repr=False)
     previous_ip: str | None = field(default=None, repr=False)
     prepared_environment: bool = False
+    skip_ip_rotation: bool = False
 
     def __post_init__(self):
         object.__setattr__(self,"username",prepare_username(self.username))
@@ -168,6 +170,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         register_username_focus=State(enter=["_entered","_focus_username"],invoke=[InputFocusDelay,StageTimeout])
         register_username=_state(action="_fill_username")
         register_username_back=_state(action="_back_for_username_retry")
+        register_email_back=_state(action="_back_for_taken_email")
         register_email_focus=State(enter=["_entered","_focus_email"],invoke=[InputFocusDelay,StageTimeout])
         register_email=_state(action="_fill_email")
         register_password_focus=State(enter=["_entered","_focus_password"],invoke=[InputFocusDelay,StageTimeout])
@@ -212,12 +215,17 @@ class RegistrationFlow(RegistrationActions,StateChart):
     discarded=State(final=True,enter="_discard_finished")
 
     begin=idle.to(preparation)
-    done_invoke_prepare_check=(preparation.prepare_check.to(register,cond="environment_prepared",before="_keep_prepared")
+    done_invoke_prepare_check=(preparation.prepare_check.to(preparation.prepare_ipbaseline,cond="manual_ip_start",before="_keep_prepared")
+        | preparation.prepare_check.to(register,cond="environment_prepared",before="_keep_prepared")
+        | preparation.prepare_check.to(register,cond=["environment_after_discard","rotation_disabled"],before="_keep_prepared")
         | preparation.prepare_check.to(preparation.prepare_ipbaseline,cond="environment_after_discard",before="_keep_prepared")
         | preparation.prepare_check.to(preparation.prepare_resetsubmit,cond="environment_needs_reset",before="_keep_preflight"))
     reset_dispatched=preparation.prepare_resetsubmit.to(preparation.prepare_resetwait)
     done_invoke_prepare_resetwait=preparation.prepare_resetwait.to(preparation.prepare_resetsettle,before="_keep_reset")
-    done_invoke_prepare_resetsettle=preparation.prepare_resetsettle.to(preparation.prepare_ipbaseline,cond="reset_settled")
+    done_invoke_prepare_resetsettle=(
+        preparation.prepare_resetsettle.to(register,cond=["reset_settled","rotation_disabled"])
+        | preparation.prepare_resetsettle.to(preparation.prepare_ipbaseline,cond="reset_settled")
+    )
     done_invoke_prepare_resetretry=preparation.prepare_resetretry.to(preparation.prepare_resetsubmit,before="_prepare_reset_retry")
     app_stopped=preparation.prepare_ipstop.to(preparation.prepare_ipbaseline)
     done_invoke_register_restart=register.register_restart.to(register.register_launch)
@@ -239,6 +247,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
     done_invoke_discard_check=discard.discard_check.to(discard.discard_submit)
     discard_dispatched=discard.discard_submit.to(discard.discard_wait)
     done_invoke_discard_wait=discard.discard_wait.to(discard.discard_route,before="_keep_discard")
+    discard.discard_route.to(register,cond=["reuse_discarded_email","rotation_disabled"],before="_prepare_email_retry")
     discard.discard_route.to(preparation.prepare_ipbaseline,cond="reuse_discarded_email",before="_prepare_email_retry")
     discard.discard_route.to(discarded,unless="reuse_discarded_email")
 
@@ -252,6 +261,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | post.to(discard,cond="page_requires_discard",before=["_capture_page","_begin_discard_policy"])
         | register.to(verify,cond="late_form_verification",before="_capture_page")
         | register.register_launch.to(register.register_welcome,cond="page_welcome",before=["_capture_page","_restart_form_after_ip"])
+        | register.register_launch.to(register.register_form,cond="page_email_choice",before="_capture_page")
         | register.register_launch.to(verify.verify_submitted,cond="recovered_code_submitted",before=["_capture_page","_continue_after_ip"])
         | register.register_launch.to(verify.verify_filled,cond="recovered_code_filled",before=["_capture_page","_continue_after_ip"])
         | register.register_launch.to(verify,cond="recovered_verification",before=["_capture_page","_continue_after_ip"])
@@ -271,6 +281,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | register.register_marketing.to(register.register_submitted,cond="form_confirmed",before="_capture_page")
         | register.register_submitted.to(verify,cond="page_verification",before="_capture_page")
         | register.register_submitted.to(post,cond="page_post",before="_capture_page")
+        | register.register_submitted.to(register.register_email_back,cond="page_email_taken",before="_capture_page")
+        | register.register_email_back.to(blocked,cond="registration_entry_visible",before="_email_taken_after_back")
         | register.register_submitted.to(blocked,cond="_expired",before="_timeout_failure")
         | register.register_submitted.to(None,cond="retry_submit_ready",before="_capture_page",on="_retry_submit")
         | verify.verify_ready.to(blocked,cond="_expired",before="_timeout_failure")
@@ -280,6 +292,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | verify.verify_filled.to(verify.verify_focus,cond="code_still_empty",before=["_capture_page","_prepare_empty_code"])
         | verify.verify_filled.to(None,cond="code_menu_visible",before="_capture_page",on="_dismiss_code_menu")
         | verify.verify_filled.to(verify.verify_submitted,cond="code_visible",before="_capture_page")
+        | verify.verify_submitted.to(None,cond="retry_code_submit_ready",before="_capture_page",on="_retry_code_submit")
         | post.post_cookies.to(post.post_inspect,cond="left_cookies",before="_capture_page")
         | post.post_onboarding.to(post.post_inspect,cond="left_onboarding",before="_capture_page")
         | post.post_home.to(post.post_inspect,cond="left_home",before="_capture_page")
@@ -314,7 +327,10 @@ class RegistrationFlow(RegistrationActions,StateChart):
                  | verify.verify_filled.to(verify.verify_focus))
 
     # Library error events handle both entry actions and background task exceptions.
-    error_execution=(idle.to(blocked,before="_record_error")
+    error_execution=(register.to(discard,cond="phone_required_error",before="_begin_discard_policy")
+        | verify.to(discard,cond="phone_required_error",before="_begin_discard_policy")
+        | post.to(discard,cond="phone_required_error",before="_begin_discard_policy")
+        | idle.to(blocked,before="_record_error")
         | preparation.to(blocked,before="_record_error") | register.to(blocked,before="_record_error")
         | verify.to(blocked,before="_record_error") | post.to(blocked,before="_record_error")
         | backup.to(blocked,before="_record_error")
@@ -351,6 +367,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | blocked.to(register.register_launch,cond="resume_launch",before="_resume_guard")
         | blocked.to(register.register_restart,cond=_resuming("register_restart"),before="_resume_guard")
         | blocked.to(register.register_username_back,cond="resume_username_retry",before="_resume_guard")
+        | blocked.to(register.register_email_back,cond="resume_email_back",before="_resume_guard")
         | blocked.to(register.register_welcome,cond=_resuming("register_welcome"),before="_resume_guard")
         | blocked.to(register.register_choice,cond=_resuming("register_choice"),before="_resume_guard")
         | blocked.to(register.register_form,cond=_resuming("register_form"),before="_resume_guard")
@@ -379,7 +396,11 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | blocked.to(None,on="_cannot_resume")
     )
 
-    def __init__(self,device,inputs,checkpoint,*,on_progress=None,ui=None,saved=None,poll_interval=.5,auto_resume=False,history=None,stop_event=None,after_discard=None):
+    def __init__(self,device,inputs,checkpoint,*,on_progress=None,ui=None,saved=None,poll_interval=.5,auto_resume=False,history=None,stop_event=None,after_discard=None,start_at=None):
+        if start_at not in (None,"prepare_ipbaseline") or (saved and start_at is not None):
+            raise ValueError("Unsupported manual start node")
+        if start_at and inputs.skip_ip_rotation:
+            raise ValueError("Manual IP start requires rotation")
         self.device,self.inputs,self.checkpoint=device,inputs,checkpoint
         self.on_progress=on_progress
         self.ui=ui if ui is not None else Interaction(device,BUNDLE_ID)
@@ -393,6 +414,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         self._restoring=False
         self._ui_revision=0
         self.data=saved["data"] if saved else {"intents":{},"ack":{},"deadline":0}
+        if start_at is not None:self.data["start_at"]=start_at
         if after_discard is not None:
             if saved or not isinstance(after_discard,dict) or after_discard.get("verified") is not True or after_discard.get("backup_created") is not False or not isinstance(after_discard.get("current_idfv"),str) or not after_discard["current_idfv"]:
                 raise CheckpointError("Invalid prior discard receipt")
@@ -410,7 +432,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
                 configuration=([parent,initial] if parent in ("preparation","register","verify","post","backup","discard") else [initial])
             if not isinstance(configuration,list) or any(value not in valid for value in configuration) or configuration[-1]!=initial:
                 raise CheckpointError("Invalid saved state configuration")
-            if initial=="done" and (self.data.get("completed") is not True or self.data.get("backup",{}).get("verified") is not True):
+            if initial=="done" and (self.data.get("completed") is not True or (self.data.get("backup",{}).get("operation_completed") is not True or self.data.get("backup",{}).get("readback_verified") is not True)):
                 raise CheckpointError("Completed checkpoint lacks verified backup")
         model=SimpleNamespace(state=OrderedSet(configuration)) if saved else None
         super().__init__(model=model)
@@ -503,6 +525,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
         self.history.claim(data["initial_ip"])
         if self.inputs.previous_ip is not None:self.history.claim(self.inputs.previous_ip)
         self.data.update(data);self._save()
+    def manual_ip_start(self):return self.data.get("start_at")=="prepare_ipbaseline"
+    def rotation_disabled(self):return self.inputs.skip_ip_rotation is True
     def environment_prepared(self):return self.inputs.prepared_environment is True
     def environment_after_discard(self):return not self.environment_prepared() and bool(self.data.get("clean_environment_idfv"))
     def environment_needs_reset(self):return not self.environment_prepared() and not self.environment_after_discard()
@@ -546,7 +570,11 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def failed_round_welcome(self,page):
         return (page.kind=="welcome" and self.data.get("ip_recoveries",0)>0
                 and bool(self.data.get("registration_submit_ack")))
-    def page_requires_discard(self,page): return page.kind in ("ip_blocked","account_blocked")
+    def page_requires_discard(self,page): return page.kind in ("ip_blocked","account_blocked","phone_required")
+    def phone_required_error(self,error):
+        return (isinstance(error,(RegistrationActionError,PageError))
+                and self._fatal is None and not (self.stop_event is not None and self.stop_event.is_set())
+                and self.page is not None and self.page.kind=="phone_required")
     def can_retry_username(self,page):
         return page.username_taken and not self.data["intents"].get("submit_registration")
     def resume_username_retry(self):
@@ -591,6 +619,11 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def recovered_form(self,page): return bool(self.data.get("ip_recovery")) and self.page_form(page)
     def recovered_empty_form(self,page): return self.recovered_form(page) and page.has("Nom d'utilisateur")
     def page_email_choice(self,page): return page.kind=="email_choice"
+    def page_email_taken(self,page): return page.kind=="email_taken"
+    def registration_entry_visible(self,page): return page.kind in ("welcome","email_choice")
+    def resume_email_back(self):
+        return (self.data.get("resume_state")=="register_email_back"
+                and self.data.get("failure",{}).get("code")!="email_taken")
     def page_form(self,page): return page.kind=="form"
     def page_verification(self,page):
         return page.kind=="verification"
@@ -602,7 +635,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
                 and self.data.get("terms_checked") and self.data.get("marketing_disabled"))
     def page_post(self,page): return page.kind in ("cookies","onboarding","home","profile")
     def page_rejected(self,page):
-        return page.kind in ("foreign_profile","phone_required","validation_error")
+        if self.state=="register_email_back" and self.page_email_taken(page):return False
+        return page.kind in ("foreign_profile","phone_required","validation_error","email_taken")
     def _field_still_empty(self,page,name,label):
         return (page.kind in (("verification","verification_uncertain") if name=="code" else ("form",)) and not self.edit_menu_visible(page)
                 and bool(self.data["ack"].get(name)) and page.has(label)
@@ -679,6 +713,9 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def _record_blocked_error(self,error): self._record_error(error); self._stopped()
     def _page_failure(self,page):
         self._record_error(RegistrationActionError(page.kind))
+    def _email_taken_after_back(self,page):
+        self._capture_page(page)
+        self._record_error(RegistrationActionError("email_taken"))
     def _code_delay_elapsed(self): return time.time()>=self.data["code_not_before"]
     def _expired(self): return time.time()>=self.data["deadline"]
     def launch_restart_due(self):return self._expired() and self.data.get("launch_restarts",0)<3
@@ -771,11 +808,13 @@ class RegistrationFlow(RegistrationActions,StateChart):
         self.data["discard_result"]=data;self._save()
     def _discard_finished(self):
         self.data["discard_email"]=True
-        self.data["failure"]={"code":"failed_registration_discarded","phase":"discarded"}
+        code="phone_required" if self.data.get("discard_reason")=="phone_required" else "failed_registration_discarded"
+        self.data["failure"]={"code":code,"phase":"discarded"}
         self._save();self._terminal.set()
 
     def _begin_discard_policy(self):
-        self.data["discard_email"]=bool((self.page is not None and self.page.kind=="account_blocked") or self.data["intents"].get("fill_code") or
+        if self.page is not None:self.data["discard_reason"]=self.page.kind
+        self.data["discard_email"]=bool((self.page is not None and self.page.kind in ("account_blocked","phone_required")) or self.data["intents"].get("fill_code") or
             self.data.get("ack",{}).get("code") or self.data.get("code_submit_ack"))
         self.data["discard_policy"]="discard_email" if self.data["discard_email"] else "reuse_email"
         self._save()
@@ -793,7 +832,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         for key in ("ack","blurred","blur_attempts","input_retries","empty_field_reads"):
             self.data[key]={}
         for key in ("code","code_not_before","verification_deadline","registration_submit_ack",
-                    "code_submit_ack","terms_checked","marketing_disabled","focused_field",
+                    "code_submit_ack","code_submit_not_before","code_submit_observations","code_submit_retries","terms_checked","marketing_disabled","focused_field",
                     "submit_retries","submit_not_before","submit_form_observations",
                     "ip_request_ack","ip_result","ip_candidate","ip_is_new","ip_recovery",
                     "welcome_attempts","welcome_next_attempt","save_popup_pending","save_popup_attempts",
@@ -858,12 +897,14 @@ class RegistrationFlow(RegistrationActions,StateChart):
         return result
 
 
-def run_registration(device,inputs,*,checkpoint_path=None,on_progress=None,checkpoint_store=None,history=None,stop_event=None,after_discard=None):
+def run_registration(device,inputs,*,checkpoint_path=None,on_progress=None,checkpoint_store=None,history=None,stop_event=None,after_discard=None,start_at=None):
+    if start_at not in (None,"prepare_ipbaseline"):raise ValueError("Unsupported manual start node")
+    if start_at and inputs.skip_ip_rotation:raise ValueError("Manual IP start requires rotation")
     if not isinstance(inputs,RegistrationInputs): raise TypeError("Expected RegistrationInputs")
     inputs.validate()
     checkpoint=checkpoint_store if checkpoint_store is not None else Checkpoint.create(checkpoint_path)
     with checkpoint.locked():
-        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,auto_resume=True,history=history,stop_event=stop_event,after_discard=after_discard).run()
+        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,auto_resume=True,history=history,stop_event=stop_event,after_discard=after_discard,start_at=start_at).run()
 
 
 def resume_registration(device,checkpoint_path,*,on_progress=None,checkpoint_store=None,history=None,stop_event=None):
