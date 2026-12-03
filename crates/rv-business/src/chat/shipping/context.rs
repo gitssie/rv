@@ -54,11 +54,12 @@ impl Session {
             crate::network::acquire_route(&paths, &id, &runner.client, true).await?;
         admit(&store, &id)?;
         route.validate_binding(&paths, &id)?;
-        let auth = crate::auth_gate::ready(&paths, &id).await?;
+        let (auth, admitted_source) = runner.admit_operation(&paths, &id, true).await?;
         let runner = crate::OfflineRunner {
             client: route.client.clone(),
             credentials: Some((paths.clone(), id.clone())),
             interactive: true,
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
         };
         // Refresh the gateway entity before resolving a shipment. An escrow order
         // ID is not a shipment ID and must never be substituted for it.

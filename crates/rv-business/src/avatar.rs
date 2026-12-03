@@ -159,15 +159,32 @@ impl OfflineRunner {
     async fn avatar_execute(&self,paths:&StorePaths,id:&AppId,task:Option<&AppTask>,bytes:Vec<u8>)->Result<(),String> {
         self.avatar_execute_with(paths,id,task,bytes,&AVATAR_API).await
     }
-    async fn avatar_execute_with(&self,paths:&StorePaths,id:&AppId,task:Option<&AppTask>,bytes:Vec<u8>,api:&AvatarApi<'_>)->Result<(),String> {
-        let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
-        let app=store.load(id).map_err(|e|e.to_string())?;
-        if app.archived{return Err("账号已归档".into())}
-        if app.bundle_id!="lt.manodrabuziai.fr"{return Err("此 App 不支持设置头像".into())}
-        let expected=crate::shop::ShopProfile::from_app(&app).map(|p|p.user_id)
-            .or_else(||serde_json::from_str::<Value>(&app.metadata).ok()?["user_id"].as_u64()).ok_or("请先刷新店铺资料")?;
-        let (route, _lease) = network::acquire_route(paths, id, &self.client, api.requires_proxy).await?;
-        if store.load(id).map_err(|e|e.to_string())?.archived{return Err("账号已归档".into())}
+    async fn avatar_execute_with(
+        &self,
+        paths: &StorePaths,
+        id: &AppId,
+        task: Option<&AppTask>,
+        bytes: Vec<u8>,
+        api: &AvatarApi<'_>,
+    ) -> Result<(), String> {
+        let (_, admitted_source) = self.admit_operation(paths, id, task.is_none()).await?;
+        let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
+        let app = store.load(id).map_err(|e| e.to_string())?;
+        if app.archived {
+            return Err("账号已归档".into());
+        }
+        if app.bundle_id != "lt.manodrabuziai.fr" {
+            return Err("此 App 不支持设置头像".into());
+        }
+        let expected = crate::shop::ShopProfile::from_app(&app)
+            .map(|p| p.user_id)
+            .or_else(|| serde_json::from_str::<Value>(&app.metadata).ok()?["user_id"].as_u64())
+            .ok_or("请先刷新店铺资料")?;
+        let (route, _lease) =
+            network::acquire_route(paths, id, &self.client, api.requires_proxy).await?;
+        if store.load(id).map_err(|e| e.to_string())?.archived {
+            return Err("账号已归档".into());
+        }
         let auth = store
             .request_auth(id)
             .map_err(|e| e.to_string())?
@@ -177,9 +194,14 @@ impl OfflineRunner {
         }else{
 None
         };
-        let runner=Self{client:route.client.clone(),credentials:Some((paths.clone(),id.clone())),interactive:task.is_none()};
-        let budget=Duration::from_secs(task.map_or(75,|task|task.timeout_seconds.into()));
-        let deadline=std::time::Instant::now()+budget;
+        let runner = Self {
+            client: route.client.clone(),
+            credentials: Some((paths.clone(), id.clone())),
+            interactive: task.is_none(),
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
+        };
+        let budget = Duration::from_secs(task.map_or(75, |task| task.timeout_seconds.into()));
+        let deadline = std::time::Instant::now() + budget;
         let mut submitted = false;
         let mut assigned = false;
         let request = |method, url: &str| {

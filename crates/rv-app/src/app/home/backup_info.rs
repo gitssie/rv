@@ -7,6 +7,7 @@ use gpui_component::{
     group_box::GroupBox,
     h_flex, v_flex,
 };
+use rv_gpui_chat::selectable_text::selectable_text;
 
 impl AddressBookApp {
     fn backup_device_name(&self, link: &BackupLink) -> String {
@@ -48,6 +49,12 @@ impl AddressBookApp {
                     .unwrap_or(raw_date);
                 // Only catalog display fields are presented, never state/auth payloads.
                 (
+                    format!(
+                        "backup-info-{}-{}-{}",
+                        id.as_str(),
+                        link.device_id,
+                        link.backup_id
+                    ),
                     self.backup_device_name(link),
                     vec![
                         ("备份标题", link.title.clone()),
@@ -61,8 +68,9 @@ impl AddressBookApp {
             .collect();
         v_flex()
             .gap_3()
-            .children(sources.iter().map(|(device, fields)| {
+            .children(sources.iter().map(|(source_id, device, fields)| {
                 GroupBox::new()
+                    .id(SharedString::from(source_id.clone()))
                     .title(
                         h_flex()
                             .gap_2()
@@ -70,11 +78,19 @@ impl AddressBookApp {
                             .child(Icon::new(crate::assets::FunctionIcon::Archive))
                             .child(device.clone()),
                     )
-                    .child(DescriptionList::horizontal().columns(1).children(
-                        fields.iter().map(|(label, value)| {
-                            DescriptionItem::new(*label).value(value.clone())
-                        }),
-                    ))
+                    .child(
+                        DescriptionList::horizontal()
+                            .columns(1)
+                            .children(fields.iter().map(|(label, value)| {
+                                DescriptionItem::new(*label).value(
+                                    selectable_text(
+                                        SharedString::from(format!("{source_id}-{label}")),
+                                        value,
+                                    )
+                                    .into_any_element(),
+                                )
+                            })),
+                    )
             }))
             .into_any_element()
     }

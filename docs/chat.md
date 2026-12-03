@@ -149,7 +149,7 @@ Vinted `legacy_action` 使用原生 GroupBox 显示服务器标题及纯文本�
 
 请求前检查已存expires_at，缺失时检查JWT exp；未知到期时间不猜测。RV来源已过期/失效的凭据按店铺合并异步更新：已启用的会话保持复用原队列，否则按需直接复用原刷新管线，不创建或启用Tasks。刷新操作独立单飞，普通业务继续串行，允许刷新解除运行中分页任务的凭据等待。更新后重建Authorization及Token绑定的X-Session-Id，再发送尚未提交的业务请求。
 
-凭据更新通过WorkspaceChanged异步通知唤醒；跨进程SQLite更新有只读检查兜底。等待共用45秒预算，更新失败按当前Token对合并：明确连接未建立可短暂冷却后重试；按需刷新结果未知时，同一Token对不再自动重复刷新，须凭据变更后再继续。Phone等非RV来源的过期/失效Token直接返回来源错误，不刷新，也不触发PhoneTokenRequested。无法从本地判断到期的Token仍保留真实401回执判定及共享拒绝状态。
+凭据更新通过WorkspaceChanged异步通知唤醒；跨进程SQLite更新有只读检查兜底。等待共用45秒预算，更新失败按当前Token对合并：明确连接未建立可短暂冷却后重试；按需刷新结果未知时，同一Token对不再自动重复刷新，须凭据变更后再继续。手动操作统一通过 `auth_gate::admit`：Phone 来源先由现有 HTTP/2 控制连接读取目标 active 环境的 access token，并等待身份校验及 SQLite 保存完成；即使旧缓存未到期也要读取。读取失败、来源变化或超时不回退旧缓存，成功后业务请求使用更新后的 Authorization 和 Token 绑定 Session。后台任务仍按原策略处理过期/失效凭据，不新增逐请求手机读取。无法从本地判断到期的Token仍保留真实401回执判定及共享拒绝状态。
 
 
 上述 Vinted 地址提交和面单申请的写入链路以原App26.40.0静态分析及公开实现对照接入，使用本地规则/请求夹具测试；初始接入未对真实订单写入。后续用户要求直接接口测试，yhzdp 实测地址及电话提交成功，面单申请返回HTTP400：要求先激活Vinted钱包，尚未生成PDF；不能把这次接口拒绝记成下载成功。参考：[Velo shipping.ts](https://github.com/Aidan-Kay/Velo/blob/0d07628345b5d7b7975a576c0d7504932b8ddf14/src/main/vinted/shipping.ts)、[FillSell gateway/label flow](https://github.com/Nelsonchatnoir/fill-sell/blob/main/chrome-extension/messagerie.js)。

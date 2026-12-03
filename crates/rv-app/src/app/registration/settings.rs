@@ -7,6 +7,7 @@ use gpui_component::{
     form::{Field, Form},
     group_box::{GroupBox, GroupBoxVariants},
     h_flex,
+    progress::Progress,
     spinner::Spinner,
     v_flex,
 };
@@ -23,7 +24,7 @@ impl AddressBookApp {
             .child(
                 GroupBox::new()
                     .outline()
-                    .child(crate::typography::label("Python 注册环境", cx))
+                    .child(crate::typography::label("注册环境", cx))
                     .child(
                         Form::horizontal()
                             .child(
@@ -61,6 +62,10 @@ impl AddressBookApp {
                                 ),
                             ),
                     )
+                    .child(crate::typography::caption(
+                        "点击后下载并准备所需环境，全程显示进度；无需手动安装 uv 或 Python。",
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .gap_2()
@@ -77,6 +82,8 @@ impl AddressBookApp {
                                     .primary()
                                     .label(if state.environment_busy {
                                         "正在准备…"
+                                    } else if !state.uv_available {
+                                        "安装并初始化环境"
                                     } else {
                                         "准备并校验环境"
                                     })
@@ -105,6 +112,9 @@ impl AddressBookApp {
                                     cx,
                                 )),
                         )
+                        .child(Progress::new("registration-environment-progress").value(
+                            100.0 * progress.completed as f32 / progress.total.max(1) as f32,
+                        ))
                         .when_some(progress.detail, |el, detail| {
                             el.child(crate::typography::caption(detail, cx))
                         })
@@ -198,7 +208,9 @@ impl AddressBookApp {
     }
     fn prepare_registration_environment(&mut self, cx: &mut Context<Self>) {
         self.run_environment_operation(
-            rv_registration::environment::Action::Prepare { install_uv: false },
+            rv_registration::environment::Action::Prepare {
+                install_uv: !self.registration.uv_available,
+            },
             cx,
         );
     }
@@ -253,6 +265,11 @@ impl AddressBookApp {
                         }
                         for event in events {
                             match event {
+                                rv_registration::environment::Event::UvValidated(version) => {
+                                    this.registration.uv_available = true;
+                                    this.registration.uv_version =
+                                        Some(format!("已检测到 {version}"));
+                                }
                                 rv_registration::environment::Event::Configuration(env) => {
                                     if this.registration.environment.runtime_id != env.runtime_id {
                                         this.registration.graph = None;
@@ -268,6 +285,7 @@ impl AddressBookApp {
                                     this.registration.environment_busy = false;
                                     match result {
                                         Ok(ready) => {
+                                            this.registration.uv_available = true;
                                             this.registration.environment_revision =
                                                 ready.environment.runtime_id.clone();
                                             this.registration.environment = ready.environment;
@@ -279,7 +297,7 @@ impl AddressBookApp {
                                                     Some("运行环境准备完成".into());
                                             } else {
                                                 this.registration.environment_message = Some(
-                                                    "uv 已校验并保存，可以准备 Python 环境".into(),
+                                                    "uv 已校验并保存，可以准备注册环境".into(),
                                                 );
                                             }
                                         }

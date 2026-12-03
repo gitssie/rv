@@ -96,7 +96,9 @@ jobs:
           - Intel/AMD 电脑下载 x86_64-setup.exe；Windows ARM 电脑下载 aarch64-setup.exe。
           - windows ZIP 为便携版；rv-registration ZIP 是独立 Python 注册依赖资源，安装包已内置同一版本。SHA256SUMS 文件提供校验值。
           - 安装目录可选，数据默认保存在 rv.exe 同目录的 data 文件夹，升级和卸载保留 data。RV_DATA_DIR 显式覆盖仍有效。
-          - 两种架构均通过 132 项存储测试、release 编译、安装打包、自定义目录安装、重装及卸载后数据保留验证。
+          - 手机来源的手动店铺操作仅读取来源手机当前 active 环境的 Token，核对身份后同步；移除遍历备份取 Token，保持非 RV 来源不刷新 Token。
+          - 注册环境支持用户点击后安装缺失的 uv、Python 和依赖，展示阶段进度及取消；统一注册环境名称，备份详情支持选中复制。
+          - 两种架构均通过存储与注册模块测试、release 编译、安装打包、自定义目录安装、重装及卸载后数据保留验证。
           - 安装包未进行代码签名；真实桌面 GPU、VNC 与手机交互仍需 Windows 电脑验证。
 
           构建记录：

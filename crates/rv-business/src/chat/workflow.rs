@@ -89,9 +89,11 @@ impl crate::OfflineRunner {
             else {if !plugin.capabilities().text{return Err("此会话不支持发送文字".into())}plugin.reply(&pending.conversation,&pending.body)?;}
         }
         let (route, lease) = crate::network::acquire_route(paths,id,&self.client,plugin.requires_proxy()).await?;
+        let (_, admitted_source) = self.admit_operation(paths, id, task.is_none()).await?;
         let auth=store.request_auth(id).map_err(|e|e.to_string())?.ok_or("账号凭据缺失")?;
         let app=store.load(id).map_err(|e|e.to_string())?;
-        if app.archived{return Err("账号已归档".into())}
+        if app.archived{return Err("账号已归档".into());
+        }
         if task.is_none(){queue::writable(&mut store,id).map_err(|e|e.to_string())?;}
         let admit=|db:&rusqlite::Connection| {
 
@@ -99,7 +101,8 @@ impl crate::OfflineRunner {
    if let Some(pending)=&work.0 {
     let unchanged:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_outbox q JOIN chat_conversations c ON c.id=q.conversation_id WHERE q.id=?1 AND c.app_id=?2 AND c.remote_id=?3 AND c.allow_reply=1 AND COALESCE(q.prepared_body,q.body)=?4 AND q.available_at<=?5)",params![pending.id,id.as_str(),pending.conversation,pending.body,now()],|r|r.get(0))?;
     if !unchanged { return Err(StoreError::Conflict); }
-    let image:Option<Vec<u8>>=db.query_row("SELECT jpeg FROM chat_outbox_images WHERE outbox_id=?1",[&pending.id],|r|r.get(0)).optional()?;
+    let image:Option<Vec<u8>>=db.query_row("SELECT jpeg FROM chat_outbox_images WHERE outbox_id=?1",[&pending.id],|r|r.get(0),
+                    ).optional()?;
     if image!=pending.image {return Err(StoreError::Conflict);}
     if db.execute("UPDATE chat_outbox SET status='sending',prepared_body=COALESCE(prepared_body,body),started_at=?2,updated_at=?2,task_id=?3,error=NULL WHERE id=?1 AND status='pending'",params![pending.id,now(),task.map(|t|t.id.as_str())])?!=1{return Err(StoreError::Conflict);}
    }
@@ -110,6 +113,7 @@ impl crate::OfflineRunner {
             client: route.client.clone(),
             credentials: Some((paths.clone(),id.clone())),
             interactive: task.is_none(),
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
         };
         let budget = Duration::from_secs(task.map_or(75,|t|u64::from(t.timeout_seconds)));
         let deadline = Instant::now() + budget;
@@ -725,8 +729,7 @@ mod tests {
                 &ids[0],
                 &task,
                 Workflow::Sync,
-                &mock,
-            )
+                &mock)
             .await
             .unwrap();
         assert_eq!(http.await.unwrap().len(),1);

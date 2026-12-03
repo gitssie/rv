@@ -361,7 +361,7 @@ impl AddressBookApp {
                     })
                 }
             })));
-        let python = SettingPage::new("Python 环境")
+        let python = SettingPage::new("注册环境")
             .icon(IconName::SquareTerminal)
             .resettable(false)
             .header_style(&StyleRefinement::default().hidden())

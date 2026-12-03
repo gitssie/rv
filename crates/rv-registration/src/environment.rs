@@ -174,11 +174,11 @@ fn ensure_current_sources(paths: &StorePaths, env: &Environment) -> Result<(), S
         );
         actual.insert(
             PathBuf::from(file),
-            std::fs::read(target_root.join(file)).map_err(|_| "请重新准备并校验 Python 环境")?,
+            std::fs::read(target_root.join(file)).map_err(|_| "请重新准备并校验注册环境")?,
         );
     }
     if expected != actual {
-        return Err("注册源码已更新，请重新准备并校验 Python 环境".into());
+        return Err("注册源码已更新，请重新准备并校验注册环境".into());
     }
     Ok(())
 }
@@ -233,6 +233,7 @@ pub struct Ready {
     pub uv_version: String,
 }
 pub enum Event {
+    UvValidated(String),
     Progress(Progress),
     Configuration(Environment),
     Finished(Result<Ready, String>),
@@ -361,6 +362,7 @@ pub fn start(paths: StorePaths, mut env: Environment, action: Action) -> Operati
                     let executable = detect_uv(&paths, &env);
                     let version = validate(&paths, &executable, &flag)?;
                     env.uv = executable.to_string_lossy().into_owned();
+                    let _ = tx.send(Event::UvValidated(version.clone()));
                     completed += 1;
                     if !project(&env).join("uv.lock").is_file() {
                         return Err("注册项目缺少 uv.lock，请选择完整项目目录".into());
@@ -519,7 +521,7 @@ fn validate(paths: &StorePaths, path: &Path, cancel: &AtomicBool) -> Result<Stri
 }
 pub fn inspect(paths: &StorePaths, env: &Environment) -> Result<Value, String> {
     if env.runtime_id.is_empty() {
-        return Err("请先准备 Python 注册环境".into());
+        return Err("请先准备注册环境".into());
     }
     inspect_with(paths, env, &AtomicBool::new(false))
 }
@@ -542,7 +544,7 @@ fn inspect_with(
 }
 fn validate_graph(graph: Value) -> Result<Value, String> {
     if graph["capabilities"]["current_network"] != true {
-        return Err("注册模块版本较旧，请重新准备并校验 Python 环境".into());
+        return Err("注册模块版本较旧，请重新准备并校验注册环境".into());
     }
     if !graph["nodes"].is_array() || !graph["edges"].is_array() {
         return Err("注册模块未提供图结构".into());
@@ -616,6 +618,55 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn uv_is_reported_ready_before_later_preparation_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().join("data"));
+        rv_core::AddressBook::load(paths.clone()).unwrap();
+        paths.initialize_registration().unwrap();
+        let tool = dir.path().join("uv");
+        std::fs::write(
+            &tool,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'uv fixture'; else exit 1; fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut env = paths.registration_environment().unwrap();
+        env.uv = tool.to_string_lossy().into_owned();
+        paths.save_registration_environment(&env).unwrap();
+        let operation = start(paths.clone(), env, Action::Prepare { install_uv: false });
+        let mut uv_ready = false;
+        loop {
+            match operation
+                .events
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap()
+            {
+                Event::UvValidated(version) => {
+                    assert_eq!(version, "uv fixture");
+                    uv_ready = true;
+                }
+                Event::Finished(result) => {
+                    assert!(result.is_err());
+                    assert!(
+                        uv_ready,
+                        "the UI must retain uv readiness after a later failure"
+                    );
+                    assert!(
+                        paths
+                            .registration_environment()
+                            .unwrap()
+                            .runtime_id
+                            .is_empty()
+                    );
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
     #[test]
     fn updated_or_removed_upstream_source_requires_preparation() {
         let dir = tempfile::tempdir().unwrap();
@@ -698,7 +749,7 @@ mod tests {
                 .recv_timeout(Duration::from_secs(650))
                 .expect("environment worker disconnected")
             {
-                Event::Configuration(_) => {}
+                Event::Configuration(_) | Event::UvValidated(_) => {}
                 Event::Progress(progress) => println!(
                     "{} {}/{} {}s",
                     progress.stage, progress.completed, progress.total, progress.elapsed

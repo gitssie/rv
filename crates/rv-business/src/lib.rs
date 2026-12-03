@@ -1,19 +1,20 @@
 //! Offline tasks execute on the host. This crate has no phone/session dependency.
-mod auth_gate;
 pub mod agent;
-pub mod photo_processing;
 pub mod assets;
+mod auth_gate;
 pub mod avatar;
 pub mod chat;
 pub mod data;
+mod executor;
 mod network;
 pub mod notifications;
+mod phone_auth;
+pub mod photo_processing;
 pub mod presentation;
 pub mod proxy;
 pub mod shop;
 pub mod shop_ip;
 pub mod shop_sync;
-mod executor;
 pub mod tasks;
 #[cfg(test)]
 mod tests;
@@ -64,7 +65,8 @@ enum HttpRequestFailure {
     Unknown(String),
 }
 impl HttpRequestFailure {
-    fn message(self) -> String {match self {Self::NotSent(message)|Self::Unknown(message)=>message}}
+    fn message(self) -> String {match self {Self::NotSent(message)|Self::Unknown(message)=>message,
+        }}
 }
 impl From<String> for HttpRequestFailure {
     fn from(message:String)->Self {Self::NotSent(message)}
@@ -80,7 +82,8 @@ pub struct RequestPlan {
 }
 pub trait BusinessStrategy: Send + Sync {
     /// Additional authoritative reads required before committing a complete list.
-    fn detail_checks(&self, _: &rusqlite::Connection, _: &AppId, _: Operation, _: &Value)
+    fn detail_checks(&self, _: &rusqlite::Connection, _: &AppId, _: Operation, _: &Value,
+    )
         -> Result<Vec<Box<dyn BusinessStrategy>>, String> { Ok(vec![]) }
     fn product_refresh(&self, _: &str) -> Result<Box<dyn BusinessStrategy>, String> {
         Err("此 App 尚未接入单商品刷新".into())
@@ -132,7 +135,8 @@ pub trait BusinessStrategy: Send + Sync {
     ) -> Result<(), rv_core::StoreError> {
         Ok(())
     }
-    fn read_previews(&self, _: &rusqlite::Connection, _: &[AppId]) -> Result<std::collections::HashMap<AppId, data::BusinessRow>, rv_core::StoreError> {
+    fn read_previews(&self, _: &rusqlite::Connection, _: &[AppId],
+    ) -> Result<std::collections::HashMap<AppId, data::BusinessRow>, rv_core::StoreError> {
         Ok(Default::default())
     }
     fn read_data(
@@ -156,6 +160,9 @@ pub struct OfflineRunner {
     client: reqwest::Client,
     credentials: Option<(StorePaths,AppId)>,
     interactive: bool,
+    // An explicit operation may include several reads/writes and follow-ups.
+    // All derived runners share its already completed phone-token admission.
+    prepared_for: Option<(std::path::PathBuf, AppId, TokenSource)>,
 }
 impl OfflineRunner {
     pub fn new(proxy: Option<&str>) -> Result<Self, String> {
@@ -172,7 +179,48 @@ impl OfflineRunner {
             client: builder.build().map_err(|_| "无法初始化业务 HTTP 客户端")?,
             credentials: None,
             interactive: false,
+            prepared_for: None,
         })
+    }
+    pub(crate) async fn prepare_interactive(
+        mut self,
+        paths: &StorePaths,
+        id: &AppId,
+    ) -> Result<Self, String> {
+        let (_, source) = self.admit_operation(paths, id, true).await?;
+        self.prepared_for = Some((paths.database.clone(), id.clone(), source));
+        Ok(self)
+    }
+    async fn admit_operation(
+        &self,
+        paths: &StorePaths,
+        id: &AppId,
+        interactive: bool,
+    ) -> Result<(AppAuth, TokenSource), String> {
+        let prepared = self
+            .prepared_for
+            .as_ref()
+            .filter(|(database, app, _)| database == &paths.database && app == id);
+        let source = match prepared {
+            Some((_, _, source)) => *source,
+            None => WorkspaceStore::open(paths)
+                .and_then(|store| store.token_source(id))
+                .map_err(|e| e.to_string())?,
+        };
+        let check_source = || -> Result<(), String> {
+            if WorkspaceStore::open(paths)
+                .and_then(|store| store.token_source(id))
+                .map_err(|e| e.to_string())?
+                != source
+            {
+                return Err("Token 来源已改变，请重新操作；未发送业务请求".into());
+            }
+            Ok(())
+        };
+        check_source()?;
+        let auth = auth_gate::admit(paths, id, interactive && prepared.is_none()).await?;
+        check_source()?;
+        Ok((auth, source))
     }
     pub fn run_blocking(
         &self,
@@ -238,8 +286,13 @@ impl OfflineRunner {
             WorkspaceStore::open(paths).map_err(|e|e.to_string())?.auth(id).map_err(|e|e.to_string())?
         }else{None};
         let _refresh_guard=if operation==Operation::Refresh {Some(auth_gate::refresh_lock(paths,id).await?)} else {None};
-        if operation!=Operation::Refresh {auth_gate::ready(paths,id).await?;}
-        let _process_guard=executor::process_lock(paths,id,if operation==Operation::Refresh {"refresh"}else{"business"}).await?;
+        let admitted_source = if operation!=Operation::Refresh {
+            self.admit_operation(paths,id, !record_task).await?.1
+        } else {
+            TokenSource::Rv
+        };
+        let _process_guard=executor::process_lock(paths,id,if operation==Operation::Refresh {"refresh"}else{"business"},
+        ).await?;
         let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
         if operation==Operation::Refresh && store.token_source(id).map_err(|e|e.to_string())?!=rv_core::workspace::TokenSource::Rv {
             return Err("Token 由手机提供，RV 不刷新令牌".into());
@@ -278,10 +331,14 @@ impl OfflineRunner {
             client: route.client.clone(),
             credentials: Some((paths.clone(),id.clone())),
             interactive: !record_task,
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
         };
         let task=if let Some(task)=queued {
-            Some(store.claim_task_when(task,|db|tasks::admit_access_token(db,id.as_str(),Some(&task.id)))
-                .map_err(|e|e.to_string())?)
+            Some(store.claim_task_when(task,|db| {
+                        tasks::admit_access_token(db,id.as_str(),Some(&task.id))
+                    })
+                .map_err(|e|e.to_string())?,
+            )
         } else {
             if operation!=Operation::Refresh && auth.access_token_rejected() {
                 return Err("访问令牌已失效，等待更新凭据".into());
@@ -301,29 +358,38 @@ impl OfflineRunner {
                 let result = plugin.project(operation, status, &response);
                 let checks={
                     let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
-                    store.business_read(|db|plugin.detail_checks(db,id,operation,&result).map_err(rv_core::StoreError::Invalid))
+                    store.business_read(|db| {
+                            plugin.detail_checks(db,id,operation,&result).map_err(rv_core::StoreError::Invalid)
+                        })
                         .map_err(|e|e.to_string())?
                 };
                 for check in checks {
                     route.validate_binding(paths,id)?;
                     {
                         let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
+                        let current_source = store.token_source(id).map_err(|e| e.to_string())?;
                         if store.load(id).map_err(|e|e.to_string())?.archived
-                            || store.token_source(id).map_err(|e|e.to_string())?!=rv_core::workspace::TokenSource::Rv {
-                            return Err("店铺已归档或交给手机，停止商品详情补查".into());
+                            || current_source != admitted_source
+                            || (record_task && current_source != TokenSource::Rv)
+                        {
+                            return Err("店铺已归档或 Token 来源变化，停止商品详情补查".into());
                         }
-                        store.business_read(|db|tasks::admit_access_token(db,id.as_str(),queued.map(|t|t.id.as_str())))
+                        store.business_read(|db| {
+                                tasks::admit_access_token(db,id.as_str(),queued.map(|t|t.id.as_str()),
+                                )
+                            })
                             .map_err(|e|e.to_string())?;
                     }
                     let (detail_status,detail_response)=tokio::time::timeout(
                         deadline.saturating_duration_since(std::time::Instant::now()),
-                        runner.collect(check.as_ref(),operation,&auth,&app)
+                        runner.collect(check.as_ref(),operation,&auth,&app),
                     ).await.map_err(|_|"商品详情补查超时，未更新本轮商品状态")??;
                     let detail=check.project(operation,detail_status,&detail_response);
                     if !check.is_success(operation,detail_status,&detail) {
                         return Err(format!("商品详情补查失败：HTTP {detail_status}，未更新本轮商品状态"));
                     }
-                    assets::cache_business_images_on_route(paths,id,check.image_urls(operation,&detail),deadline,&route,!record_task)
+                    assets::cache_business_images_on_route(paths,id,check.image_urls(operation,&detail),deadline,&route,!record_task,
+                    )
                         .await.map_err(|e|format!("图片缓存失败：{e}"))?;
                     checked_details.push((check,detail));
                 }
@@ -353,7 +419,8 @@ impl OfflineRunner {
                         .zip(response["refresh_token"].as_str())
                         .filter(|(a, r)| !a.is_empty() && !r.is_empty());
                     let Some((access, refresh)) = pair else {
-                        if let Some(task)=&task {store.finish_task(task,"unknown",&json!({"error":"刷新回复未提供完整令牌对"})).map_err(|e|e.to_string())?;}
+                        if let Some(task)=&task {store.finish_task(task,"unknown",&json!({"error":"刷新回复未提供完整令牌对"}),
+                                ).map_err(|e|e.to_string())?;}
                         return Err("刷新结果不完整，请核对凭据".into());
                     };
                     let mut updated = auth.clone();
@@ -421,7 +488,8 @@ impl OfflineRunner {
                 }
                 if let Some(updated)=&rotated {
                     let adopted=match &task {
-                        Some(task)=>store.complete_refresh_task(id,task,&task_result,&auth,updated,&projection),
+                        Some(task)=>store.complete_refresh_task(id,task,&task_result,&auth,updated,&projection,
+                        ),
                         None=>store.complete_refresh_request(id,&auth,updated),
                     }.map_err(|e|e.to_string())?;
                     if adopted {auth_gate::finish_refresh(paths,id,&auth)?;}
@@ -434,7 +502,8 @@ impl OfflineRunner {
                     store.complete_task_with_policy(
                         id,task,if successful{"completed"}else{"failed"},
                         &task_result,rotated.as_ref(),Some(&projection),
-                        TaskFinishPolicy{retryable:queued.is_some() && operation!=Operation::Refresh && (status==429 || status>=500),stop_on_failure:matches!(status,401|403)},
+                        TaskFinishPolicy{retryable:queued.is_some() && operation!=Operation::Refresh && (status==429 || status>=500),stop_on_failure:matches!(status,401|403),
+                            },
                         |db| {
                             plugin.persist(db,id,operation,&result)?;
                             for (check,detail) in &checked_details {check.persist(db,id,operation,detail)?;}
@@ -451,7 +520,8 @@ impl OfflineRunner {
                 };
                 if let Err(error)=committed {
                     tracing::error!(app_id=%id.as_str(),operation=%operation.key(),%error,"Business result persistence failed");
-                    if let Some(task)=&task {let _=store.finish_task(task,"unknown",&json!({"error":"业务结果保存失败，请核对状态"}));}
+                    if let Some(task)=&task {let _=store.finish_task(task,"unknown",&json!({"error":"业务结果保存失败，请核对状态"}),
+                        );}
                     return Err("业务结果保存失败，请核对状态".into());
                 }
                 if successful {
@@ -515,13 +585,16 @@ impl OfflineRunner {
         }
         Ok((200, combined))
     }
-    async fn send_authenticated(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool)->Result<reqwest::Response,String> {
+    async fn send_authenticated(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool,
+    )->Result<reqwest::Response,String> {
         self.send_authenticated_classified(request,auth,refresh).await.map_err(HttpRequestFailure::message)
     }
-    async fn send_authenticated_classified(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool)->Result<reqwest::Response,HttpRequestFailure> {
+    async fn send_authenticated_classified(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool,
+    )->Result<reqwest::Response,HttpRequestFailure> {
         self.send_authenticated_guarded(request,auth,refresh,None).await
     }
-    async fn send_authenticated_guarded(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool,decision:Option<&str>)->Result<reqwest::Response,HttpRequestFailure> {
+    async fn send_authenticated_guarded(&self,request:reqwest::RequestBuilder,auth:&AppAuth,refresh:bool,decision:Option<&str>,
+    )->Result<reqwest::Response,HttpRequestFailure> {
         if refresh {
             if let Some((paths,id))=&self.credentials {
                 let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
@@ -537,12 +610,21 @@ impl OfflineRunner {
         let prepared = if !refresh {
             if let Some((paths,id))=&self.credentials {
                 let store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
+                if let Some((database, app, source)) = &self.prepared_for {
+                    if database == &paths.database
+                        && app == id
+                        && store.token_source(id).map_err(|e| e.to_string())? != *source
+                    {
+                        return Err("Token 来源已改变，请重新操作；未发送业务请求".into());
+                    }
+                }
                 let current=store.auth(id).map_err(|e|e.to_string())?.ok_or("缺少账号凭据")?;
                 if current.access_token!=auth.access_token && !auth.access_token_expired_at(chrono::Utc::now().timestamp()) {
                     return Err("账号凭据已更新，请重试任务".into());
                 }
                 drop(store);
-                Some(auth_gate::ready(paths,id).await.map_err(HttpRequestFailure::NotSent)?)
+                Some(auth_gate::ready(paths,id).await.map_err(HttpRequestFailure::NotSent)?,
+                )
             } else {
                 if auth.access_token_expired_at(chrono::Utc::now().timestamp()) {return Err("访问令牌已过期，未发送业务请求".into());}
                 None
@@ -550,14 +632,18 @@ impl OfflineRunner {
         } else {None};
         let effective_auth=prepared.as_ref().unwrap_or(auth);
         let (client,built)=request.build_split();
-        let mut request=built.map_err(|error|HttpRequestFailure::NotSent(self.http_error("unknown","unknown","build",auth,error)))?;
+        let mut request=built.map_err(|error| {
+            HttpRequestFailure::NotSent(self.http_error("unknown","unknown","build",auth,error))
+        })?;
         if prepared.is_some() {
             use reqwest::header::{AUTHORIZATION,HeaderName,HeaderValue};
-            request.headers_mut().insert(AUTHORIZATION,HeaderValue::from_str(&format!("Bearer {}",effective_auth.access_token)).map_err(|_|HttpRequestFailure::NotSent("访问令牌格式无效".into()))?);
+            request.headers_mut().insert(AUTHORIZATION,HeaderValue::from_str(&format!("Bearer {}",effective_auth.access_token)).map_err(|_|HttpRequestFailure::NotSent("访问令牌格式无效".into()))?,
+            );
             for name in DEVICE_HEADER_NAMES {request.headers_mut().remove(*name);}
             for (name,value) in &effective_auth.headers {
                 if DEVICE_HEADER_NAMES.contains(&name.as_str()) {
-                    request.headers_mut().insert(HeaderName::from_bytes(name.as_bytes()).map_err(|_|HttpRequestFailure::NotSent("请求头名称无效".into()))?,HeaderValue::from_str(value).map_err(|_|HttpRequestFailure::NotSent("请求头内容无效".into()))?);
+                    request.headers_mut().insert(HeaderName::from_bytes(name.as_bytes()).map_err(|_|HttpRequestFailure::NotSent("请求头名称无效".into()))?,HeaderValue::from_str(value).map_err(|_|HttpRequestFailure::NotSent("请求头内容无效".into()))?,
+                    );
                 }
             }
         }
@@ -595,7 +681,8 @@ impl OfflineRunner {
         }
         Ok(response)
     }
-    fn http_error(&self,method:&str,endpoint:&str,phase:&str,auth:&AppAuth,error:reqwest::Error)->String {
+    fn http_error(&self,method:&str,endpoint:&str,phase:&str,auth:&AppAuth,error:reqwest::Error,
+    )->String {
         let timeout=error.is_timeout();
         let connect=error.is_connect();
         let prefix=if phase=="build" {"HTTP 请求构建失败，未发送"} else if connect {CONNECT_FAILURE} else if timeout {"HTTP 请求超时，结果未知"} else {"HTTP 请求失败，结果未知"};
@@ -638,8 +725,10 @@ impl OfflineRunner {
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(';').next())
             .map(str::trim)
-            .filter(|value| !value.is_empty() && value.len() <= 64
-                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/+.-".contains(&byte)))
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 64
+                && value.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"/+.-".contains(&byte))
+            })
             .map(str::to_ascii_lowercase)
             .unwrap_or_else(|| "未提供或无效".into());
         let mut endpoint=response.url().clone();
@@ -683,9 +772,13 @@ impl OfflineRunner {
                     Value::String(text)=>{
                         if !auth.access_token.is_empty(){*text=text.replace(&auth.access_token,"[redacted]");}
                         if let Some(token)=auth.refresh_token.as_deref().filter(|t|!t.is_empty()){*text=text.replace(token,"[redacted]");}
-                    },
-                    Value::Array(items)=>for item in items {scrub(item,auth);},
-                    Value::Object(fields)=>for (_,value) in fields {scrub(value,auth);},
+                    }
+                    Value::Array(items)=> {
+                        for item in items {scrub(item,auth);}
+                    }
+                    Value::Object(fields)=> {
+                        for (_,value) in fields {scrub(value,auth);}
+                    }
                     _=>{}
                 }
             }

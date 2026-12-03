@@ -89,14 +89,38 @@ impl WorkspaceStore {
         })
     }
     pub fn request_phone_token(&self, id: &AppId, manual: bool) -> Result<(), StoreError> {
-        if matches!(self.token_source(id)?, TokenSource::Phone(_)) {
+        if let TokenSource::Phone(Some(device_id)) = self.token_source(id)? {
             self.events.post(PhoneTokenRequested {
+                device_id,
                 app_id: id.as_str().into(),
                 manual,
+                reply: None,
             });
         }
         Ok(())
     }
+    /// Force a live read for an explicit action, including an apparently valid
+    /// cached token. The caller must await the commit before sending business HTTP.
+    pub fn sync_phone_token_for_action(
+        &self,
+        id: &AppId,
+    ) -> Result<Option<async_channel::Receiver<Result<(), String>>>, StoreError> {
+        match self.token_source(id)? {
+            TokenSource::Rv => Ok(None),
+            TokenSource::Phone(None) => Err(StoreError::Invalid("Token 来源手机已不可用".into())),
+            TokenSource::Phone(Some(device_id)) => {
+                let (reply, result) = async_channel::bounded(1);
+                self.events.post(PhoneTokenRequested {
+                    device_id,
+                    app_id: id.as_str().into(),
+                    manual: false,
+                    reply: Some(reply),
+                });
+                Ok(Some(result))
+            }
+        }
+    }
+
     pub fn phone_token_apps(&self, device: ConnectionId) -> Result<Vec<AppInstance>, StoreError> {
         let ids = self
             .db

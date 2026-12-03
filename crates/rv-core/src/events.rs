@@ -120,7 +120,15 @@ pub struct WorkspaceChanged {
 mod tests;
 
 /// An invalidation/request only; token values never travel on the EventBus.
+pub type PhoneTokenReply = async_channel::Sender<Result<(), String>>;
 #[derive(Clone, Debug)]
-pub struct PhoneTokenRequested { pub app_id: String, pub manual: bool }
+pub struct PhoneTokenRequested {
+    pub app_id: String,
+    pub device_id: crate::ConnectionId,
+    pub manual: bool,
+    /// Interactive actions wait for the phone read to be committed. No token
+    /// values cross the bus; scheduled cache checks leave this unset.
+    pub reply: Option<PhoneTokenReply>,
+}
 #[derive(Clone, Debug)]
 pub struct PhoneTokenResult { pub app_id: String, pub manual: bool, pub result: Result<(), String> }

@@ -73,7 +73,8 @@ fn avatar_readback_uses_image_identity_not_the_different_profile_photo_id() {
 
 #[tokio::test]
 async fn interactive_avatar_updates_profile_with_shared_session_and_no_task_records() {
-    use tokio::io::{AsyncReadExt,AsyncWriteExt};use sha2::{Digest,Sha256};
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
     for (phone_source,keepalive_enabled) in [(false,true),(false,false),(true,false)] {
     let (_dir,paths,id)=fixture();let mut store=WorkspaceStore::open(&paths).unwrap();
     let mut app=store.load(&id).unwrap();app.metadata=json!({"user_id":42}).to_string();store.save(&app).unwrap();
@@ -86,10 +87,12 @@ async fn interactive_avatar_updates_profile_with_shared_session_and_no_task_reco
     }
     let before=store.tasks(&id).unwrap();let prepared=image();
     let image_url="https://images.vinted.net/new-avatar.jpg";
-    let cache=paths.root.join("business-images");std::fs::create_dir_all(&cache).unwrap();std::fs::write(cache.join(format!("{:x}.img",Sha256::digest(image_url.as_bytes()))),prepared.bytes()).unwrap();
+    let cache=paths.root.join("business-images");std::fs::create_dir_all(&cache).unwrap();std::fs::write(cache.join(format!("{:x}.img",Sha256::digest(image_url.as_bytes()))),prepared.bytes(),
+        ).unwrap();
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let base=format!("http://{}",listener.local_addr().unwrap());
     let verified=json!({"user":{"id":42,"login":"shop","photo":{"url":image_url,"high_resolution":{"id":"image-id","url":image_url}}}});
-    let replies=vec![json!({"user":{"id":42,"login":"shop"}}),json!({"temp_uuid":"4eedea8f-dd41-4458-8127-d04a5de14858","high_resolution":{"id":"image-id"}}),verified.clone(),verified];
+    let replies=vec![json!({"user":{"id":42,"login":"shop"}}),json!({"temp_uuid":"4eedea8f-dd41-4458-8127-d04a5de14858","high_resolution":{"id":"image-id"}}),verified.clone(),verified,
+        ];
     let http=tokio::spawn(async move {
         let mut requests=Vec::new();
         for body in replies {
@@ -97,7 +100,9 @@ async fn interactive_avatar_updates_profile_with_shared_session_and_no_task_reco
             loop {
                 let mut buf=[0;4096];let n=socket.read(&mut buf).await.unwrap();assert!(n>0);bytes.extend_from_slice(&buf[..n]);
                 if let Some(end)=bytes.windows(4).position(|w|w==b"\r\n\r\n"){
-                    let head=String::from_utf8_lossy(&bytes[..end]);let len=head.lines().find_map(|line|line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())).unwrap_or(0);
+                    let head=String::from_utf8_lossy(&bytes[..end]);let len=head.lines().find_map(|line| {
+                                line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v|v.trim().parse::<usize>().ok())
+                            }).unwrap_or(0);
                     if bytes.len()>=end+4+len {break;}
                 }
             }
@@ -106,11 +111,47 @@ async fn interactive_avatar_updates_profile_with_shared_session_and_no_task_reco
         }
         requests
     });
-    let current=format!("{base}/current");let photos=format!("{base}/photos");let api=AvatarApi{current:&current,photos:&photos,requires_proxy:false};
+    let current=format!("{base}/current");let photos=format!("{base}/photos");let api=AvatarApi{current:&current,photos:&photos,requires_proxy:false,
+        };
+        let phone_sync = if phone_source {
+            let requests = rv_core::events::workspace_bus(&paths)
+                .unwrap()
+                .subscribe::<rv_core::events::PhoneTokenRequested>();
+            let paths = paths.clone();
+            let id = id.clone();
+            Some(tokio::spawn(async move {
+                let request = requests.recv().await.unwrap();
+                assert!(request.reply.is_some());
+                let mut store = WorkspaceStore::open(&paths).unwrap();
+                let device = AddressBook::load(paths.clone()).unwrap().connections()[0].id;
+                store
+                    .accept_phone_token(
+                        device,
+                        &rv_core::workspace::PhoneAccessToken {
+                            bundle_id: "lt.manodrabuziai.fr".into(),
+                            idfv: id.as_str().into(),
+                            access_token: "rotated-phone".into(),
+                            expires_at: Some(2000000000),
+                            headers: Default::default(),
+                        },
+                    )
+                    .unwrap();
+                request.reply.as_ref().unwrap().try_send(Ok(())).unwrap();
+            }))
+        } else {
+            None
+        };
     OfflineRunner::new(None).unwrap().avatar_execute_with(&paths,&id,None,prepared.jpeg,&api).await.unwrap();
-    let requests=http.await.unwrap();assert_eq!(requests.len(),4);assert!(requests[0].starts_with("GET /current "));assert!(requests[1].starts_with("POST /photos "));assert!(requests[2].starts_with("PUT /current "));assert!(requests[3].starts_with("GET /current "));
+        if let Some(sync) = phone_sync {
+            sync.await.unwrap();
+        }
+        let requests=http.await.unwrap();assert_eq!(requests.len(),4);assert!(requests[0].starts_with("GET /current "));assert!(requests[1].starts_with("POST /photos "));assert!(requests[2].starts_with("PUT /current "));assert!(requests[3].starts_with("GET /current "));
     let session=store.auth(&id).unwrap().unwrap().headers["X-Session-Id"].clone();
-    for request in &requests {assert!(request.contains(&format!("x-session-id: {session}")));}
+    for request in &requests {assert!(request.contains(&format!("x-session-id: {session}")));
+            if phone_source {
+                assert!(request.contains("authorization: Bearer rotated-phone"));
+            }
+        }
     assert!(requests[2].contains("photo_temp_uuid"));assert_eq!(store.tasks(&id).unwrap(),before);
     assert_eq!(crate::shop::ShopProfile::from_app(&store.load(&id).unwrap()).unwrap().avatar_url.as_deref(),Some(image_url));
     }
@@ -122,9 +163,11 @@ async fn archived_shop_cannot_start_interactive_avatar_requests() {
     let mut app=store.load(&id).unwrap();app.metadata=json!({"user_id":42}).to_string();app.archived=true;store.save(&app).unwrap();
     let before=store.tasks(&id).unwrap();
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let base=format!("http://{}",listener.local_addr().unwrap());
-    let api=AvatarApi{current:&base,photos:&base,requires_proxy:false};
+    let api=AvatarApi{current:&base,photos:&base,requires_proxy:false,
+    };
     let runner=OfflineRunner::new(None).unwrap();
-    let result=tokio::time::timeout(Duration::from_secs(1),runner.avatar_execute_with(&paths,&id,None,image().jpeg,&api)).await.expect("archived account must reject before HTTP");
+    let result=tokio::time::timeout(Duration::from_secs(1),runner.avatar_execute_with(&paths,&id,None,image().jpeg,&api),
+    ).await.expect("archived account must reject before HTTP");
     assert!(result.unwrap_err().contains("归档"));assert_eq!(store.tasks(&id).unwrap(),before);
     assert!(tokio::time::timeout(Duration::from_millis(20),listener.accept()).await.is_err());
 }

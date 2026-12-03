@@ -232,7 +232,7 @@ fn execute(
         .map_err(|_| "无法打开运行环境锁")?;
     _runtime_lock
         .try_lock_shared()
-        .map_err(|_| "另一个 RV 正在准备 Python 环境，请稍后重试")?;
+        .map_err(|_| "另一个 RV 正在准备注册环境，请稍后重试")?;
     let ready = paths
         .registration_environment()
         .map_err(|_| "无法读取运行环境配置")?;

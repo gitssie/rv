@@ -54,7 +54,8 @@ impl crate::OfflineRunner {
         action: Action,
         queued: Option<&AppTask>,
     ) -> Result<(), String> {
-        let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
+        let (_, admitted_source) = self.admit_operation(paths, id, queued.is_none()).await?;
+        let _process_guard = crate::executor::process_lock(paths, id, "business").await?;
         let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
         let app = store.load(id).map_err(|e| e.to_string())?;
         if app.archived {
@@ -78,6 +79,7 @@ impl crate::OfflineRunner {
             client: route.client.clone(),
             credentials: Some((paths.clone(),id.clone())),
             interactive: queued.is_none(),
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
         };
         runner
             .chat_with_lease(
@@ -92,17 +94,48 @@ impl crate::OfflineRunner {
             )
             .await
     }
-    pub(super) async fn chat_interactive_with(&self,paths:&StorePaths,id:&AppId,action:Action,plugin:&dyn ChatStrategy)->Result<(),String> {
-        let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
-        let mut store=WorkspaceStore::open(paths).map_err(|e|e.to_string())?;
-        let app=store.load(id).map_err(|e|e.to_string())?;
-        if app.archived{return Err("账号已归档".into())}
-        let (route, lease) = crate::network::acquire_route(paths,id,&self.client,plugin.requires_proxy()).await?;
-        let app=store.load(id).map_err(|e|e.to_string())?;
-        if app.archived{return Err("账号已归档".into())}
-        let auth=store.request_auth(id).map_err(|e|e.to_string())?.ok_or("缺少账号凭据")?;
-        let runner=Self{client:route.client.clone(),credentials:Some((paths.clone(),id.clone())),interactive:true};
-        runner.chat_with_lease(&mut store,&app,&auth,plugin,action,lease,None,Some((paths,route))).await
+    pub(super) async fn chat_interactive_with(
+        &self,
+        paths: &StorePaths,
+        id: &AppId,
+        action: Action,
+        plugin: &dyn ChatStrategy,
+    ) -> Result<(), String> {
+        let (_, admitted_source) = self.admit_operation(paths, id, true).await?;
+        let _process_guard = crate::executor::process_lock(paths, id, "business").await?;
+        let mut store = WorkspaceStore::open(paths).map_err(|e| e.to_string())?;
+        let app = store.load(id).map_err(|e| e.to_string())?;
+        if app.archived {
+            return Err("账号已归档".into());
+        }
+        let (route, lease) =
+            crate::network::acquire_route(paths, id, &self.client, plugin.requires_proxy()).await?;
+        let app = store.load(id).map_err(|e| e.to_string())?;
+        if app.archived {
+            return Err("账号已归档".into());
+        }
+        let auth = store
+            .request_auth(id)
+            .map_err(|e| e.to_string())?
+            .ok_or("缺少账号凭据")?;
+        let runner = Self {
+            client: route.client.clone(),
+            credentials: Some((paths.clone(), id.clone())),
+            interactive: true,
+            prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
+        };
+        runner
+            .chat_with_lease(
+                &mut store,
+                &app,
+                &auth,
+                plugin,
+                action,
+                lease,
+                None,
+                Some((paths, route)),
+            )
+            .await
     }
     #[cfg(test)]
     pub(super) async fn chat_with(

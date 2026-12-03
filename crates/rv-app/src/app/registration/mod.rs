@@ -42,6 +42,7 @@ pub(super) struct RegistrationState {
     pub environment_operation: Option<rv_registration::environment::Operation>,
     pub environment_progress: Option<rv_registration::environment::Progress>,
     pub uv_version: Option<String>,
+    pub uv_available: bool,
     pub environment: Environment,
     pub environment_revision: String,
     pub graph: Option<Value>,
@@ -100,6 +101,7 @@ impl RegistrationState {
             environment_operation: None,
             environment_progress: None,
             uv_version: None,
+            uv_available: false,
             environment: Default::default(),
             environment_revision: String::new(),
             graph: None,
@@ -293,10 +295,10 @@ impl AddressBookApp {
                         .registration_email_batches()
                         .map_err(|e| e.to_string())?;
                     let runs = paths.registration_runs().map_err(|e| e.to_string())?;
-                    let uv_status =
+                    let (uv_available, uv_status) =
                         match rv_registration::environment::detect_uv_version(&paths, &env) {
-                            Ok(version) => format!("已检测到 {version}"),
-                            Err(_) => "未检测到可用的 uv，请安装后刷新".into(),
+                            Ok(version) => (true, format!("已检测到 {version}")),
+                            Err(_) => (false, "未检测到可用的 uv，请点击安装并初始化环境".into()),
                         };
                     let graph = rv_registration::environment::inspect(&paths, &env);
                     let pending = runs.iter().rev().find(|run| {
@@ -326,6 +328,7 @@ impl AddressBookApp {
                         runs,
                         graph,
                         batch,
+                        uv_available,
                         uv_status,
                         change_url,
                         icon,
@@ -347,6 +350,7 @@ impl AddressBookApp {
                         runs,
                         graph,
                         batch,
+                        uv_available,
                         uv_status,
                         change_url,
                         icon,
@@ -364,6 +368,7 @@ impl AddressBookApp {
                         state.environment_revision = env.runtime_id.clone();
                         state.environment = env;
                         state.uv_version = Some(uv_status);
+                        state.uv_available = uv_available;
                         state.emails = emails;
                         state.import_batches = import_batches;
                         state.runs = runs;
@@ -439,8 +444,7 @@ impl AddressBookApp {
                 }
                 this.sync_registration_import_batches();
                 this.load_registration_events(cx);
-                if !device_matches
-                    && (this.registration.open || this.registration.window.is_some())
+                if !device_matches && (this.registration.open || this.registration.window.is_some())
                 {
                     this.load_registration(window, cx);
                 }
@@ -685,7 +689,7 @@ impl AddressBookApp {
         };
         let result = (|| {
             if self.registration.graph.is_none() {
-                return Err("请先在 Python 环境设置中初始化并校验环境".to_owned());
+                return Err("请先在注册环境设置中初始化并校验环境".to_owned());
             }
             let device = self
                 .selected

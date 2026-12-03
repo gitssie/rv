@@ -68,6 +68,19 @@ pub(crate) fn kick(paths:&StorePaths,id:&AppId)->Result<(),String> {
     });
     Ok(())
 }
+/// One operation-level admission for every manual business executor. The wire
+/// transport continues to use `ready`, so pagination never repeats phone reads.
+pub(crate) async fn admit(
+    paths: &StorePaths,
+    id: &AppId,
+    interactive: bool,
+) -> Result<AppAuth, String> {
+    if interactive {
+        crate::phone_auth::before_action(paths, id).await?;
+    }
+    ready(paths, id).await
+}
+
 pub(crate) async fn ready(paths:&StorePaths,id:&AppId)->Result<AppAuth,String> {
     let auth=current(paths,id)?;if usable(&auth) {return Ok(auth);}
     require_rv_source(paths,id)?;

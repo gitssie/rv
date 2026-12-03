@@ -15,6 +15,7 @@ pub(in crate::app) trait AppRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
+        source: rv_core::workspace::TokenSource,
         cx: &mut Context<AddressBookApp>,
     ) -> AnyElement;
     fn identity(&self, app: &AppInstance) -> (String, &'static str, u32, &'static str);
@@ -118,9 +119,10 @@ impl AppRenderer for EnvironmentRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
+        source: rv_core::workspace::TokenSource,
         cx: &mut Context<AddressBookApp>,
     ) -> AnyElement {
-        let _ = expiry;
+        let _ = (expiry, source);
         let p = EnvironmentStrategy.project(app, backups);
         h_flex()
             .gap_4()
@@ -253,10 +255,11 @@ impl AppRenderer for VintedRenderer {
         app: &AppInstance,
         backups: usize,
         expiry: rv_core::workspace::TokenExpirations,
+        source: rv_core::workspace::TokenSource,
         cx: &mut Context<AddressBookApp>,
     ) -> AnyElement {
         let _ = backups;
-        vinted_status(app, expiry, cx)
+        vinted_status(app, expiry, source, cx)
     }
 }
 fn vinted_product(
@@ -419,6 +422,7 @@ fn metric(
 fn vinted_status(
     app: &AppInstance,
     expiry: rv_core::workspace::TokenExpirations,
+    source: rv_core::workspace::TokenSource,
     cx: &mut Context<AddressBookApp>,
 ) -> AnyElement {
     let details = VintedStrategy.project(app, 0);
@@ -447,6 +451,7 @@ fn vinted_status(
         .child(super::token_expiry::token_indicator(
             format!("card-token-{}", app.id.as_str()).into(),
             expiry,
+            source,
             false,
             cx,
         ))

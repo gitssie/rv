@@ -206,11 +206,21 @@ async fn perform(
     perform_context(runner,paths,id,key,message,mutation,plugin,base,None,None).await
 }
 async fn perform_context(
-    runner:&OfflineRunner, paths:&StorePaths, id:&AppId, key:&str, message:&str,
-    mutation:&OfferMutation, plugin:&dyn ChatStrategy, base:&str, decision:Option<&str>, tool_operation:Option<&str>,
-)->Result<(),String> {
-    crate::auth_gate::ready(paths,id).await?;
-    let _process_guard=crate::executor::process_lock(paths,id,"business").await?;
+    runner: &OfflineRunner,
+    paths: &StorePaths,
+    id: &AppId,
+    key: &str,
+    message: &str,
+    mutation: &OfferMutation,
+    plugin: &dyn ChatStrategy,
+    base: &str,
+    decision: Option<&str>,
+    tool_operation: Option<&str>,
+) -> Result<(), String> {
+    let (_, admitted_source) = runner
+        .admit_operation(paths, id, decision.is_none())
+        .await?;
+    let _process_guard = crate::executor::process_lock(paths, id, "business").await?;
     if let OfferMutation::Counter(amount) = mutation {
         normalize_offer_amount(amount)?;
     }
@@ -259,6 +269,7 @@ async fn perform_context(
         client: route.client.clone(),
         credentials: Some((paths.clone(), id.clone())),
         interactive: true,
+        prepared_for: Some((paths.database.clone(), id.clone(), admitted_source)),
     };
     let fetch = || async {
         route.validate_binding(paths, id)?;
@@ -391,26 +402,63 @@ async fn recover_perform(runner:&OfflineRunner,paths:&StorePaths,id:&AppId,key:&
         let (status,action,updated):(String,String,i64)=db.query_row("SELECT status,action,updated_at FROM chat_offer_actions WHERE conversation_id=?1 AND remote_message_id=?2",params![key,remote],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         Ok((serde_json::from_str::<Conversation>(&conversation)?,remote,status,action,updated))
     }).map_err(|e|e.to_string())?;
-    if !matches!(status.as_str(),"running"|"unknown"|"submitted") {return Err("这笔出价已可操作，请查看更新后的卡片".into());}
-    let elapsed=super::service::now().saturating_sub(updated);
-    if status=="running" && elapsed<90 {return Err("出价请求仍在处理中，请稍后核对".into());}
-    let initial=super::thread(paths,key)?.messages.into_iter().find(|m|m.remote_id.as_deref()==Some(remote.as_str())).ok_or("原出价消息不存在")?;
-    let (route,_lease)=crate::network::acquire_route(paths,id,&runner.client,plugin.requires_proxy()).await?;
-    let app=store.load(id).map_err(|e|e.to_string())?;
-    let auth=store.request_auth(id).map_err(|e|e.to_string())?.ok_or("账号凭据缺失")?;
-    let runner=OfflineRunner {client:route.client.clone(),credentials:Some((paths.clone(),id.clone())),interactive:true};
-    route.validate_binding(paths,id)?;
-    let super::service::ChatResult::Thread(batch)=tokio::time::timeout(Duration::from_secs(75),runner.chat_fetch(plugin,&app,&auth,&Action::Thread(cached.remote_id.clone()))).await.map_err(|_|"核对出价超时，请稍后重试")?? else {return Err("会话详情无效".into());};
-    route.validate_binding(paths,id)?;
-    if batch.conversation.app_id!=*id || batch.conversation.remote_id!=cached.remote_id {return Err("平台会话与当前店铺不一致".into());}
-    let current=batch.messages.iter().find(|m|m.remote_id.as_deref()==Some(remote.as_str()));
-    let decision=(|| {
-        let current=current.ok_or("平台未返回原出价，暂不能确认结果")?;
-        let old=&initial.payload["data"]["entity"];
-        let new=&current.payload["data"]["entity"];
-        if numeric_id(&old["offer_request_id"])?!=numeric_id(&new["offer_request_id"])?
-            || numeric_id(&old["transaction_id"])?!=numeric_id(&new["transaction_id"])?
-            || numeric_id(&new["transaction_id"])?!=numeric_id(&batch.conversation.payload["data"]["transaction_id"])? {
+    if !matches!(status.as_str(), "running" | "unknown" | "submitted") {
+        return Err("这笔出价已可操作，请查看更新后的卡片".into());
+    }
+    let elapsed = super::service::now().saturating_sub(updated);
+    if status == "running" && elapsed < 90 {
+        return Err("出价请求仍在处理中，请稍后核对".into());
+    }
+    let initial = super::thread(paths, key)?
+        .messages
+        .into_iter()
+        .find(|m| m.remote_id.as_deref() == Some(remote.as_str()))
+        .ok_or("原出价消息不存在")?;
+    let (route, _lease) =
+        crate::network::acquire_route(paths, id, &runner.client, plugin.requires_proxy()).await?;
+    let app = store.load(id).map_err(|e| e.to_string())?;
+    let auth = store
+        .request_auth(id)
+        .map_err(|e| e.to_string())?
+        .ok_or("账号凭据缺失")?;
+    let runner = OfflineRunner {
+        client: route.client.clone(),
+        credentials: Some((paths.clone(), id.clone())),
+        interactive: true,
+        prepared_for: runner.prepared_for.clone(),
+    };
+    route.validate_binding(paths, id)?;
+    let super::service::ChatResult::Thread(batch) = tokio::time::timeout(
+        Duration::from_secs(75),
+        runner.chat_fetch(
+            plugin,
+            &app,
+            &auth,
+            &Action::Thread(cached.remote_id.clone()),
+        ),
+    )
+    .await
+    .map_err(|_| "核对出价超时，请稍后重试")??
+    else {
+        return Err("会话详情无效".into());
+    };
+    route.validate_binding(paths, id)?;
+    if batch.conversation.app_id != *id || batch.conversation.remote_id != cached.remote_id {
+        return Err("平台会话与当前店铺不一致".into());
+    }
+    let current = batch
+        .messages
+        .iter()
+        .find(|m| m.remote_id.as_deref() == Some(remote.as_str()));
+    let decision = (|| {
+        let current = current.ok_or("平台未返回原出价，暂不能确认结果")?;
+        let old = &initial.payload["data"]["entity"];
+        let new = &current.payload["data"]["entity"];
+        if numeric_id(&old["offer_request_id"])? != numeric_id(&new["offer_request_id"])?
+            || numeric_id(&old["transaction_id"])? != numeric_id(&new["transaction_id"])?
+            || numeric_id(&new["transaction_id"])?
+                != numeric_id(&batch.conversation.payload["data"]["transaction_id"])?
+        {
             return Err("平台返回的出价身份不一致".into());
         }
         let details=offer_details(current,&batch.conversation).ok_or("平台出价状态无法识别")?;

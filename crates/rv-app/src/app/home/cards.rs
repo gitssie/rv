@@ -299,6 +299,9 @@ impl AddressBookApp {
         let detail_id = app.id.clone();
         let context = self.home.card_context.get(&app.id);
         let expiry = context.map(|context| context.expiry).unwrap_or_default();
+        let token_source = context
+            .map(|context| context.token_source)
+            .unwrap_or_default();
         let proxy_name = context.and_then(|context| context.proxy_name.clone());
         let sources = self.backup_source_labels(links);
         let backup_details = app.id.clone();
@@ -447,7 +450,7 @@ impl AddressBookApp {
                 .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
                     row.child(self.render_execution_indicator(&app.id, cx))
                 })
-                .child(renderer.details(app, links.len(), expiry, cx));
+                .child(renderer.details(app, links.len(), expiry, token_source, cx));
             let proxy = self.render_card_proxy(app, proxy_name, cx);
             let identity = h_flex()
                 .min_w_0()
@@ -617,7 +620,7 @@ impl AddressBookApp {
                     .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
                         row.child(self.render_execution_indicator(&app.id, cx))
                     })
-                    .child(renderer.details(app, links.len(), expiry, cx))
+                    .child(renderer.details(app, links.len(), expiry, token_source, cx))
                     .child(div().flex_1())
                     .when(rv_business::strategy(&app.bundle_id).is_some(), |row| {
                         let tooltip = proxy_name

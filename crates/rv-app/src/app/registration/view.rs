@@ -153,7 +153,7 @@ impl AddressBookApp {
                 .gap_3()
                 .child(crate::typography::label("注册环境配置", cx))
                 .child(crate::typography::caption(
-                    "首次使用：自动识别本机 uv，点击准备并校验环境，再选择手机并导入邮箱清单。",
+                    "首次使用：点击安装并初始化环境（已有 uv 时准备并校验环境），完成后选择手机并导入邮箱清单。",
                     cx,
                 ))
                 .child(
