@@ -13,19 +13,33 @@ use std::{
 };
 
 pub fn bundled_project() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            for root in [
-                dir.join("registration"),
-                dir.join("../Resources/registration"),
-            ] {
-                if root.join("vinted/pyproject.toml").is_file() {
-                    return root.join("vinted");
-                }
-            }
+    let development =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/registration/vinted");
+    match std::env::current_exe() {
+        Ok(executable) => locate_bundled_project(&executable, &development, cfg!(debug_assertions)),
+        Err(_) if cfg!(debug_assertions) => development,
+        Err(_) => PathBuf::from("registration/vinted"),
+    }
+}
+fn locate_bundled_project(
+    executable: &Path,
+    development: &Path,
+    development_build: bool,
+) -> PathBuf {
+    let directory = executable.parent().unwrap_or(Path::new("."));
+    for root in [
+        directory.join("registration"),
+        directory.join("../Resources/registration"),
+    ] {
+        if root.join("vinted/pyproject.toml").is_file() {
+            return root.join("vinted");
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/registration/vinted")
+    if development_build {
+        development.to_owned()
+    } else {
+        directory.join("registration/vinted")
+    }
 }
 pub fn project(env: &Environment) -> PathBuf {
     if env.project.trim().is_empty() {
@@ -72,14 +86,24 @@ fn stage_project(paths: &StorePaths, env: &Environment, cancel: &AtomicBool) -> 
     }
     let source = project(env);
     let sdk = source.parent().ok_or("注册项目目录无效")?.join("zxtouch");
-    for file in [
+    let unavailable = [
         source.join("pyproject.toml"),
         source.join("uv.lock"),
         sdk.join("pyproject.toml"),
-    ] {
-        if !file.is_file() {
-            return Err("请选择包含完整 vinted 和相邻 zxtouch SDK 的项目".into());
-        }
+    ]
+    .into_iter()
+    .filter_map(|file| match std::fs::metadata(&file) {
+        Ok(metadata) if metadata.is_file() => None,
+        Ok(_) => Some(format!("{}（不是文件）", file.display())),
+        Err(error) => Some(format!("{}（{}）", file.display(), error)),
+    })
+    .collect::<Vec<_>>();
+    if !unavailable.is_empty() {
+        return Err(format!(
+            "注册资源不可用，当前项目：{}；无法读取：{}。请核对注册项目路径或重新安装完整 RV。",
+            source.display(),
+            unavailable.join("、")
+        ));
     }
     let target = paths.root.join("runtime/project");
     if let (Ok(source), Ok(target)) = (source.canonicalize(), target.canonicalize()) {
@@ -622,6 +646,40 @@ fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_resource_lookup_keeps_current_installation_when_bundle_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("G drive/RV install/rv.exe");
+        let development = dir.path().join("C build machine/vinted");
+        assert_eq!(
+            locate_bundled_project(&executable, &development, false),
+            executable.parent().unwrap().join("registration/vinted")
+        );
+        assert_eq!(
+            locate_bundled_project(&executable, &development, true),
+            development
+        );
+    }
+    #[test]
+    fn missing_source_error_identifies_actual_missing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().join("data"));
+        let source = dir.path().join("G drive/RV/registration/vinted");
+        let env = Environment {
+            project: source.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let error = stage_project(&paths, &env, &AtomicBool::new(false)).unwrap_err();
+        for file in [
+            source.join("pyproject.toml"),
+            source.join("uv.lock"),
+            source.parent().unwrap().join("zxtouch/pyproject.toml"),
+        ] {
+            assert!(error.contains(&file.display().to_string()));
+        }
+        assert!(!paths.root.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn uv_is_reported_ready_before_later_preparation_failure() {
