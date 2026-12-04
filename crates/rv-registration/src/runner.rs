@@ -6,7 +6,7 @@ use rv_core::{
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    process::{Command, Stdio},
+    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -317,10 +317,9 @@ fn execute(
             .save_registration_checkpoint(&request.run_id, &checkpoint)
             .map_err(|_| "无法保存所选恢复节点".to_owned())?;
     }
-    let mut child = Command::new(environment::python(paths))
+    let mut child = environment::python_command(paths)
         .args(["-u", "-m", "vinted.rv_bridge"])
         .current_dir(environment::runtime_project(paths))
-        .env("PYTHONPYCACHEPREFIX", paths.root.join("runtime/pycache"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -993,7 +992,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn child_guard_reaps_an_unfinished_process() {
-        let child = Arc::new(Mutex::new(Command::new("sleep").arg("30").spawn().unwrap()));
+        let child = Arc::new(Mutex::new(std::process::Command::new("sleep").arg("30").spawn().unwrap()));
         let finished = Arc::new(AtomicBool::new(false));
         drop(ChildGuard {
             child: child.clone(),

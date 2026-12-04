@@ -491,6 +491,11 @@ fn contained(command: &mut Command, paths: &StorePaths) {
     }
     command.env("PYTHONPYCACHEPREFIX", paths.root.join("runtime/pycache"));
 }
+pub(crate) fn python_command(paths: &StorePaths) -> Command {
+    let mut command = Command::new(python(paths));
+    contained(&mut command, paths);
+    command
+}
 fn uv_command(paths: &StorePaths, env: &Environment) -> Command {
     let mut c = Command::new(detect_uv(paths, env));
     contained(&mut c, paths);
@@ -533,11 +538,10 @@ fn inspect_with(
     ensure_current_sources(paths, env)?;
     std::fs::create_dir_all(paths.root.join("runtime/tmp"))
         .map_err(|_| "无法创建运行环境临时目录")?;
-    let mut command = Command::new(python(paths));
+    let mut command = python_command(paths);
     command
         .args(["-u", "-m", "vinted.rv_bridge", "--graph"])
         .current_dir(runtime_project(paths));
-    contained(&mut command, paths);
     let output = process::run(&mut command, cancel, Duration::from_secs(15), |_| {})?;
     let graph: Value = serde_json::from_slice(&output).map_err(|_| "注册图结构无效")?;
     validate_graph(graph)
@@ -880,10 +884,20 @@ mod tests {
         std::fs::write(&selected, "").unwrap();
         env.uv = selected.to_string_lossy().into_owned();
         assert_eq!(detect_uv(&p, &env), selected);
-        let command = uv_command(&p, &env);
-        for (key, value) in command.get_envs() {
-            if key != "UV_COLOR" {
-                assert!(Path::new(value.unwrap()).starts_with(p.root.join("runtime")));
+        for command in [uv_command(&p, &env), python_command(&p)] {
+            let vars = command
+                .get_envs()
+                .collect::<std::collections::HashMap<_, _>>();
+            for key in ["TMPDIR", "TMP", "TEMP"] {
+                assert_eq!(
+                    vars[std::ffi::OsStr::new(key)],
+                    Some(p.root.join("runtime/tmp").as_os_str())
+                );
+            }
+            for (key, value) in command.get_envs() {
+                if key != "UV_COLOR" {
+                    assert!(Path::new(value.unwrap()).starts_with(p.root.join("runtime")));
+                }
             }
         }
     }
