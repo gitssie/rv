@@ -673,9 +673,9 @@ mod tests {
         for file in [
             source.join("pyproject.toml"),
             source.join("uv.lock"),
-            source.parent().unwrap().join("zxtouch/pyproject.toml"),
+            source.parent().unwrap().join("zxtouch").join("pyproject.toml"),
         ] {
-            assert!(error.contains(&file.display().to_string()));
+            assert!(error.contains(&file.display().to_string()), "{error}");
         }
         assert!(!paths.root.exists());
     }
