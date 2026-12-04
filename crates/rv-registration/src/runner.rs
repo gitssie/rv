@@ -324,7 +324,7 @@ fn execute(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|_| "无法启动 Python 注册进程")?;
+        .map_err(|error| format!("无法启动 Python 注册进程：{error}"))?;
     let input = Arc::new(Mutex::new(
         child.stdin.take().ok_or("Python 输入管道不可用")?,
     ));
@@ -396,7 +396,11 @@ fn execute(
                 .by_ref()
                 .take(2 * 1024 * 1024 + 1)
                 .read_line(&mut line)
-                .map_err(|_| "Python 进度管道断开")?;
+                .map_err(|error| if error.kind() == std::io::ErrorKind::InvalidData {
+                    "Python 进度管道不是 UTF-8 编码"
+                } else {
+                    "Python 进度管道断开"
+                })?;
             if n == 0 {
                 break;
             }
@@ -469,7 +473,7 @@ fn execute(
     let _ = error_reader.join();
     protocol?;
     if !status.success() {
-        return Err("Python 进程异常退出，保留原检查点".into());
+        return Err(format!("Python 进程异常退出（{status}），保留原检查点"));
     }
     let (terminal_id, mut terminal) = terminal.ok_or("Python 进程未返回最终结果，保留原检查点")?;
     if cleanup_failed.load(Ordering::Acquire) {

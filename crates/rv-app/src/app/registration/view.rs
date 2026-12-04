@@ -96,7 +96,16 @@ fn failure_label(value: &Value) -> &'static str {
         Some("host_interrupted") if value["host_error"] == "所选恢复节点不存在" => {
             "所选恢复节点已不可用"
         }
-        Some("host_interrupted") => "注册连接或本地存储异常",
+        Some("host_interrupted") => match value["host_error"].as_str() {
+            Some("Python 进度管道不是 UTF-8 编码") => "注册进程通信编码错误",
+            Some("Python 进度管道断开") => "注册进程通信中断",
+            Some("Python 返回非协议消息") => "注册进程返回了无效通信数据",
+            Some("Python 进程未返回最终结果，保留原检查点") => "注册进程未返回结果，检查点已保留",
+            Some("无法保存最终结果，保留原检查点") => "注册结果保存失败，检查点已保留",
+            Some(message) if message.starts_with("无法启动 Python 注册进程") => "无法启动注册进程",
+            Some(message) if message.starts_with("Python 进程异常退出") => "注册进程异常退出，检查点已保留",
+            _ => "注册执行异常，请查看具体错误",
+        },
         Some("email_taken") => "邮箱已注册",
         Some("phone_required") => "要求绑定手机号码",
         Some("failed_registration_discarded") => "注册受阻，已清理环境",

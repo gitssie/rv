@@ -518,6 +518,10 @@ fn contained(command: &mut Command, paths: &StorePaths) {
 pub(crate) fn python_command(paths: &StorePaths) -> Command {
     let mut command = Command::new(python(paths));
     contained(&mut command, paths);
+    // Both sides of the private JSON pipe use UTF-8, independently of Windows locale.
+    command
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8");
     command
 }
 fn uv_command(paths: &StorePaths, env: &Environment) -> Command {
@@ -673,7 +677,11 @@ mod tests {
         for file in [
             source.join("pyproject.toml"),
             source.join("uv.lock"),
-            source.parent().unwrap().join("zxtouch").join("pyproject.toml"),
+            source
+                .parent()
+                .unwrap()
+                .join("zxtouch")
+                .join("pyproject.toml"),
         ] {
             assert!(error.contains(&file.display().to_string()), "{error}");
         }
@@ -934,6 +942,54 @@ mod tests {
         assert!(!paths.database.exists());
     }
     #[test]
+    fn python_pipe_encoding_is_explicitly_utf8() {
+        let paths = StorePaths::in_dir(PathBuf::from("/rv-data"));
+        let command = python_command(&paths);
+        let vars = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new("PYTHONUTF8")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            vars.get(std::ffi::OsStr::new("PYTHONIOENCODING")),
+            Some(&Some(std::ffi::OsStr::new("utf-8")))
+        );
+    }
+    #[test]
+    #[ignore = "requires an installed Python; run explicitly under a legacy PYTHONIOENCODING"]
+    fn python_pipe_round_trips_unicode_with_legacy_host_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StorePaths::in_dir(dir.path().join("data"));
+        std::fs::create_dir_all(paths.root.join("runtime/tmp")).unwrap();
+        let executable = std::env::var_os("RV_TEST_PYTHON")
+            .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+        let mut setup = Command::new(executable);
+        contained(&mut setup, &paths);
+        let status = setup
+            .args(["-m", "venv", "--without-pip"])
+            .arg(paths.root.join("runtime/venv"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        stage_project(&paths, &Environment::default(), &AtomicBool::new(false)).unwrap();
+        let mut child = python_command(&paths).current_dir(runtime_project(&paths))
+            .args(["-u", "-c", "import json, sys; from vinted.rv_bridge import Pipe; Pipe().emit(json.load(sys.stdin))"])
+            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let expected = serde_json::json!({"type":"rpc", "value":{"note":"注册完成 · vérifié"}});
+        {
+            let mut input = child.stdin.take().unwrap();
+            serde_json::to_writer(&mut input, &expected).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let value: Value =
+            serde_json::from_slice(&output.stdout).expect("the host must receive UTF-8 JSON");
+        assert_eq!(value, expected);
+    }
+    #[test]
     fn all_managed_directories_stay_under_existing_data_root() {
         let p = StorePaths::in_dir(PathBuf::from("/rv-data"));
         let mut env = Environment::default();
@@ -953,7 +1009,7 @@ mod tests {
                 );
             }
             for (key, value) in command.get_envs() {
-                if key != "UV_COLOR" {
+                if key != "UV_COLOR" && key != "PYTHONUTF8" && key != "PYTHONIOENCODING" {
                     assert!(Path::new(value.unwrap()).starts_with(p.root.join("runtime")));
                 }
             }

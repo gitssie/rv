@@ -85,6 +85,23 @@ jobs:
           cargo test -p rv-registration --lib --locked
           if ($LASTEXITCODE -ne 0) { throw "Registration runtime tests failed" }
 
+      - name: Verify UTF-8 registration pipes under legacy Windows encodings
+        run: |
+          $registrationPreviousEncoding = $env:PYTHONIOENCODING
+          try {
+            foreach ($registrationLegacyEncoding in @('gbk', 'cp1252')) {
+              $env:PYTHONIOENCODING = $registrationLegacyEncoding
+              cargo test -p rv-registration --lib --locked python_pipe_round_trips_unicode_with_legacy_host_encoding -- --ignored
+              if ($LASTEXITCODE -ne 0) { throw "Registration UTF-8 pipe test failed for $registrationLegacyEncoding" }
+            }
+          } finally {
+            if ($null -eq $registrationPreviousEncoding) {
+              Remove-Item Env:PYTHONIOENCODING -ErrorAction SilentlyContinue
+            } else {
+              $env:PYTHONIOENCODING = $registrationPreviousEncoding
+            }
+          }
+
       - name: Build RV
         run: |
           cargo build --release --locked -p rv-app
