@@ -15,7 +15,7 @@ from . import BUNDLE_ID
 from .checkpoint import Checkpoint, CheckpointError
 from .pages import PageError
 from .ip_history import IPHistory
-from .registration_actions import RegistrationActions, RegistrationActionError
+from .registration_actions import RegistrationActions, RegistrationActionError, CODE_WAIT_SECONDS
 
 
 def prepare_username(value):
@@ -69,8 +69,8 @@ class RegistrationInputs:
 # State values remain stable checkpoint identifiers; the library owns all routing.
 BUDGETS = {"prepare_check":600,"prepare_resetwait":600,"prepare_ipbaseline":30,
            "register_launch":200,
-           "prepare_ipsubmit":125,"prepare_ipwait":180,"verify_fetch":200,
-           "backup_check":600,"backup_wait":600,"discard_check":600,"discard_wait":600}
+           "prepare_ipsubmit":125,"prepare_ipwait":180,"verify_fetch":CODE_WAIT_SECONDS,
+           "backup_check":600,"backup_wait":60,"discard_check":600,"discard_wait":600}
 
 
 CODE_INITIAL_WAIT = 10.
@@ -253,7 +253,16 @@ class RegistrationFlow(RegistrationActions,StateChart):
 
     # A fresh observation is required before every new input action.
     screen=(
-        register.to(register.register_username_back,cond="can_retry_username",before="_capture_page")
+        register.to(None,cond="page_action_ready",before="_capture_page",on="_handle_page_action")
+        | verify.to(None,cond="page_action_ready",before="_capture_page",on="_handle_page_action")
+        | post.to(None,cond="page_action_ready",before="_capture_page",on="_handle_page_action")
+        | register.to(None,cond="page_action_confirmed",before="_capture_page")
+        | verify.to(None,cond="page_action_confirmed",before="_capture_page")
+        | post.to(None,cond="page_action_confirmed",before="_capture_page")
+        | register.to(blocked,cond="page_human_verification",before=["_capture_page","_pause_for_human_verification"])
+        | verify.to(blocked,cond="page_human_verification",before=["_capture_page","_pause_for_human_verification"])
+        | post.to(blocked,cond="page_human_verification",before=["_capture_page","_pause_for_human_verification"])
+        | register.to(register.register_username_back,cond="can_retry_username",before="_capture_page")
         | register.register_launch.to(discard,cond="failed_round_welcome",before=["_capture_page","_begin_discard_policy"])
         | post.to(discard,cond="failed_round_welcome",before=["_capture_page","_begin_discard_policy"])
         | register.to(discard,cond="page_requires_discard",before=["_capture_page","_begin_discard_policy"])
@@ -285,7 +294,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | register.register_email_back.to(blocked,cond="registration_entry_visible",before="_email_taken_after_back")
         | register.register_submitted.to(blocked,cond="_expired",before="_timeout_failure")
         | register.register_submitted.to(None,cond="retry_submit_ready",before="_capture_page",on="_retry_submit")
-        | verify.verify_ready.to(blocked,cond="_expired",before="_timeout_failure")
+        | verify.verify_ready.to(discard,cond="code_wait_expired",before="_discard_missing_code")
         | verify.verify_ready.to(verify.verify_fetch,cond="_code_delay_elapsed",before="_capture_page")
         | verify.to(post,cond="page_post",before="_capture_page")
         | verify.verify_codeready.to(verify.verify_focus,cond="code_ready",before="_capture_page")
@@ -328,6 +337,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
 
     # Library error events handle both entry actions and background task exceptions.
     error_execution=(register.to(discard,cond="phone_required_error",before="_begin_discard_policy")
+        | verify.to(discard,cond="code_wait_expired",before="_discard_missing_code")
         | verify.to(discard,cond="phone_required_error",before="_begin_discard_policy")
         | post.to(discard,cond="phone_required_error",before="_begin_discard_policy")
         | idle.to(blocked,before="_record_error")
@@ -340,6 +350,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
     expired=(register.register_launch.to(register.register_restart,cond="launch_restart_due")
         | preparation.to(blocked,cond="_expired",before="_timeout_failure")
         | register.to(blocked,cond="_expired",before="_timeout_failure")
+        | verify.to(discard,cond="code_wait_expired",before="_discard_missing_code")
         | verify.to(blocked,cond="_expired",before="_timeout_failure")
         | post.to(blocked,cond="_expired",before="_timeout_failure")
         | backup.to(blocked,cond="_expired",before="_timeout_failure"))
@@ -396,13 +407,17 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | blocked.to(None,on="_cannot_resume")
     )
 
-    def __init__(self,device,inputs,checkpoint,*,on_progress=None,ui=None,saved=None,poll_interval=.5,auto_resume=False,history=None,stop_event=None,after_discard=None,start_at=None):
+    def __init__(self,device,inputs,checkpoint,*,on_progress=None,ui=None,saved=None,poll_interval=.5,auto_resume=False,history=None,stop_event=None,after_discard=None,start_at=None,page_handlers=None):
         if start_at not in (None,"prepare_ipbaseline") or (saved and start_at is not None):
             raise ValueError("Unsupported manual start node")
         if start_at and inputs.skip_ip_rotation:
             raise ValueError("Manual IP start requires rotation")
         self.device,self.inputs,self.checkpoint=device,inputs,checkpoint
+        self._backup_deadline=None
         self.on_progress=on_progress
+        self.page_handlers=dict(page_handlers or {})
+        if any(not isinstance(kind,str) or not callable(callback) for kind,callback in self.page_handlers.items()):
+            raise TypeError("Page handlers must map page kinds to callables")
         self.ui=ui if ui is not None else Interaction(device,BUNDLE_ID)
         self.page=None
         self.poll_interval=poll_interval
@@ -450,6 +465,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def on_invoke_post(self,ctx): return OCRWatch().run(ctx)
     def on_invoke_blocked(self,ctx):
         if self._can_auto_resume(): return timeout(RECOVERY_WAIT,on="resume").run(ctx)
+        # The backup deadline can expire while the blocked checkpoint is saved.
+        self._terminal.set()
 
     def _uses_retry_budget(self,code,phase,retryable_read=False):
         if retryable_read:return True
@@ -460,6 +477,11 @@ class RegistrationFlow(RegistrationActions,StateChart):
 
     def _recoverable_timeout(self,code,phase,retryable_read=False):
         if not self.auto_resume or self._fatal: return False
+        if phase=="backup_wait" and self._backup_deadline is not None:
+            if time.time()+RECOVERY_WAIT >= self._backup_deadline:return False
+            failure=self.data.get("failure") or {}
+            if failure.get("phase")=="backup_readback" and failure.get("details",{}).get("attempts",0)>=3:
+                return False
         if self._uses_retry_budget(code,phase,retryable_read):
             if phase=="prepare_ipwait" and not self.data["intents"].get("ip_change"):return False
             return self.data.get("query_retries",{}).get(phase,0)<3
@@ -496,11 +518,13 @@ class RegistrationFlow(RegistrationActions,StateChart):
         self.data["empty_field_reads"]={}
         budget=BUDGETS.get(state.value,90 if state.value.startswith("post_") else 60)
         self.data["deadline"]=time.time()+budget
+        if state.value=="backup_wait":
+            if self._backup_deadline is None:self._backup_deadline=self.data["deadline"]
+            self.data["deadline"]=self._backup_deadline
         if state.value=="verify_ready":
             self.data.setdefault("code_not_before",time.time()+CODE_INITIAL_WAIT)
-            self.data.setdefault("verification_deadline",time.time()+200)
         if state.value in ("verify_ready","verify_fetch"):
-            self.data["deadline"]=self.data.get("verification_deadline",time.time()+200)
+            self.data["deadline"]=self.data.setdefault("verification_deadline",time.time()+CODE_WAIT_SECONDS)
         if not self._fatal: self._save()
         if self.on_progress and not self._fatal:
             self.on_progress({"status":"blocked" if state.value=="blocked" else "completed" if state.value=="done" else "running",
@@ -513,6 +537,10 @@ class RegistrationFlow(RegistrationActions,StateChart):
 
     def _capture_page(self,page):
         self.page=page
+        for kind,receipt in list(self.data.get("page_actions",{}).items()):
+            if receipt.get("status")=="confirmed" and page.kind!=kind:
+                self.data["page_actions"].pop(kind)
+                self.data["intents"].pop("page_action_"+kind,None)
         self.data["ocr_observations"]=self.data.get("ocr_observations",0)+1
         streaks=self.data.setdefault("empty_field_reads",{})
         for name,label in (("username","Nom d'utilisateur"),("email","Adresse email"),("code","Saisis le code de vérification ici")):
@@ -634,9 +662,15 @@ class RegistrationFlow(RegistrationActions,StateChart):
                 and self.data.get("blurred",{}).get("email")
                 and self.data.get("terms_checked") and self.data.get("marketing_disabled"))
     def page_post(self,page): return page.kind in ("cookies","onboarding","home","profile")
+    def page_action_confirmed(self,page):
+        receipt=self.data.get("page_actions",{}).get(page.kind,{})
+        return receipt.get("status")=="confirmed"
+    def page_action_ready(self,page):
+        return page.kind in self.page_handlers and not self.page_action_confirmed(page)
+    def page_human_verification(self,page): return page.kind=="human_verification"
     def page_rejected(self,page):
         if self.state=="register_email_back" and self.page_email_taken(page):return False
-        return page.kind in ("foreign_profile","phone_required","validation_error","email_taken")
+        return page.kind in ("human_verification","foreign_profile","phone_required","validation_error","email_taken")
     def _field_still_empty(self,page,name,label):
         return (page.kind in (("verification","verification_uncertain") if name=="code" else ("form",)) and not self.edit_menu_visible(page)
                 and bool(self.data["ack"].get(name)) and page.has(label)
@@ -756,8 +790,6 @@ class RegistrationFlow(RegistrationActions,StateChart):
             self._read("identity",self.device.app_state.check_current_state,BUNDLE_ID,expected_idfv=current,timeout=30)
         elif phase.startswith(("register_","verify_","post_","backup_")):
             raise RegistrationActionError("registration_identity_missing")
-        if phase in ("verify_ready","verify_fetch") and self.data.get("verification_deadline",0)<=time.time():
-            self.data["verification_deadline"]=time.time()+200
         if phase in ("prepare_ipsubmit","prepare_ipwait"):
             self.data["ip_deadline"]=max(self.data.get("ip_deadline",0),time.time()+180)
         self.data.pop("failure",None)
@@ -811,6 +843,15 @@ class RegistrationFlow(RegistrationActions,StateChart):
         code="phone_required" if self.data.get("discard_reason")=="phone_required" else "failed_registration_discarded"
         self.data["failure"]={"code":code,"phase":"discarded"}
         self._save();self._terminal.set()
+
+    def code_wait_expired(self):
+        return (self.state in ("verify_ready","verify_fetch") and not self.data.get("code")
+                and time.time() >= self.data["verification_deadline"])
+
+    def _discard_missing_code(self):
+        self.data.update(discard_reason="verification_code_timeout",discard_email=True,
+                         discard_policy="discard_email")
+        self._save()
 
     def _begin_discard_policy(self):
         if self.page is not None:self.data["discard_reason"]=self.page.kind
@@ -897,17 +938,17 @@ class RegistrationFlow(RegistrationActions,StateChart):
         return result
 
 
-def run_registration(device,inputs,*,checkpoint_path=None,on_progress=None,checkpoint_store=None,history=None,stop_event=None,after_discard=None,start_at=None):
+def run_registration(device,inputs,*,checkpoint_path=None,on_progress=None,checkpoint_store=None,history=None,stop_event=None,after_discard=None,start_at=None,page_handlers=None):
     if start_at not in (None,"prepare_ipbaseline"):raise ValueError("Unsupported manual start node")
     if start_at and inputs.skip_ip_rotation:raise ValueError("Manual IP start requires rotation")
     if not isinstance(inputs,RegistrationInputs): raise TypeError("Expected RegistrationInputs")
     inputs.validate()
     checkpoint=checkpoint_store if checkpoint_store is not None else Checkpoint.create(checkpoint_path)
     with checkpoint.locked():
-        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,auto_resume=True,history=history,stop_event=stop_event,after_discard=after_discard,start_at=start_at).run()
+        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,auto_resume=True,history=history,stop_event=stop_event,after_discard=after_discard,start_at=start_at,page_handlers=page_handlers).run()
 
 
-def resume_registration(device,checkpoint_path,*,on_progress=None,checkpoint_store=None,history=None,stop_event=None):
+def resume_registration(device,checkpoint_path,*,on_progress=None,checkpoint_store=None,history=None,stop_event=None,page_handlers=None):
     checkpoint=checkpoint_store if checkpoint_store is not None else Checkpoint(checkpoint_path)
     with checkpoint.locked():
         saved=checkpoint.load()
@@ -918,4 +959,4 @@ def resume_registration(device,checkpoint_path,*,on_progress=None,checkpoint_sto
             inputs=RegistrationInputs(**values)
             if inputs.username!=values.get("username"): raise ValueError
         except (KeyError,TypeError,ValueError): raise CheckpointError("Invalid saved registration inputs") from None
-        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,saved=saved,auto_resume=True,history=history,stop_event=stop_event).run()
+        return RegistrationFlow(device,inputs,checkpoint,on_progress=on_progress,saved=saved,auto_resume=True,history=history,stop_event=stop_event,page_handlers=page_handlers).run()

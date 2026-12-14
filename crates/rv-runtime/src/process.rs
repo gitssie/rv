@@ -17,7 +17,7 @@ pub(crate) fn terminate(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
-struct Reap {
+pub(crate) struct Reap {
     child: Child,
     cleaned: bool,
     #[cfg(windows)]
@@ -41,6 +41,39 @@ impl Drop for Reap {
     }
 }
 
+impl Reap {
+    pub(crate) fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+pub(crate) fn spawn(command: &mut Command) -> Result<Reap, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000 | 0x00000200 | 0x00000004);
+    }
+    #[allow(unused_mut)] // Windows attaches the job after spawning.
+    let mut child = Reap {
+        child: command
+            .spawn()
+            .map_err(|_| "无法启动环境准备命令，请检查可执行文件和网络")?,
+        cleaned: false,
+        #[cfg(windows)]
+        job: None,
+    };
+    #[cfg(windows)]
+    {
+        child.job = Some(crate::windows_job::Job::attach_and_resume(&child.child)?);
+    }
+    Ok(child)
+}
+
 fn detail(line: &str) -> Option<String> {
     let mut words = line.split_whitespace();
     let action = words.next()?;
@@ -61,7 +94,7 @@ fn detail(line: &str) -> Option<String> {
         _ => None,
     }
 }
-pub(crate) fn run(
+pub fn run(
     command: &mut Command,
     cancel: &AtomicBool,
     timeout: Duration,
@@ -74,28 +107,7 @@ pub(crate) fn run(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000 | 0x00000200 | 0x00000004);
-    }
-    let mut child = Reap {
-        child: command
-            .spawn()
-            .map_err(|_| "无法启动环境准备命令，请检查可执行文件和网络")?,
-        cleaned: false,
-        #[cfg(windows)]
-        job: None,
-    };
-    #[cfg(windows)]
-    {
-        child.job = Some(crate::windows_job::Job::attach_and_resume(&child.child)?);
-    }
+    let mut child = spawn(command)?;
     let output = child.child.stdout.take().ok_or("命令输出管道不可用")?;
     let errors = child.child.stderr.take().ok_or("命令进度管道不可用")?;
     let reader = std::thread::spawn(move || {

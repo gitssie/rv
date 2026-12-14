@@ -152,3 +152,37 @@ fn credential_id(req: &ConnectRequest) -> ConnectionId {
         ))
     })
 }
+
+const MAINTENANCE: &str = "settings.remote-maintenance";
+
+impl StorePaths {
+    pub fn maintenance_config(&self) -> Result<Option<zeroize::Zeroizing<String>>, StoreError> {
+        let encrypted: Option<Vec<u8>> = self
+            .connections
+            .checkout(&self.database)?
+            .query_row(
+                "SELECT encrypted FROM credentials WHERE id=?1",
+                [MAINTENANCE],
+                |row| row.get(0),
+            )
+            .optional()?;
+        encrypted
+            .map(|data| {
+                String::from_utf8(unseal(MAINTENANCE, data)?)
+                    .map(zeroize::Zeroizing::new)
+                    .map_err(|_| StoreError::Credential("无法读取隧道配置".into()))
+            })
+            .transpose()
+    }
+
+    pub fn save_maintenance_config(&self, text: &str) -> Result<(), StoreError> {
+        let db = self.connections.checkout(&self.database)?;
+        if text.is_empty() {
+            db.execute("DELETE FROM credentials WHERE id=?1", [MAINTENANCE])?;
+        } else {
+            db.execute("INSERT INTO credentials(id, encrypted) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET encrypted=excluded.encrypted",
+                params![MAINTENANCE,seal(MAINTENANCE,text.as_bytes())?])?;
+        }
+        Ok(())
+    }
+}

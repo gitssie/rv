@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
 import unicodedata
+import re
 from zxtouch.interaction import Element
 from .labels import variants
 
@@ -28,6 +29,26 @@ class PageError(RuntimeError):
     def __init__(self,code):
         super().__init__(code)
         self.error_code=code
+
+
+def keyword_cues(elements):
+    words=[]
+    for element in elements:
+        text=''.join(c for c in unicodedata.normalize('NFKD',element.text.casefold())
+                     if not unicodedata.combining(c))
+        words.extend(word.replace('rn','m').replace('0','o')
+                     for word in re.findall(r'[a-z0-9]+',text))
+
+    def mentions(*stems):
+        for word in words:
+            for stem in stems:
+                if word.startswith(stem):return True
+                if min(len(word),len(stem))<5 or abs(len(word)-len(stem))>1:continue
+                edits=sum(max(i2-i1,j2-j1) for tag,i1,i2,j1,j2 in
+                          SequenceMatcher(None,word,stem,autojunk=False).get_opcodes() if tag!='equal')
+                if edits<=1:return True
+        return False
+    return mentions
 
 
 @dataclass(frozen=True)
@@ -178,8 +199,21 @@ class Page:
         return Element("Retour",.058*width,heading.y,.035*width,heading.height)
 
     @cached_property
+    def human_verification(self):
+        # Match independent semantic cues, not a whole localized sentence.
+        # Strip accents while preserving word boundaries; OCR boxes may wrap.
+        mentions=keyword_cues(self.elements)
+
+        return (mentions('human','humain') and
+                mentions('slide','drag','swipe','gliss','deplac') and
+                mentions('right','droite'))
+
+    @cached_property
     def kind(self):
         labels=self.labels
+        # An overlay must take precedence over any underlying registration form.
+        if self.human_verification:
+            return "human_verification"
         if self.account_blocked():
             return "account_blocked"
         if (self.has("Ta session a été bloquée") and

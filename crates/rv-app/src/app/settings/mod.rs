@@ -2,6 +2,7 @@
 mod apple_accounts;
 mod decisions;
 mod general;
+mod maintenance;
 mod tasks;
 use super::{AddressBookApp, Modal};
 use gpui::*;
@@ -23,9 +24,11 @@ pub(super) enum SettingsPage {
     Tasks,
     OfferRules,
     Python,
+    Maintenance,
 }
 pub(super) struct SettingsState {
     pub page: Option<SettingsPage>,
+    maintenance: maintenance::View,
     pub revision: u64,
     apple_accounts: apple_accounts::AppleAccountsView,
     tasks: tasks::TasksView,
@@ -42,6 +45,7 @@ impl SettingsState {
     ) -> Self {
         Self {
             page: None,
+            maintenance: maintenance::View::new(window, cx),
             apple_accounts: apple_accounts::AppleAccountsView::new(paths, window, cx),
             tasks: tasks::TasksView::new(window, cx),
             decisions: decisions::DecisionsView::new(window, cx),
@@ -274,6 +278,7 @@ impl AddressBookApp {
             self.focus.focus(window, cx);
         }
         match page {
+            SettingsPage::Maintenance => self.render_maintenance(window, cx),
             SettingsPage::General => self.render_general_settings(cx),
             SettingsPage::Python => self.render_registration_environment(cx),
             SettingsPage::Proxies => self.render_proxy_manager(window, cx),
@@ -373,6 +378,18 @@ impl AddressBookApp {
                     })
                 }
             })));
+        let maintenance = SettingPage::new("USB 隧道")
+            .icon(crate::assets::FunctionIcon::Smartphone)
+            .resettable(false)
+            .header_style(&StyleRefinement::default().hidden())
+            .group(SettingGroup::new().item(SettingItem::render({
+                let owner = owner.clone();
+                move |_, window, cx| {
+                    owner.update(cx, |this, cx| {
+                        this.render_settings_content(SettingsPage::Maintenance, window, cx)
+                    })
+                }
+            })));
         let accounts = SettingPage::new("Apple ID")
             .icon(crate::assets::FunctionIcon::Apple)
             .resettable(false)
@@ -412,6 +429,7 @@ impl AddressBookApp {
                             SettingsPage::Tasks => 3,
                             SettingsPage::OfferRules => 4,
                             SettingsPage::Python => 5,
+                            SettingsPage::Maintenance => 6,
                         },
                         group_ix: None,
                     })
@@ -420,7 +438,8 @@ impl AddressBookApp {
                     .page(accounts)
                     .page(tasks)
                     .page(offer_rules)
-                    .page(python),
+                    .page(python)
+                    .page(maintenance),
             )
             .into_any_element()
     }

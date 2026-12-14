@@ -235,3 +235,18 @@ fn executable_relative_data_stays_with_the_program_directory() {
     assert_eq!(paths.thumbs, paths.root.join("thumbs"));
     assert!(!paths.root.exists(), "resolving paths does not create or move data");
 }
+
+#[test]
+fn maintenance_config_is_encrypted_replaceable_and_removable() {
+    let (book, _dir) = book();
+    let paths = book.paths();
+    assert!(paths.maintenance_config().unwrap().is_none());
+    paths.save_maintenance_config("original").unwrap();
+    paths.save_maintenance_config("replacement").unwrap();
+    assert_eq!(paths.maintenance_config().unwrap().unwrap().as_str(), "replacement");
+    let stored: Vec<u8> = paths.connections.checkout(&paths.database).unwrap()
+        .query_row("SELECT encrypted FROM credentials", [], |row| row.get(0)).unwrap();
+    assert!(!stored.windows(11).any(|w| w == b"replacement"));
+    paths.save_maintenance_config("").unwrap();
+    assert!(paths.maintenance_config().unwrap().is_none());
+}

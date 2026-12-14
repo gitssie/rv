@@ -19,7 +19,7 @@ LABELS = {
     "et avoir au moins 18 ans.": ("and am at least 18 years old.", "and are at least 18 years old.", "at least 18 years old.", "18 years old or older."),
     "Je souhaite recevoir": ("I'd like to receive", "I would like to receive", "I want to receive"),
     "de Vinted.": ("from Vinted.", "Vinted via email.", "Vinted by email."),
-    "Saisis le code de vérification ici": ("Enter verification code here", "Enter the verification code here", "Enter verification code", "Enter the code"),
+    "Saisis le code de vérification ici": ("Please enter verification code here", "Enter verification code here", "Enter the verification code here", "Enter verification code", "Enter the code"),
     "Saisis le code de vérification": ("Enter the verification code", "Enter verification code"),
     "à cette adresse e-mail :": ("to this email address:", "to this e-mail address:"),
     "Vérifier": ("Verify",),

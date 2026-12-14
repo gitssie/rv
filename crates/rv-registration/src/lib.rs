@@ -1,10 +1,7 @@
 //! Host adapter only. Python's StateChart remains the workflow authority.
 pub mod environment;
 pub mod import;
-mod process;
 pub mod runner;
-#[cfg(windows)]
-mod windows_job;
 use rv_core::ConnectionId;
 use std::{
     collections::HashSet,

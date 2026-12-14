@@ -5,6 +5,8 @@
 恢复沿用原检查点，是否能继续由引擎检查。
 详见 [注册模块与运行环境](docs/registration-workflow.md)。
 
+设置 → [USB 隧道](docs/remote-maintenance.md) 可安装运行环境、导入配置并选择 USB 手机。只有手动开启后才允许远程访问。
+
 <img src="assets/app-icon.png" width="128" height="128" alt="RV app icon" align="right">
 
 A native desktop VNC viewer written in Rust with [GPUI](https://www.gpui.rs/). Direct RFB (RFC 6143) connections, address-book chrome, and a session toolbar inspired by RealVNC Classic Viewer / Connect Viewer — original branding, not a RealVNC product.

@@ -82,7 +82,7 @@ jobs:
         run: |
           cargo test -p rv-core --locked
           if ($LASTEXITCODE -ne 0) { throw "Storage tests failed" }
-          cargo test -p rv-registration --lib --locked
+          cargo test -p rv-registration -p rv-runtime --lib --locked
           if ($LASTEXITCODE -ne 0) { throw "Registration runtime tests failed" }
 
       - name: Verify UTF-8 registration pipes under legacy Windows encodings

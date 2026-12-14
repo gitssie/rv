@@ -6446,6 +6446,7 @@ dependencies = [
  "rv-gpui-chat",
  "rv-photo",
  "rv-registration",
+ "rv-runtime",
  "rv-session",
  "serde_json",
  "smallvec",
@@ -6572,16 +6573,27 @@ dependencies = [
 name = "rv-registration"
 version = "0.2.0"
 dependencies = [
- "libc",
  "rv-business",
  "rv-core",
+ "rv-runtime",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "rv-runtime"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "libc",
+ "ring",
+ "tempfile",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
