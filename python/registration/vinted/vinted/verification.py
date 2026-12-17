@@ -28,6 +28,15 @@ _HTML_CODE = re.compile(
     r'<!--\s*Code\s*-->\s*<tr\b[^>]*>\s*<td\b[^>]*>\s*([0-9]{6})\s*</td>', re.I)
 
 
+def _text_codes(body):
+    candidates=set(_LABEL.findall(body))
+    # The sender/brand is stable across locales; the surrounding prose is not.
+    # Only isolated six-digit lines qualify, never dates, URLs or longer IDs.
+    if re.search(r"\bvinted\b",body,re.I):
+        candidates.update(re.findall(r"(?m)^[ \t]*([0-9]{6})[ \t]*\r?$",body))
+    return candidates
+
+
 def _html_codes(body):
     """Decode the provider's JSON string without executing JavaScript."""
     documents = [body]
@@ -40,11 +49,20 @@ def _html_codes(body):
     for document in documents:
         document = html.unescape(document)
         visible = re.sub(r'<(script|style)\b[^>]*>.*?</\1\s*>', ' ', document, flags=re.I | re.S)
+        visible = re.sub(r'<(?:br\b[^>]*|/(?:p|div|tr|td|h[1-6]|li)\s*)>', '\n', visible, flags=re.I)
         visible = re.sub(r'<[^>]+>', ' ', visible)
-        candidates.update(_LABEL.findall(visible))
+        candidates.update(_text_codes(visible))
         clean=re.sub(r'<(script|style)\b[^>]*>.*?</\1\s*>',' ',document,flags=re.I|re.S)
         candidates.update(re.findall(r'>\s*([0-9]{6})\s*<',clean))
     return candidates
+
+
+def _body_codes(body):
+    # A mail sender's <address> is not HTML. Route actual markup through the
+    # visible-content parser so script/style numbers cannot become candidates.
+    if re.search(r'<(?:!doctype|/?(?:html|body|div|p|table|tr|td|span|script|style|br|h[1-6]))(?:\s|>|/)',body,re.I):
+        return _html_codes(body)
+    return _text_codes(body)
 
 
 def extract_code(body):
@@ -56,7 +74,7 @@ def extract_code(body):
         value = json.loads(body)
     except (ValueError, TypeError):
         value = None
-        candidates.update(_html_codes(body) if '<' in body else _LABEL.findall(body))
+        candidates.update(_body_codes(body))
     nodes = [value]
     if isinstance(value, dict):
         nodes.extend(value.get(k) for k in ("data", "result"))
@@ -65,7 +83,7 @@ def extract_code(body):
             if _CODE.fullmatch(node):
                 candidates.add(node)
             else:
-                candidates.update(_LABEL.findall(node))
+                candidates.update(_body_codes(node))
         elif isinstance(node, dict):
             for key in ("code", "verification_code", "verificationCode", "otp"):
                 candidate = node.get(key)
@@ -74,7 +92,7 @@ def extract_code(body):
             for key in ("message", "text", "body", "content", "sms"):
                 candidate = node.get(key)
                 if isinstance(candidate, str):
-                    candidates.update(_LABEL.findall(candidate))
+                    candidates.update(_body_codes(candidate))
     if len(candidates) != 1:
         raise VerificationError("No unique six-digit verification code in response")
     return candidates.pop()

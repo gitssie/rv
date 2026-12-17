@@ -246,7 +246,7 @@ class RegistrationActions:
     def _back_for_taken_email(self,event=None):
         page=self._observe()
         if self.registration_entry_visible(page):return
-        if not self.page_email_taken(page):
+        if page.kind!="email_taken":
             raise RegistrationActionError("email_back_page_changed")
         self._tap_registration_back(page,"email_back",target=page.taken_email_back_target)
 
@@ -498,6 +498,14 @@ class RegistrationActions:
         self._tap("Plus tard")
         if self.state.endswith("_focus"):
             self._observe();self.send("refocus")
+
+    def _continue_tracking(self, event=None):
+        if self._observe().kind != "tracking_prompt":return
+        if self.data.get("tracking_continue_intent"):return
+        target=self.page.tracking_continue
+        self.data["tracking_continue_intent"]=True
+        self._intent("tracking_continue")
+        self.ui.tap_element(target,self.page.frame)
 
     def _accept_cookies(self, event=None):
         if self._observe().kind == "cookies": self._tap("Accepter tout")

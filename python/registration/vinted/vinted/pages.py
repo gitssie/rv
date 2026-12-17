@@ -151,7 +151,22 @@ class Page:
             for candidate in candidates for title in titles)
 
     @cached_property
+    def email_taken(self):
+        # Read warning subjects and rejection cues together, including wrapped
+        # OCR. Field labels from the rest of the form are not rejection proof.
+        for text in self.notice_windows:
+            if any(other in text for other in ('utilisateur','utillsateur','username','usernarne','password','motdepasse')):
+                continue
+            if not any(subject in text for subject in ('email','emaii','adressemail','mailaddress')):
+                continue
+            if any(marker in text for marker in ('deja','already','existe')) and any(
+                    marker in text for marker in ('utilis','enregistr','existe','registered','taken','used','inuse')):
+                return True
+        return False
+
+    @cached_property
     def username_taken(self):
+        if self.email_taken:return False
         texts=[normalized(e.text).removeprefix("o") for e in self.elements]
         combined="".join(texts)
         if not any(marker in combined for marker in ("dej","exis","alread","tak","used")):
@@ -209,6 +224,25 @@ class Page:
                 mentions('right','droite'))
 
     @cached_property
+    def tracking_prompt(self):
+        mentions=keyword_cues(self.elements)
+        return (mentions('personnalis', 'personaliz', 'personalised')
+                and mentions('suivi', 'tracking')
+                and mentions('accept', 'allow'))
+
+    @property
+    def tracking_continue(self):
+        if not self.tracking_prompt:raise PageError("tracking_prompt_missing")
+        width,height=self.frame['width'],self.frame['height']
+        candidates=[e for e in self.elements
+            if .75*height < e.y < .97*height
+            and abs(e.x+e.width/2-width/2)<.2*width
+            and any(SequenceMatcher(None,normalized(e.text),label,autojunk=False).ratio()>=.75
+                    for label in ('continuer','continue'))]
+        if len(candidates)!=1:raise PageError("target_not_unique")
+        return candidates[0]
+
+    @cached_property
     def kind(self):
         labels=self.labels
         # An overlay must take precedence over any underlying registration form.
@@ -221,11 +255,7 @@ class Page:
                  self.starts("Désactiver ton VPN") or self.starts("Adresse IP"))):
             return "ip_blocked"
         if self.all("Plus tard","Enregistrer le mot de passe"): return "save_password"
-        email_taken_messages=(
-            "Cette adresse e-mail est déjà enregistrée sur Vinted",
-            "This email address is already registered on Vinted",
-        )
-        if any(self.notice(message) for message in email_taken_messages):
+        if self.email_taken:
             return "email_taken"
         if self.username_taken:return "validation_error"
         if any(any(word in normalized(text) for word in ("dejautilise", "existedeja", "incorrect", "alreadyinuse", "alreadytaken", "alreadyregistered", "invalidcode")) for text in labels): return "validation_error"
@@ -241,6 +271,7 @@ class Page:
             known_name=bool(self.username) and any(''.join(e.text.split()).casefold()==self.username.casefold()
                                                   for e in self.elements)
             return "profile" if names or known_name else "profile_uncertain"
+        if self.tracking_prompt: return "tracking_prompt"
         if self.has("Accepter tout"): return "cookies"
         if self.has("Ajouter un article") and (self.all("Ta communauté","t'attend !") or
                                               self.notice("Ta communauté t'attend !")): return "onboarding"

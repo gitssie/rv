@@ -191,9 +191,11 @@ class RegistrationFlow(RegistrationActions,StateChart):
     class post(State.Compound):
         post_inspect=_state(initial=True)
         post_cookies=_state(action="_accept_cookies")
+        post_tracking=_state(action="_continue_tracking")
         post_onboarding=_state(action="_close_onboarding")
         post_home=_state(action="_open_profile")
         post_profile=_state()
+        post_inspect.to(post_tracking,cond="current_tracking")
         post_inspect.to(post_cookies,cond="current_cookies")
         post_inspect.to(post_onboarding,cond="current_onboarding")
         post_inspect.to(post_home,cond="current_home")
@@ -290,7 +292,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | register.register_marketing.to(register.register_submitted,cond="form_confirmed",before="_capture_page")
         | register.register_submitted.to(verify,cond="page_verification",before="_capture_page")
         | register.register_submitted.to(post,cond="page_post",before="_capture_page")
-        | register.register_submitted.to(register.register_email_back,cond="page_email_taken",before="_capture_page")
+        | register.to(register.register_email_back,cond="page_email_taken",before="_capture_page")
         | register.register_email_back.to(blocked,cond="registration_entry_visible",before="_email_taken_after_back")
         | register.register_submitted.to(blocked,cond="_expired",before="_timeout_failure")
         | register.register_submitted.to(None,cond="retry_submit_ready",before="_capture_page",on="_retry_submit")
@@ -302,6 +304,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | verify.verify_filled.to(None,cond="code_menu_visible",before="_capture_page",on="_dismiss_code_menu")
         | verify.verify_filled.to(verify.verify_submitted,cond="code_visible",before="_capture_page")
         | verify.verify_submitted.to(None,cond="retry_code_submit_ready",before="_capture_page",on="_retry_code_submit")
+        | post.post_tracking.to(post.post_inspect,cond="left_tracking",before="_capture_page")
         | post.post_cookies.to(post.post_inspect,cond="left_cookies",before="_capture_page")
         | post.post_onboarding.to(post.post_inspect,cond="left_onboarding",before="_capture_page")
         | post.post_home.to(post.post_inspect,cond="left_home",before="_capture_page")
@@ -398,6 +401,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         | blocked.to(verify.verify_filled,cond=_resuming("verify_filled"),before="_resume_guard")
         | blocked.to(verify.verify_submitted,cond=_resuming("verify_submitted"),before="_resume_guard")
         | blocked.to(post.post_inspect,cond=_resuming("post_inspect"),before="_resume_guard")
+        | blocked.to(post.post_tracking,cond=_resuming("post_tracking"),before="_resume_guard")
         | blocked.to(post.post_cookies,cond=_resuming("post_cookies"),before="_resume_guard")
         | blocked.to(post.post_onboarding,cond=_resuming("post_onboarding"),before="_resume_guard")
         | blocked.to(post.post_home,cond=_resuming("post_home"),before="_resume_guard")
@@ -608,7 +612,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def resume_username_retry(self):
         return (self.data.get("resume_state")=="register_username_back" or
                 (self.data.get("resume_state")=="register_username" and
-                 self.data.get("failure",{}).get("code")=="validation_error"))
+                 self.data.get("failure",{}).get("code")=="validation_error" and
+                 self.data.get("failure",{}).get("rejected_field")=="username"))
     def _prepare_username_retry(self):
         if self.data.get("username_retry_pending"):return
         if self.data["intents"].get("submit_registration"):
@@ -647,7 +652,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
     def recovered_form(self,page): return bool(self.data.get("ip_recovery")) and self.page_form(page)
     def recovered_empty_form(self,page): return self.recovered_form(page) and page.has("Nom d'utilisateur")
     def page_email_choice(self,page): return page.kind=="email_choice"
-    def page_email_taken(self,page): return page.kind=="email_taken"
+    def page_email_taken(self,page): return page.kind=="email_taken" and self.state!="register_email_back"
     def registration_entry_visible(self,page): return page.kind in ("welcome","email_choice")
     def resume_email_back(self):
         return (self.data.get("resume_state")=="register_email_back"
@@ -661,7 +666,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
                 and all(self.data["ack"].get(name) for name in ("username","email","password"))
                 and self.data.get("blurred",{}).get("email")
                 and self.data.get("terms_checked") and self.data.get("marketing_disabled"))
-    def page_post(self,page): return page.kind in ("cookies","onboarding","home","profile")
+    def page_post(self,page): return page.kind in ("cookies","tracking_prompt","onboarding","home","profile")
     def page_action_confirmed(self,page):
         receipt=self.data.get("page_actions",{}).get(page.kind,{})
         return receipt.get("status")=="confirmed"
@@ -669,7 +674,7 @@ class RegistrationFlow(RegistrationActions,StateChart):
         return page.kind in self.page_handlers and not self.page_action_confirmed(page)
     def page_human_verification(self,page): return page.kind=="human_verification"
     def page_rejected(self,page):
-        if self.state=="register_email_back" and self.page_email_taken(page):return False
+        if self.state=="register_email_back" and page.kind=="email_taken":return False
         return page.kind in ("human_verification","foreign_profile","phone_required","validation_error","email_taken")
     def _field_still_empty(self,page,name,label):
         return (page.kind in (("verification","verification_uncertain") if name=="code" else ("form",)) and not self.edit_menu_visible(page)
@@ -705,6 +710,8 @@ class RegistrationFlow(RegistrationActions,StateChart):
 
     def code_menu_visible(self,page): return not self.page_rejected(page) and bool(self.data["ack"].get("code")) and self.edit_menu_visible(page)
     def save_popup_ready(self,page): return page.kind=="save_password" and not self.data.get("save_popup_pending")
+    def current_tracking(self): return self.page is not None and self.page.kind=="tracking_prompt"
+    def left_tracking(self,page): return page.kind not in ("tracking_prompt","save_password")
     def left_cookies(self,page): return page.kind not in ("cookies","save_password")
     def left_onboarding(self,page): return page.kind not in ("onboarding","save_password")
     def left_home(self,page): return page.kind not in ("home","save_password")
@@ -738,6 +745,10 @@ class RegistrationFlow(RegistrationActions,StateChart):
                            ocr_observations=self.data.get("ocr_observations",0))
         if isinstance(error,AppStateCheckError):
             failure.update(failed_checks=error.failed_checks,details=error.details,operation_completed=error.operation_completed)
+        if self.page is not None and self.page.username_taken:
+            failure["rejected_field"]="username"
+        elif self.page is not None and self.page.kind=="email_taken":
+            failure["rejected_field"]="email"
         self.data["failure"]=failure
         if failure["code"] in TRANSIENT_OCR_ERRORS:
             counts=self.data.setdefault("ocr_recoveries",{})

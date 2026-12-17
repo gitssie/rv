@@ -9,12 +9,12 @@
     "vinted/vinted/labels.py": "441811e6949df813205f2f0c3e3218f8197be4b284a748f911ee48c038d64cf3",
     "vinted/vinted/lifecycle.py": "83d4060b57b4b133763105e01ca3f2f7fd525a89b8a61fc681cc382ee261e976",
     "vinted/vinted/network.py": "7b1ecddbdd513d6f95bf37b759e7f7ce8af207734231e6e6da9f6723e2417060",
-    "vinted/vinted/pages.py": "df99b768a029f05e5c4a71f1d7310742b23514cf44339c5c6b5e35a5d073530b",
-    "vinted/vinted/registration.py": "4a3ba701556477f223e824810f8ef5cf90fbe5ec6ed8dfdeafe7ccb1366f9b41",
-    "vinted/vinted/registration_actions.py": "98a2febfab7a5127e2b086c2bab326aa6f4aac8c1ee77654a62aab0188f83f56",
+    "vinted/vinted/pages.py": "17377b07f731d013e6ed044e54277affd792fd6dbe5fe67a7682583bb89b95c0",
+    "vinted/vinted/registration.py": "d8c83dfccec311bb1b7164a0afe88062e96eb5516de25e73d22afc0034fa451e",
+    "vinted/vinted/registration_actions.py": "45f1ceb5e68490afc83ad72a49bb849bf872a2be23c8e4febfaf465284ebede1",
     "vinted/vinted/retry.py": "0c6966ec5541ee867776ec679a7a2627cab16ef2fdee2c651c1f823c78c0c438",
     "vinted/vinted/rv_bridge.py": "1a308d167fb0aa2e744130f0285f90a28b8d9624e579be58ba782fd86e09a488",
-    "vinted/vinted/verification.py": "eda543ec5713b43fd33059eb0b4f1b9a87562f8b82b9d104432f86054ca32e76",
+    "vinted/vinted/verification.py": "effa4de724bba0844249e67ed488c18596a3996ccf96e3b90d63db96a8b28245",
     "zxtouch/LICENSE.upstream": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "zxtouch/pyproject.toml": "7612cfa83edd6dd768ea2d11c1460aced23f04d1058cae4fd6b3987976529a8d",
     "zxtouch/zxtouch/__init__.py": "97d0baac3f007d7811fd907d5c829b8bbb6642040fcb1b73333aee53d79c50b2",
@@ -41,7 +41,7 @@
   "format_version": 1,
   "packages": {
     "vinted": {
-      "revision": "f5a44e5764c053b7266aacd67d4484d06043395c",
+      "revision": "6c759bf12700ff1788db9f5c5c5b983af8383730",
       "version": "0.1.0"
     },
     "zxtouch": {
@@ -49,5 +49,5 @@
       "version": "0.1.0"
     }
   },
-  "resource_id": "9e4faf0454797a3d2fcb395c0f65a51ab064e4f42d632ce8e592779dcf8a302e"
+  "resource_id": "2a0408ba0496c95c75cf940d3b4a967b2ff26810f81f98c237e6c83a60eb2718"
 }
