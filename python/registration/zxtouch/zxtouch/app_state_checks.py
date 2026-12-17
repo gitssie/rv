@@ -147,7 +147,8 @@ def _readback(client, bundle_id, phase, deadline, predicate, *, operation_id=Non
             break
         if attempt < attempt_limit - 1:
             read_deadline = min(deadline, settle_deadline) if settle_deadline is not None else deadline
-            time.sleep(min(1. if old_identity_only else .25, max(0, read_deadline - time.monotonic())))
+            interval = 1. if old_identity_only or phase == "backup_readback" else .25
+            time.sleep(min(interval, max(0, read_deadline - time.monotonic())))
     raise AppStateCheckError(phase, failed, operation_id=operation_id,
                              operation_completed=completed, details={**details, "attempts": attempt + 1}) from cause
 

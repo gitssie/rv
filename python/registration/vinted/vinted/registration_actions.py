@@ -9,6 +9,7 @@ from .verification import validate_code_url, wait_for_code
 from .retry import read_call, read_operation
 
 CODE_SUBMIT_RETRY_WAIT = 15.
+CODE_WAIT_SECONDS = 180.
 
 def ui_action(callback):
     @wraps(callback)
@@ -27,6 +28,30 @@ class RegistrationActionError(RuntimeError):
 
 
 class RegistrationActions:
+    @ui_action
+    def _handle_page_action(self,page):
+        """Run an injected UI adapter; routing and registration stay in this engine."""
+        records=self.data.setdefault('page_actions',{})
+        if page.kind in records:
+            raise RegistrationActionError('page_action_replay_blocked',outcome_unknown=True)
+        # A pending record survives recovery even when ordinary form intents reset.
+        records[page.kind]={'status':'pending'}
+        self._intent('page_action_'+page.kind)
+        try:
+            receipt=self.page_handlers[page.kind](page,self.ui)
+        except Exception as error:
+            raise RegistrationActionError('page_action_outcome_unknown',outcome_unknown=True) from error
+        if not isinstance(receipt,dict) or receipt.get('verified') is not True:
+            raise RegistrationActionError('page_action_not_confirmed',outcome_unknown=True)
+        observed=self._observe()
+        records[page.kind]={'status':'confirmed','observed_page':observed.kind}
+        self._save()
+
+    def _pause_for_human_verification(self):
+        # Read-only handoff. No UI mutation or intent is dispatched; the blocked
+        # state's existing entry callbacks persist the resumable checkpoint.
+        self._record_error(RegistrationActionError("human_verification_required"))
+
     def _read(self,kind,callback,*args,**kwargs):
         return read_call(kind,callback,*args,**kwargs)
 
@@ -141,7 +166,7 @@ class RegistrationActions:
 
     def _continue_after_ip(self,event=None):
         if self.page.kind=="verification":
-            self.data["verification_deadline"]=time.time()+200
+            self.data.setdefault("verification_deadline",time.time()+CODE_WAIT_SECONDS)
         if self.page.kind=="form":
             for key in ("submit_registration","submit_code"):
                 self.data["intents"].pop(key,None)
@@ -221,7 +246,7 @@ class RegistrationActions:
     def _back_for_taken_email(self,event=None):
         page=self._observe()
         if self.registration_entry_visible(page):return
-        if not self.page_email_taken(page):
+        if page.kind!="email_taken":
             raise RegistrationActionError("email_back_page_changed")
         self._tap_registration_back(page,"email_back",target=page.taken_email_back_target)
 
@@ -406,7 +431,7 @@ class RegistrationActions:
 
     def _fetch_code(self, event=None):
         if self.data.get("code"): return self.data["code"]
-        return wait_for_code(self.inputs.code_url,timeout=min(200,self._remaining()),poll_interval=10)
+        return wait_for_code(self.inputs.code_url,timeout=self._remaining(),poll_interval=10)
 
     def _fill_code(self, event=None):
         self._fill("code","Saisis le code de vérification ici",self.data["code"])
@@ -473,6 +498,14 @@ class RegistrationActions:
         self._tap("Plus tard")
         if self.state.endswith("_focus"):
             self._observe();self.send("refocus")
+
+    def _continue_tracking(self, event=None):
+        if self._observe().kind != "tracking_prompt":return
+        if self.data.get("tracking_continue_intent"):return
+        target=self.page.tracking_continue
+        self.data["tracking_continue_intent"]=True
+        self._intent("tracking_continue")
+        self.ui.tap_element(target,self.page.frame)
 
     def _accept_cookies(self, event=None):
         if self._observe().kind == "cookies": self._tap("Accepter tout")

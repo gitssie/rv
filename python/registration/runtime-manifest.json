@@ -6,21 +6,21 @@
     "vinted/vinted/__main__.py": "cbb127b0757d1c45aeed135961201ffd0eeb48309d363c0a922ccfce66356f24",
     "vinted/vinted/checkpoint.py": "bea7b847def79e5cdd67b0f47f4de99f491cddcabbae1c7a9e224553f257dc43",
     "vinted/vinted/ip_history.py": "3cc4806191a54255d6fde3d36aea2dc96a4158632b0401feb045ebc1d3b16d54",
-    "vinted/vinted/labels.py": "a033ff3a7e4e597dd08da61e1cc3e4aceec9c1ddd1adb12502f3b22f15e4c528",
+    "vinted/vinted/labels.py": "441811e6949df813205f2f0c3e3218f8197be4b284a748f911ee48c038d64cf3",
     "vinted/vinted/lifecycle.py": "83d4060b57b4b133763105e01ca3f2f7fd525a89b8a61fc681cc382ee261e976",
     "vinted/vinted/network.py": "7b1ecddbdd513d6f95bf37b759e7f7ce8af207734231e6e6da9f6723e2417060",
-    "vinted/vinted/pages.py": "18d0478cf3018d7e7803ae438ec6abc3ac43bc219064b401b187459c82ba0582",
-    "vinted/vinted/registration.py": "31981e7fc9ffd8295905d6325e2af121c252628c17640319f8d52494f46663af",
-    "vinted/vinted/registration_actions.py": "a77df7f60939582a3fe0efc96cc903c6c3a91c62c7a8b249c461c37230f97759",
+    "vinted/vinted/pages.py": "17377b07f731d013e6ed044e54277affd792fd6dbe5fe67a7682583bb89b95c0",
+    "vinted/vinted/registration.py": "d8c83dfccec311bb1b7164a0afe88062e96eb5516de25e73d22afc0034fa451e",
+    "vinted/vinted/registration_actions.py": "45f1ceb5e68490afc83ad72a49bb849bf872a2be23c8e4febfaf465284ebede1",
     "vinted/vinted/retry.py": "0c6966ec5541ee867776ec679a7a2627cab16ef2fdee2c651c1f823c78c0c438",
     "vinted/vinted/rv_bridge.py": "1a308d167fb0aa2e744130f0285f90a28b8d9624e579be58ba782fd86e09a488",
-    "vinted/vinted/verification.py": "eda543ec5713b43fd33059eb0b4f1b9a87562f8b82b9d104432f86054ca32e76",
+    "vinted/vinted/verification.py": "effa4de724bba0844249e67ed488c18596a3996ccf96e3b90d63db96a8b28245",
     "zxtouch/LICENSE.upstream": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
     "zxtouch/pyproject.toml": "7612cfa83edd6dd768ea2d11c1460aced23f04d1058cae4fd6b3987976529a8d",
     "zxtouch/zxtouch/__init__.py": "97d0baac3f007d7811fd907d5c829b8bbb6642040fcb1b73333aee53d79c50b2",
     "zxtouch/zxtouch/api.py": "db8b1bd57fcc3e3dcbd09ba35ea0ea750405b3dc6ca99552d4f546d19b0cd279",
     "zxtouch/zxtouch/app_state.py": "9b55ca99dd3147ebd5c10400872a87bf112b54323b85892e3d49ef787282c1a5",
-    "zxtouch/zxtouch/app_state_checks.py": "a89a43ba017f69690d822156e4d2109148bd16ad427ca96d3819f6cabd738052",
+    "zxtouch/zxtouch/app_state_checks.py": "e94c516a65ce4e0ac335332332581418be29ba7bd2f2231eb9afe6bce5d36ec8",
     "zxtouch/zxtouch/apple.py": "9a97a8f98dfb2eaad719cb267c0fe137f0d4e98ed594b2fcf1c1e26671f0f080",
     "zxtouch/zxtouch/client.py": "eb17e44b9f472e7c84844cb926f49407c3d3bd7c92e9118cc5b854e34c0e991e",
     "zxtouch/zxtouch/colorsearchtasktypes.py": "9e61cbed869f7df8b30aaaf03b676e62942c3719e3681a3f38a74ed5ee166644",
@@ -41,13 +41,13 @@
   "format_version": 1,
   "packages": {
     "vinted": {
-      "revision": "4ad0a3072adbc2aa89a8f2986f373e9f3c36de85",
+      "revision": "6c759bf12700ff1788db9f5c5c5b983af8383730",
       "version": "0.1.0"
     },
     "zxtouch": {
-      "revision": "4541a90eb60bfef01b0c090146da1121e4367179",
+      "revision": "500c9c67950f3557e6c724fe1eb2aebaf55ad93c",
       "version": "0.1.0"
     }
   },
-  "resource_id": "695cb3fb138026748cade0c3835c4f13c59207b63f7d07f1687d9f8006798c23"
+  "resource_id": "2a0408ba0496c95c75cf940d3b4a967b2ff26810f81f98c237e6c83a60eb2718"
 }
