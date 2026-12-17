@@ -9,7 +9,7 @@
     "vinted/vinted/labels.py": "441811e6949df813205f2f0c3e3218f8197be4b284a748f911ee48c038d64cf3",
     "vinted/vinted/lifecycle.py": "83d4060b57b4b133763105e01ca3f2f7fd525a89b8a61fc681cc382ee261e976",
     "vinted/vinted/network.py": "7b1ecddbdd513d6f95bf37b759e7f7ce8af207734231e6e6da9f6723e2417060",
-    "vinted/vinted/pages.py": "17377b07f731d013e6ed044e54277affd792fd6dbe5fe67a7682583bb89b95c0",
+    "vinted/vinted/pages.py": "fa61a4b4debcdfe910df286f203c32faa0523fdb1803dd69f29e858deee4c34d",
     "vinted/vinted/registration.py": "d8c83dfccec311bb1b7164a0afe88062e96eb5516de25e73d22afc0034fa451e",
     "vinted/vinted/registration_actions.py": "45f1ceb5e68490afc83ad72a49bb849bf872a2be23c8e4febfaf465284ebede1",
     "vinted/vinted/retry.py": "0c6966ec5541ee867776ec679a7a2627cab16ef2fdee2c651c1f823c78c0c438",
@@ -41,7 +41,7 @@
   "format_version": 1,
   "packages": {
     "vinted": {
-      "revision": "6c759bf12700ff1788db9f5c5c5b983af8383730",
+      "revision": "9f30733e4a3da3bee1338fdf8aae888d3c7b5a13",
       "version": "0.1.0"
     },
     "zxtouch": {
@@ -49,5 +49,5 @@
       "version": "0.1.0"
     }
   },
-  "resource_id": "2a0408ba0496c95c75cf940d3b4a967b2ff26810f81f98c237e6c83a60eb2718"
+  "resource_id": "d29afff7160ec92c53101a88d53a2810bc3221edfc94d2a5ceb75f81fdeaef60"
 }

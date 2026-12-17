@@ -219,7 +219,9 @@ class Page:
         # Strip accents while preserving word boundaries; OCR boxes may wrap.
         mentions=keyword_cues(self.elements)
 
-        return (mentions('human','humain') and
+        robot_confirmation=(mentions('confirm','verifi') and
+                            mentions('pas') and mentions('robot','unrobot'))
+        return robot_confirmation or (mentions('human','humain') and
                 mentions('slide','drag','swipe','gliss','deplac') and
                 mentions('right','droite'))
 
